@@ -1434,6 +1434,63 @@ fn ce_all_caps_tracks_nvlink_active_mask() {
 }
 
 #[test]
+fn ce_all_caps_maxwell_and_pascal_match_stock_580_recordings() {
+    let bad = [0xbadf_1000u32; kernel_ce::REGISTERS.len()];
+    // GM107 (Tesla M10, #245): stock 580.178.04 reply is capsTbl[0]=0x0360, capsTbl[2]=0x0361,
+    // all other entries 0x0000, present (+0x80) = 0x05.
+    let m10_map = CeMapping::from_registers_for_arch([0x110, 7, 0xa2], &bad).unwrap();
+    let mut params = [0xa5u8; 136];
+    assert_eq!(
+        ce_all_caps_for_arch([0x110, 7, 0xa2], 0, &m10_map, &mut params),
+        status::OK
+    );
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x0360);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0000);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x0361);
+    assert_eq!(params[0x80], 0x05);
+
+    // GM200: async CE0/CE1 (0x0360) + GRCE CE2 (0x0361), present = 0x07.
+    let gm200_map = CeMapping::from_registers_for_arch([0x120, 0, 0xa1], &bad).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x120, 0, 0xa1], 0, &gm200_map, &mut params),
+        status::OK
+    );
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x0360);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x0360);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x0361);
+    assert_eq!(params[0x80], 0x07);
+
+    // GP102 (Tesla P40, #177): PCE 0..4 valid, PCE 4..9 0xbadf10xx -> 2 shared GRCE + 2 async CE.
+    let mut p40_regs = bad;
+    p40_regs[0] = 2;
+    p40_regs[1] = 3;
+    p40_regs[2] = 0xf;
+    p40_regs[3] = 0xf;
+    p40_regs[9] = (1 << 30) | 2;
+    p40_regs[10] = (1 << 30) | 3;
+    let p40_map = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &p40_regs).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 2, 0xa1], 0, &p40_map, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x0f);
+    assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e3);
+    assert_eq!(u16::from_le_bytes([params[2], params[3]]), 0x01e3);
+    assert_eq!(u16::from_le_bytes([params[4], params[5]]), 0x03e4);
+    assert_eq!(u16::from_le_bytes([params[6], params[7]]), 0x03e8);
+
+    // GP100 with active NVLink exposes CE0..CE5 (present=0x3f).
+    let p100_map = CeMapping::from_registers_for_arch([0x130, 0, 0xa1], &bad).unwrap();
+    assert_eq!(
+        ce_all_caps_for_arch([0x130, 0, 0xa1], 0x0f, &p100_map, &mut params),
+        status::OK
+    );
+    assert_eq!(params[0x80], 0x3f);
+    assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x03f0);
+    assert_eq!(u16::from_le_bytes([params[10], params[11]]), 0x03f0);
+}
+
+#[test]
 fn nvml_client_escapes_and_rm_controls() {
     use crate::rmapi::client;
     use crate::rmapi::system;

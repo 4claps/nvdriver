@@ -50,6 +50,7 @@ pub const REGISTERS: [u32; PCE_COUNT + GRCE_COUNT] = [
     0x10_4060, 0x10_4034, 0x10_4038,
 ];
 const GRCE_SHARED: u32 = 1 << 30;
+const PCE_ASSIGNED_LCE_NONE: u32 = 0xf;
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
 
@@ -75,6 +76,118 @@ impl CeMapping {
         mapping.grce.copy_from_slice(&values[PCE_COUNT..]);
         Some(mapping)
     }
+
+    /// Constructs a synthetic `CeMapping` exposing exactly the LCE bits in `present_mask`
+    /// (bits `0..LCE_COUNT`), marking GRCE bits in `grce_shared_mask` (`0..GRCE_COUNT`) as
+    /// shared (`GRCE_SHARED`).
+    pub fn from_present_mask(present_mask: u32, grce_shared_mask: u32) -> Self {
+        let mut mapping = Self {
+            pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
+            grce: [0; GRCE_COUNT],
+        };
+        for (lce, slot) in mapping.grce.iter_mut().enumerate() {
+            if (grce_shared_mask >> lce) & 1 != 0 {
+                *slot = GRCE_SHARED;
+            }
+        }
+        let mut pce = 0usize;
+        for lce in 0..LCE_COUNT {
+            if (present_mask >> lce) & 1 == 0 {
+                continue;
+            }
+            if lce < GRCE_COUNT && (grce_shared_mask >> lce) & 1 != 0 {
+                continue;
+            }
+            if pce < PCE_COUNT {
+                mapping.pce2lce[pce] = lce as u32;
+                pce += 1;
+            }
+        }
+        mapping
+    }
+
+    /// Default CE topology for pre-Volta architectures (Maxwell GM10x/GM20x and Pascal
+    /// GP100..GP108) when the GV100 9-PCE crossbar register set does not apply.
+    pub fn default_for_arch(arch: [u32; 3]) -> Option<Self> {
+        match arch[0] {
+            // Maxwell1 (GM107/GM108): async CE0 + GRCE CE2 (present=0x05; stock 580 M10 #245).
+            0x110 => Some(Self::from_present_mask(0x05, 0)),
+            // Maxwell2: GM206 exposes CE0 + GRCE CE2 (0x05); GM200/GM204 expose CE0/CE1 + CE2 (0x07).
+            0x120 => {
+                let mask = if arch[1] == 6 { 0x05 } else { 0x07 };
+                Some(Self::from_present_mask(mask, 0))
+            }
+            // Pascal: GP100/GP102/GP104/GP106 default to 2 shared GRCEs + 2 async CEs (0x0f);
+            // GP107/GP108 expose GRCE0 + async CE2 (0x05).
+            0x130 => {
+                if arch[1] >= 7 {
+                    Some(Self::from_present_mask(0x05, 0x01))
+                } else {
+                    Some(Self::from_present_mask(0x0f, 0x03))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Architecture-aware CE topology decoder for [`REGISTERS`].
+    ///
+    /// - Volta (`0x140`): requires all 9 `PCE2LCE_CONFIG` + 2 `GRCE_CONFIG` words non-`0xbad`.
+    /// - Pascal (`0x130`): reads only the chip's physical PCE window (6 on GP100, 4 on
+    ///   GP102/GP104/GP106, 3 on GP107/GP108) plus `GRCE_CONFIG(0..2)` so unimplemented
+    ///   GV100 PCE registers returning `0xbadf10xx` do not discard Pascal CE state (#177).
+    /// - Maxwell (`0x110`/`0x120`): has no `PCE2LCE_CONFIG` crossbar at `0x104040`; returns
+    ///   the fixed Maxwell CE topology (#245).
+    pub fn from_registers_for_arch(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> Option<Self> {
+        match arch[0] {
+            0x110 | 0x120 => Self::default_for_arch(arch),
+            0x130 => {
+                let (pce_count, max_lce) = if arch[1] == 0 {
+                    (6usize, 6u32)
+                } else if arch[1] <= 6 {
+                    (4usize, 4u32)
+                } else {
+                    (3usize, 3u32)
+                };
+                let max_lce_mask: u32 = (1u32 << max_lce) - 1;
+                let mut mapping = Self {
+                    pce2lce: [PCE_ASSIGNED_LCE_NONE; PCE_COUNT],
+                    grce: [0; GRCE_COUNT],
+                };
+                let mut any_valid = false;
+                for (dst, &val) in mapping.pce2lce[..pce_count]
+                    .iter_mut()
+                    .zip(&values[..pce_count])
+                {
+                    if val != u32::MAX && val >> 20 != 0xbad {
+                        *dst = if (val & 0xf) < max_lce {
+                            val
+                        } else {
+                            PCE_ASSIGNED_LCE_NONE
+                        };
+                        any_valid = true;
+                    }
+                }
+                for (dst, &val) in mapping.grce.iter_mut().zip(&values[PCE_COUNT..]) {
+                    if val != u32::MAX && val >> 20 != 0xbad {
+                        *dst = val;
+                        any_valid = true;
+                    }
+                }
+                let present = (!mapping.stubbed()) & max_lce_mask;
+                if any_valid && present != 0 {
+                    Some(mapping)
+                } else {
+                    Self::default_for_arch(arch)
+                }
+            }
+            _ => Self::from_registers(values),
+        }
+    }
+
     /// `_nv019120rm`: bit i set when LCE i is stubbed.
     pub fn stubbed(&self) -> u32 {
         let mut mask = 0;
@@ -88,6 +201,11 @@ impl CeMapping {
             mask |= u32::from(stub) << lce;
         }
         mask
+    }
+
+    /// Whether GRCE `lce` (`0` or `1`) has its `GRCE_SHARED` bit set.
+    pub const fn grce_shared(&self, lce: usize) -> bool {
+        lce < GRCE_COUNT && (self.grce[lce] & GRCE_SHARED) != 0
     }
 }
 
@@ -211,5 +329,40 @@ mod tests {
         assert!(CeMapping::from_registers(&values).is_some());
         values[3] = 0xbad0_0200;
         assert!(CeMapping::from_registers(&values).is_none());
+    }
+
+    #[test]
+    fn maxwell_and_pascal_ignore_gv100_only_pce_slots() {
+        // GM107 (Tesla M10, #245): all 11 GV100 PCE2LCE/GRCE registers read 0xbadf10xx.
+        let bad = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+        let gm107 = CeMapping::from_registers_for_arch([0x110, 7, 0xa2], &bad).unwrap();
+        assert_eq!((!gm107.stubbed()) & 0x1ff, 0x05);
+
+        let gm200 = CeMapping::from_registers_for_arch([0x120, 0, 0xa1], &bad).unwrap();
+        assert_eq!((!gm200.stubbed()) & 0x1ff, 0x07);
+
+        let gm206 = CeMapping::from_registers_for_arch([0x120, 6, 0xa1], &bad).unwrap();
+        assert_eq!((!gm206.stubbed()) & 0x1ff, 0x05);
+
+        // GP102 (Tesla P40, #177): only PCE 0..4 and GRCE 0..2 exist; PCE 4..9 read 0xbadf10xx.
+        let mut gp102_regs = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+        gp102_regs[0] = 2;
+        gp102_regs[1] = 3;
+        gp102_regs[2] = 0xf;
+        gp102_regs[3] = 0xf;
+        gp102_regs[9] = GRCE_SHARED | 2;
+        gp102_regs[10] = GRCE_SHARED | 3;
+        let gp102 = CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &gp102_regs).unwrap();
+        assert_eq!((!gp102.stubbed()) & 0x1ff, 0x0f);
+        assert!(gp102.grce_shared(0) && gp102.grce_shared(1));
+
+        // Bus-loss (0xffff_ffff) on Pascal must not treat GRCE_SHARED as valid live hardware.
+        let bus_lost = [u32::MAX; PCE_COUNT + GRCE_COUNT];
+        let gp102_fallback =
+            CeMapping::from_registers_for_arch([0x130, 2, 0xa1], &bus_lost).unwrap();
+        assert_eq!((!gp102_fallback.stubbed()) & 0x1ff, 0x0f);
+
+        // Volta (GV100) still fails closed on any 0xbad register word.
+        assert!(CeMapping::from_registers_for_arch([0x140, 0, 0xa1], &gp102_regs).is_none());
     }
 }

@@ -3430,13 +3430,110 @@ pub fn ce_all_caps(active_nvlink_mask: u32, params: &mut [u8]) -> NvStatus {
         (4, 0x0f)
     };
     for (i, &cap) in GV100_CE_CAPS[..ce_count].iter().enumerate() {
-        params[2 * i] = (cap & 0xff) as u8;
-        params[2 * i + 1] = (cap >> 8) as u8;
+        if 2 * i + 1 < params.len() {
+            params[2 * i] = (cap & 0xff) as u8;
+            params[2 * i + 1] = (cap >> 8) as u8;
+        }
     }
     if params.len() >= 0x84 {
         params[0x80] = present_mask;
     }
     status::OK
+}
+
+/// Architecture-aware `0x20802a0a` (`NV2080_CTRL_CMD_CE_GET_ALL_CAPS`, 136 bytes):
+/// - Maxwell (`0x110`/`0x120`): matches stock 580.178.04 `NV2080_CTRL_CE_CAPS` (no
+///   `BL_SIZE_GT_64K`): async CE = `0x0360` (`SYSMEM | P2P | NONPIPELINED_BL | PIPELINED_BL`),
+///   GRCE (CE2) = `0x0361` (`GRCE | 0x0360`), `present` from `mapping` (`0x05` on GM10x/GM206,
+///   `0x07` on GM200/GM204; verified against bare-metal Tesla M10 recording in #245).
+/// - Pascal (`0x130`): `BL_SIZE_GT_64K` (`0x80`) supported; GRCE0/1 = `0x01e3` (shared) or
+///   `0x01e1`, async CE2 = `0x03e4` (`SYSMEM_READ`), async CE3 = `0x03e8` (`SYSMEM_WRITE`),
+///   GP100 NVLink CEs 4..5 = `0x03f0`, `present` from `mapping` (#177).
+/// - Volta (`0x140`, GV100) and default: delegates verbatim to [`ce_all_caps`].
+pub fn ce_all_caps_for_arch(
+    arch: [u32; 3],
+    active_nvlink_mask: u32,
+    mapping: &CeMapping,
+    params: &mut [u8],
+) -> NvStatus {
+    match arch[0] {
+        0x110 | 0x120 => {
+            clear(params);
+            let mut present = (!mapping.stubbed()) & 0x07;
+            if present == 0 {
+                present = if arch[0] == 0x110 || arch[1] == 6 {
+                    0x05
+                } else {
+                    0x07
+                };
+            }
+            // Maxwell: CE0 (and CE1 on GM200/GM204) are async CEs; CE2 is GRCE.
+            for lce in 0..3usize {
+                if (present >> lce) & 1 == 0 {
+                    continue;
+                }
+                let cap: u16 = if lce == 2 { 0x0361 } else { 0x0360 };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
+            }
+            if params.len() >= 0x84 {
+                params[0x80] = present as u8;
+            }
+            status::OK
+        }
+        0x130 => {
+            clear(params);
+            let max_lce: usize = if arch[1] == 0 {
+                6
+            } else if arch[1] <= 6 {
+                4
+            } else {
+                3
+            };
+            let max_mask: u32 = (1u32 << max_lce) - 1;
+            let mut present = (!mapping.stubbed()) & max_mask;
+            if arch[1] == 0 && active_nvlink_mask != 0 {
+                present |= 0x3f;
+            }
+            if present == 0 {
+                present = if arch[1] >= 7 { 0x05 } else { 0x0f };
+            }
+            for lce in 0..max_lce {
+                if (present >> lce) & 1 == 0 {
+                    continue;
+                }
+                let cap: u16 = match lce {
+                    0 | 1 => {
+                        if mapping.grce_shared(lce) {
+                            0x01e3
+                        } else {
+                            0x01e1
+                        }
+                    }
+                    2 => 0x03e4,
+                    3 => 0x03e8,
+                    _ => {
+                        if active_nvlink_mask != 0 {
+                            0x03f0
+                        } else {
+                            0x03e0
+                        }
+                    }
+                };
+                if 2 * lce + 1 < params.len() {
+                    params[2 * lce] = (cap & 0xff) as u8;
+                    params[2 * lce + 1] = (cap >> 8) as u8;
+                }
+            }
+            if params.len() >= 0x84 {
+                params[0x80] = present as u8;
+            }
+            status::OK
+        }
+        _ => ce_all_caps(active_nvlink_mask, params),
+    }
 }
 
 /// 0x20808159 (332 bytes, closed-only): a count of 1..=41 followed by (index, value)
@@ -5954,8 +6051,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_CE_ALL_CAPS => match gpu.ce {
-                CeState::Loaded(_) => ce_all_caps(gpu.active_nvlink_mask, params),
-                _ => status::NOT_SUPPORTED,
+                CeState::Loaded(mapping) => {
+                    ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                }
+                CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+                    Some(mapping) => {
+                        ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params)
+                    }
+                    None => status::NOT_SUPPORTED,
+                },
+                CeState::NotLoaded => status::NOT_SUPPORTED,
             },
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
