@@ -1,6 +1,6 @@
 {
   "package_version": "580.178.04",
-  "scope": "Full original x86_64 distribution current GPU list, including both shipped kernel flavors. Older legacybranch entries excluded and retained separately. Product rows may share device IDs and differ by subsystem identifiers. Listing is not proof of implemented Rust support.",
+  "scope": "Full original x86_64 distribution current GPU list, including both shipped kernel flavors. Explicitly marked local additions follow the shipped rows. Older legacybranch entries excluded and retained separately. Product rows may share device IDs and differ by subsystem identifiers. Listing is not proof of implemented Rust support.",
   "sources": [
     {
       "path": "extracted/supported-gpus/supported-gpus.json",
@@ -15,11 +15,11 @@
       "sha256": "cf4451791125cfa4027245045bd3a0ecfdb36b510e74e3f608add2b5ce29b86c"
     }
   ],
-  "current_product_rows": 1129,
-  "unique_current_pci_device_ids": 450,
+  "current_product_rows": 1130,
+  "unique_current_pci_device_ids": 451,
   "legacy_product_rows_excluded": 1184,
   "routes": {
-    "proprietary_pre_turing": 304,
+    "proprietary_pre_turing": 305,
     "open_and_proprietary_gsp": 743,
     "open_only": 82
   },
@@ -43590,6 +43590,30 @@
         "hdmi4k60rgb444": "not_tested",
         "vdpaufeaturesetH": "not_tested"
       },
+      "required_validation": [
+        "probe_init_shutdown",
+        "CUDA_context_memory_copy_native_cubin_sync_cleanup",
+        "fault_reset_and_concurrency",
+        "declared_device_features",
+        "platform_and_subsystem_variant"
+      ]
+    },
+    {
+      "matrix_id": "10de:13bd:10de:1160",
+      "source_index": null,
+      "pci_vendor_id": "0x10DE",
+      "devid": "0x13BD",
+      "subdevid": "0x1160",
+      "subvendorid": "0x10DE",
+      "name": "NVIDIA Tesla M10",
+      "features": [],
+      "kernel_route": "proprietary_pre_turing",
+      "support_authority": "locally added: Tesla M10 GM107 and stock 580.178.04 operation reported in https://github.com/QuixiAI/nvdriver/issues/245; absent from shipped supported-gpus.json",
+      "architecture": "not assigned by this table; requires chip/HAL mapping",
+      "rust_implementation_status": "not_implemented",
+      "rust_validation_status": "not_tested",
+      "baseline_runtime_evidence": null,
+      "feature_validation_status": {},
       "required_validation": [
         "probe_init_shutdown",
         "CUDA_context_memory_copy_native_cubin_sync_cleanup",

@@ -14,7 +14,7 @@
   "fixtures": {
     "chip-tuples.json": "da500258801cbd7be5d7a7ce66ab295743e324624a929d0f3507763983f53a64",
     "pci-blacklist.json": "1e31a889e49eb8b20a361b7728ccda1a70a7716739cf5dfda2d0537ec1496c6b",
-    "product-matrix.json": "5642a08d896a81ad844cc9273ca59efaa1349e74799cfd60d4eb5920f5389cf7"
+    "product-matrix.json": "7a50eae7e053742fe2a7a23e41f26215f48ea4dcb54a05eae1098c4c901f8b1b"
   },
   "evidence": "analysis-580.178.04/reports/deep-hardware-init; exact original580.178.04 binary, not open-driver inferred replacement"
 }

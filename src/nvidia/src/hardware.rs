@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     #[test]
     fn matrix_specificity_and_scope() {
-        assert_eq!(PRODUCTS.len(), 1129);
+        assert_eq!(PRODUCTS.len(), 1130);
         for p in &PRODUCTS {
             let got =
                 product(p.device, p.subvendor.unwrap_or(0), p.subdevice.unwrap_or(0)).unwrap();
@@ -295,6 +295,14 @@ mod tests {
             "Tesla V100-SXM2-32GB"
         );
         assert!(product(0xffff, 0, 0).is_none());
+    }
+    #[test]
+    fn tesla_m10_is_listed() {
+        let card = product(0x13bd, 0x10de, 0x1160).expect("Tesla M10 product entry");
+        assert_eq!(card.name, "NVIDIA Tesla M10");
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(product(0x13bd, 0x10de, 0xffff).is_none());
+        assert!(pci_admitted(3, 2, 0x10de, 0x13bd, 0x10de, 0x1160));
     }
     #[test]
     fn blacklist_and_class() {
