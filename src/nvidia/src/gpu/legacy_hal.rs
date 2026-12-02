@@ -1563,12 +1563,18 @@ pub mod fifo {
         timeslice_scale: u8,
         timeslice_timeout: u8,
     ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
+        // Kepler..Pascal NV_RAMRL TSG entry (nouveau `gk110_runl_insert_cgrp`, nvgpu
+        // `hw_ram_gm20b.h` / `hw_ram_gp10b.h`):
+        // word0 = ID[11:0] | TYPE_TSG (bit 13) | TIMESLICE_SCALE[17:14] |
+        //         TIMESLICE_TIMEOUT[25:18] | TSG_LENGTH[31:26]; word1 = 0.
+        // [O] The previous (Volta-style) layout makes a GM107 raise PFIFO SCHED_ERROR
+        // 0x20 (BAD_TSG) on the first submit; this layout schedules.
+        let w0 = (tsg_id & 0x0fff)
+            | (1 << 13)
+            | (((timeslice_scale as u32) & 0xf) << 14)
+            | ((timeslice_timeout as u32) << 18)
+            | (((tsg_length as u32) & 0x3f) << 26);
+        [w0, 0]
     }
 
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
@@ -2127,7 +2133,7 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
         let rl = fifo::encode_runlist_submit_mmio(0x12345, 2, 16, 1);
         assert_eq!(
             rl[0],

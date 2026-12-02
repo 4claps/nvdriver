@@ -40,6 +40,8 @@ pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
+/// KEPLER_CHANNEL_GPFIFO_B: the channel class stock 580 lists on GM10x.
+pub const CLASS_CHANNEL_KEPLER_B: u32 = 0xa16f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
@@ -1599,7 +1601,10 @@ impl<A: RmAlloc> Table<A> {
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
         let (base, userd) = if userd_memory == 0 {
-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+            if matches!(
+                request.class,
+                CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+            ) {
                 let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
                 (slot_off, slot_off)
             } else {
@@ -1962,7 +1967,21 @@ impl<A: RmAlloc> Table<A> {
             }
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
-            c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
+            // When CE0 does not share the channel's runlist (GM107: CE0 is on runlist 4,
+            // the GRCE CE2 on runlist 0 with GR), pick the CE that does; otherwise CE0.
+            c if is_copy_class(c) => {
+                let current = self
+                    .channel(request.client, request.parent)
+                    .filter(|ch| ch.runlist_set)
+                    .map(|ch| ch.runlist);
+                let index = current
+                    .and_then(|rl| {
+                        (0..20u32)
+                            .find(|&i| engine.engine_runlist(ch_gpu, ENGINE_COPY0 + i) == Some(rl))
+                    })
+                    .unwrap_or(0);
+                (ENGDESC_COPY | index, ENGINE_COPY0 + index)
+            }
             c if is_compute_class(c) => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {

@@ -911,7 +911,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
+                // VRAM [0, 1 MiB) holds the RM-owned BAR1 USERD slots (chid * 512).
+                base: 0x10_0000,
                 last: user_top.saturating_sub(1),
             });
             legacy_uuid = facts.uuid;

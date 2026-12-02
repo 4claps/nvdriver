@@ -93,10 +93,10 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     match arch[0] {
         // Maxwell (GM10x / GM20x)
         0x110 | 0x120 => match class {
-            0xc36f => Some(0xb06f), // MAXWELL_CHANNEL_GPFIFO_A
+            0xc36f => Some(if arch[0] == 0x110 { 0xa16f } else { 0xb06f }), // KEPLER_CHANNEL_GPFIFO_B / MAXWELL_CHANNEL_GPFIFO_A
             0xc3c0 => Some(if arch[0] == 0x110 { 0xb0c0 } else { 0xb1c0 }), // MAXWELL_COMPUTE_A/B
             0xc397 => Some(if arch[0] == 0x110 { 0xb097 } else { 0xb197 }), // MAXWELL_A/B
-            0xc3b5 => Some(0xb0b5), // MAXWELL_DMA_COPY_A
+            0xc3b5 => Some(0xb0b5),                                         // MAXWELL_DMA_COPY_A
             0xc361 | 0xc369 => None, // No Volta doorbell or replayable fault buffer on Maxwell
             other => Some(other),
         },

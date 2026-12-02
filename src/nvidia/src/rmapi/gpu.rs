@@ -4483,6 +4483,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             },
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
+            // Pre-Volta channels with RM-owned USERD are mapped by libcuda through the
+            // channel handle. [O] Stock 580 on a GM107 answers 2 (FBMEM).
+            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
+                Some(_) => memory::ADDR_SPACE_FBMEM,
+                None => return status::NOT_SUPPORTED,
+            },
             _ => return status::NOT_SUPPORTED,
         };
         put(params, 8, kind);
@@ -5016,6 +5022,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
+            | channel::CLASS_CHANNEL_KEPLER_B
             | channel::CLASS_CHANNEL_MAXWELL
             | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
             channel::CLASS_COMPUTE
@@ -5696,6 +5703,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // [O] GM107 has no ECC; stock answers NOT_SUPPORTED.
+            CMD_GPU_ECC_STATUS if gpu.arch()[0] == 0x110 => status::NOT_SUPPORTED,
             CMD_GPU_ECC_STATUS => {
                 clear(params);
                 if gpu.ecc_enabled && params.len() >= 0xf4 {
@@ -6060,6 +6069,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
                 None => status::NOT_SUPPORTED,
             },
+            // [O] Stock GM107 GR caps (48 bytes, Tesla M10).
+            CMD_GR_CAPS_V2 if gpu.arch()[0] == 0x110 && gpu.gr_fs.is_some() => {
+                clear(params);
+                const GM107: [u32; 12] = [
+                    0x0000_2eb0,
+                    0x0100_0000,
+                    0x1000_0000,
+                    0x1000_0800,
+                    0x0080_0010,
+                    0x0000_801c,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                ];
+                for (i, &w) in GM107.iter().enumerate() {
+                    if 4 * i + 4 <= params.len() {
+                        put(params, 4 * i, w);
+                    }
+                }
+                status::OK
+            }
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
                 Some(_) => gr_caps_v2(params),
                 None => status::NOT_SUPPORTED,
@@ -6277,6 +6310,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
+            // [O] Stock GM107 engine list: GR0, CE0, CE2, NVDEC, NVENC, 0x22, SEC.
+            CMD_ENGINES if gpu.arch()[0] == 0x110 => {
+                clear(params);
+                const GM107: [u32; 8] = [7, 0x01, 0x09, 0x0b, 0x13, 0x1b, 0x22, 0x26];
+                for (i, &w) in GM107.iter().enumerate() {
+                    if 4 * i + 4 <= params.len() {
+                        put(params, 4 * i, w);
+                    }
+                }
+                status::OK
+            }
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which

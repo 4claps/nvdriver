@@ -2777,6 +2777,11 @@ impl LiveEngine {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
         }
+        // Channels with RM-owned USERD (chid * 512 from VRAM 0, reached through BAR1) need
+        // NV_PFIFO_BAR1_BASE (0x2254) valid (bit 28). [O] Without it a GM107 raises
+        // BIND_ERROR 2 (SNOOP_WITHOUT_BAR1) and the runlist never leaves PENDING; stock
+        // leaves 0x10000000 here.
+        self.wr32(0x2254, 0x1000_0000);
         self.active = true;
     }
 
@@ -3213,6 +3218,20 @@ impl Engine for LiveEngine {
     }
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
+        // GM107 (BOOT0 arch 0x110) PTOP device-info table, [O] read on a Tesla M10 die:
+        // - Runlist 0: GR0 (0x01), CE2/GRCE (0x0b)
+        // - Runlist 1: NVDEC (0x13), runlist 2: NVENC (0x1b), runlist 3: SEC (0x26)
+        // - Runlist 4: CE0 (0x09). There is no CE1.
+        if (self.rd32(0) >> 20) & 0x1f0 == 0x110 {
+            return match engine {
+                1 | 0x0b => Some(0),
+                9 => Some(4),
+                0x13 => Some(1),
+                0x1b => Some(2),
+                0x26 => Some(3),
+                _ => None,
+            };
+        }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
         // - Runlist 1: NVDEC0 (0x13)
