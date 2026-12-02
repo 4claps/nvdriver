@@ -89,6 +89,15 @@ MINION_BUNDLES = (0x1143968,)
 #                     _nv052065rm (0x1143308 PMU HS bl), _nv052097rm (0x1143740 PMU LS)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
 #                     _nv052098rm (0x1143768 PMU LS)
+# Descriptors appended to a family pack after its bundles (their records keep their order):
+#   0x11482b8  GM10x GR netlist (FECS/GPCCS code and data in regions 0..3, plus the
+#              SW_* init lists). GM107 has no ACR, so its FECS/GPCCS are loaded non-secure
+#              from this netlist (#245, #84). Chosen by its 32-region Maxwell layout and by
+#              its SW_NON_CTX_LOAD matching 125 of 181 registers read live on a GM107 under
+#              the original driver (the GM20x candidate matches 113 of 309).
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x11482b8,),
+}
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
     "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
@@ -283,6 +292,11 @@ def build_legacy_pack(family_name):
             if desc_addr in fam_seen:
                 continue
             rec = descriptor(desc_addr, bundle, word(entry))
+            fam_records.append(rec)
+            fam_seen[desc_addr] = rec
+    for desc_addr in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+        if desc_addr not in fam_seen:
+            rec = descriptor(desc_addr)
             fam_records.append(rec)
             fam_seen[desc_addr] = rec
     blob = pack_container(fam_records)

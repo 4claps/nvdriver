@@ -1609,6 +1609,158 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
+/// GM107 FECS/GPCCS boot: microseconds until init-complete, or a negative errno.
+const NOTE_LEGACY_CTXSW: u32 = 0x4c47_0007;
+
+/// GM10x GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
+const GM10X_NETLIST: u32 = 0x114_82b8;
+/// Decoded netlist storage: the record declares 74,120 bytes.
+const GM10X_NETLIST_BYTES: usize = 0x1_4000;
+
+struct Gm10xCtxswScratch {
+    ws: nv_rs_core::gpu::firmware_unpack::Workspace,
+    netlist: [u8; GM10X_NETLIST_BYTES],
+}
+
+/// Writes `data` to a Falcon's DMEM and `code` to its IMEM from offset 0 through the
+/// auto-incrementing PIO ports (`+0x1c0/0x1c4` DMEM, `+0x180/0x184` IMEM with one tag per
+/// 256-byte block at `+0x188`), as nouveau `gf100_gr_init_fw` and nvgpu
+/// `gr_gk20a_load_ctxsw_ucode_segments` do for non-secure ctxsw ucode.
+fn falcon_load_nonsecure(
+    guard: &mut LockedGpuRegisters,
+    base: u32,
+    code: &[u8],
+    data: &[u8],
+) -> Result<(), i32> {
+    let word = |bytes: &[u8], off: usize| -> u32 {
+        let mut w = [0u8; 4];
+        for (k, slot) in w.iter_mut().enumerate() {
+            if let Some(&b) = bytes.get(off + k) {
+                *slot = b;
+            }
+        }
+        u32::from_le_bytes(w)
+    };
+    guard.write(base + 0x1c0, 0x0100_0000)?;
+    let mut off = 0;
+    while off < data.len() {
+        guard.write(base + 0x1c4, word(data, off))?;
+        off += 4;
+    }
+    guard.write(base + 0x180, 0x0100_0000)?;
+    for block in 0..code.len().div_ceil(256) {
+        guard.write(base + 0x188, block as u32)?;
+        for j in 0..64 {
+            guard.write(base + 0x184, word(code, block * 256 + j * 4))?;
+        }
+    }
+    Ok(())
+}
+
+/// Sends one FECS ctxsw method the way nouveau `gf100_gr_fecs_ctrl_ctxsw` / nvgpu
+/// `gr_gk20a_submit_fecs_method_op` do: clear `CTXSW_MAILBOX(0)` through its clear register
+/// (`0x409840`), write the data (`0x409500`) and the method (`0x409504`), then poll
+/// `CTXSW_MAILBOX(0)` (`0x409800`) for a non-zero reply (up to 2 ms).
+fn gm10x_fecs_method(guard: &mut LockedGpuRegisters, method: u32, data: u32) -> Result<u32, i32> {
+    guard.write(0x0040_9840, u32::MAX)?;
+    guard.write(0x0040_9500, data)?;
+    guard.write(0x0040_9504, method)?;
+    for _ in 0..100 {
+        let reply = guard.read(0x0040_9800)?;
+        if reply != 0 {
+            return Ok(reply);
+        }
+        unsafe { nv_rs_os_busy_us(20) };
+    }
+    Err(-110)
+}
+
+/// GM107 has no ACR, so its FECS and GPCCS run the ctxsw ucode of the GM10x GR netlist
+/// loaded non-secure: regions 0/1 are FECS data/code, 2/3 GPCCS data/code. Once FECS reports
+/// init-complete (`CTXSW_MAILBOX(0)` bit 0), sets the ctxsw watchdog (method `0x21`) and asks
+/// for the GR context image size (method `0x10`). Returns (microseconds to init-complete,
+/// image size).
+#[inline(never)]
+fn boot_gm10x_ctxsw(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+) -> Result<(u32, u32), i32> {
+    use nv_rs_core::gpu::{
+        firmware_unpack::{self, Limits},
+        gr_netlist,
+    };
+
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+    }
+    struct ScratchGuard(*mut core::ffi::c_void);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0) };
+        }
+    }
+
+    let record = pack.descriptor(GM10X_NETLIST).ok_or(-2)?;
+    let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<Gm10xCtxswScratch>()) };
+    if ptr.is_null() {
+        return Err(-12);
+    }
+    let _free = ScratchGuard(ptr);
+    let scratch = unsafe { &mut *ptr.cast::<Gm10xCtxswScratch>() };
+    let bytes = firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        &mut scratch.netlist,
+        &mut scratch.ws,
+        Limits {
+            max_output: GM10X_NETLIST_BYTES,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .map_err(|_| -22)?
+    .bytes();
+    let decoded = scratch.netlist.get(..bytes).ok_or(-22)?;
+    let netlist = gr_netlist::Netlist::parse(
+        decoded,
+        gr_netlist::Limits {
+            max_bytes: bytes,
+            max_regions: 4096,
+        },
+    )
+    .map_err(|_| -22)?;
+    let region = |id: u32| netlist.get(id).map(|r| r.bytes).ok_or(-22);
+    let (fecs_data, fecs_code) = (region(0)?, region(1)?);
+    let (gpccs_data, gpccs_code) = (region(2)?, region(3)?);
+
+    guard.write(0x0000_0260, 0)?;
+    falcon_load_nonsecure(guard, 0x0040_9000, fecs_code, fecs_data)?;
+    falcon_load_nonsecure(guard, 0x0041_a000, gpccs_code, gpccs_data)?;
+    guard.write(0x0000_0260, 1)?;
+    // Clear CTXSW_MAILBOX(0) and both DMACTLs, then start GPCCS and FECS.
+    guard.write(0x0040_9840, u32::MAX)?;
+    guard.write(0x0041_a10c, 0)?;
+    guard.write(0x0040_910c, 0)?;
+    guard.write(0x0041_a100, 2)?;
+    guard.write(0x0040_9100, 2)?;
+    let mut waited = 0u32;
+    while guard.read(0x0040_9800)? & 1 == 0 {
+        if waited >= 2_000_000 {
+            return Err(-110);
+        }
+        unsafe { nv_rs_os_busy_us(20) };
+        waited += 20;
+    }
+    // The watchdog method has no reply; send it and clear the mailbox again.
+    guard.write(0x0040_9840, u32::MAX)?;
+    guard.write(0x0040_9500, 0x7fff_ffff)?;
+    guard.write(0x0040_9504, 0x21)?;
+    let image_size = gm10x_fecs_method(guard, 0x10, 0)?;
+    Ok((waited, image_size))
+}
 
 struct LegacyAcrScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
@@ -1884,6 +2036,7 @@ fn boot_maxwell_pascal_pre_gsp(
     // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
     //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
     //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
+    let mut gm10x_image_size: Option<u32> = None;
     match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
         Ok(plan) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
@@ -1902,6 +2055,22 @@ fn boot_maxwell_pascal_pre_gsp(
         Err(_) => {
             // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
+            // GM107: boot FECS/GPCCS non-secure from the GM10x netlist, so the image-size
+            // discovery below gets an answer.
+            if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+                if let Ok(loaded) = &legacy_fw {
+                    if let Ok(pack) = loaded.pack() {
+                        let result = match boot_gm10x_ctxsw(&mut guard, &pack) {
+                            Ok((us, size)) => {
+                                gm10x_image_size = Some(size);
+                                us
+                            }
+                            Err(error) => error as u32,
+                        };
+                        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_CTXSW, result) };
+                    }
+                }
+            }
         }
     }
 
@@ -1923,10 +2092,21 @@ fn boot_maxwell_pascal_pre_gsp(
     }
 
     // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-    let fecs_ops =
-        pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-    let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-    let main_ctx_size = if fecs_size >= 0x1000
+    //    GM107 already asked its non-secure FECS (`boot_gm10x_ctxsw`); the golden context is
+    //    not generated on that path yet, so it sends no further method here.
+    let fecs_size = match gm10x_image_size {
+        Some(size) => size,
+        None => {
+            let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
+                pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+                0,
+            );
+            exec_legacy_mmio_ops(&mut guard, &fecs_ops)?
+        }
+    };
+    let main_ctx_size = if gm10x_image_size.is_some() && fecs_size >= 0x1000 {
+        u64::from(fecs_size)
+    } else if fecs_size >= 0x1000
         && fecs_size != u32::MAX
         && (fecs_size & 0xffff_0000) != 0xbadf_0000
     {
