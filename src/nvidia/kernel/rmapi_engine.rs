@@ -373,6 +373,24 @@ const NOTE_GM107_UNLOAD: u32 = 0x4747_0027; // fecs_unload_ctx NvStatus
 const NOTE_GM107_UNLOAD_MB0: u32 = 0x4747_0028; // 0x409800 after unload
 const NOTE_GM107_UNLOAD_CURCTX: u32 = 0x4747_0029; // GR_CUR_CTX 0x409b00 after unload
 const NOTE_GM107_IDLE_POST: u32 = 0x4747_002a; // wait_gr_idle after unload
+// GM107 GR-init tail (nouveau gm107_gr_init, last writes after the broadcast/geometry
+// writes). hwtest 6: `0x400500` read 0 on the die (power-on default - nothing on this
+// path writes it; the only writers are the GV100 `gr_load_sequence` / `gr_unload`), so
+// GR never got FIFO access, ENG_STATUS ctx_status stayed INVALID and FECS was never
+// asked to load TSG 2. Read at the end of activate_legacy so the state is visible even
+// when the golden bailed early.
+const NOTE_GM107_TAIL_GR_FIFO: u32 = 0x4747_002b; // 0x400500 (expect 0x00010001)
+const NOTE_GM107_TAIL_DISABLE: u32 = 0x4747_002c; // 0x400100
+const NOTE_GM107_TAIL_INTR: u32 = 0x4747_002d; // 0x40013c (stock 0x003901f3)
+const NOTE_GM107_TAIL_FECS_CTRL: u32 = 0x4747_002e; // 0x409c24 (stock 0x000e0000)
+const NOTE_GM107_TAIL_PFIFO: u32 = 0x4747_002f; // 0x2140 (left 0: we poll)
+// Registers checked against nouveau/nvgpu and deliberately NOT written (see
+// gr_golden::gr_init_tail_gm107): clock-gating gate, FECS ctx_xfer status, GPCCS
+// GPC/TPC mask, nvgpu gr_pri_gpcs_tpcs_sm_dbgr_control0.
+const NOTE_GM107_CHK_GATE: u32 = 0x4747_0070; // 0x406000
+const NOTE_GM107_CHK_XFER: u32 = 0x4747_0071; // 0x409c00
+const NOTE_GM107_CHK_TPCMASK: u32 = 0x4747_0072; // 0x41ac94
+const NOTE_GM107_CHK_SMDBGR: u32 = 0x4747_0073; // 0x419e10
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -2912,6 +2930,21 @@ impl LiveEngine {
         self.active = true;
         if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
             self.active = self.run_gm107_golden(main_sz);
+            // hwtest 6 diff (stock `regs-s5.txt` vs ours `regs-golden6r.txt`): read the
+            // GR-init tail and the four checked-but-unwritten registers at the end of
+            // bring-up, so the next run sees their state even when the golden bailed early.
+            let note = |code: u32, value: u32| unsafe {
+                nv_rs_bringup_note(pci, code, value)
+            };
+            note(NOTE_GM107_TAIL_GR_FIFO, self.rd32(0x400500));
+            note(NOTE_GM107_TAIL_DISABLE, self.rd32(0x400100));
+            note(NOTE_GM107_TAIL_INTR, self.rd32(0x40013c));
+            note(NOTE_GM107_TAIL_FECS_CTRL, self.rd32(0x409c24));
+            note(NOTE_GM107_TAIL_PFIFO, self.rd32(0x2140));
+            note(NOTE_GM107_CHK_GATE, self.rd32(0x406000));
+            note(NOTE_GM107_CHK_XFER, self.rd32(0x409c00));
+            note(NOTE_GM107_CHK_TPCMASK, self.rd32(0x41ac94));
+            note(NOTE_GM107_CHK_SMDBGR, self.rd32(0x419e10));
         }
     }
 
@@ -3113,7 +3146,16 @@ impl LiveEngine {
         // Step 7 as GV100 does: GR must be idle again before the host schedules real work.
         let st = gr_golden::wait_gr_idle(self);
         note(NOTE_GM107_IDLE_POST, st.0);
-        st == NvStatus::OK
+        if st != NvStatus::OK {
+            return false;
+        }
+        // The GM107 GR-init tail (nouveau gm107_gr_init, its last writes after the
+        // broadcast/geometry writes): GR FIFO access enable `0x400500`, the PGRAPH
+        // interrupt disable trigger + enable, and the FECS host interrupt enable. hwtest 6:
+        // `0x400500` was still 0, so GR never got FIFO access and the host never asked
+        // FECS to load TSG 2. PFIFO `0x2140` is left at 0 - this bring-up polls.
+        gr_golden::gr_init_tail_gm107(self);
+        true
     }
 
     /// Configures MIG hardware capability based on GPU architecture family:

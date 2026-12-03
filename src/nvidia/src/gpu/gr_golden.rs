@@ -660,7 +660,8 @@ pub fn create_golden<I: Io>(
 /// Sequence: `wait_gr_idle` -> `ctxsw_reset` (`_nv031734rm`) -> `fecs_bind`
 /// (`_nv031605rm`, method `0x03`) -> `replay_init_lists_gm107` (`_nv033275rm`
 /// GM10x subset) -> `fecs_golden_save` (`_nv013582rm` mode 2, method `0x09`) ->
-/// `fecs_unload_ctx` (`_nv033702rm`) -> `wait_gr_idle`.
+/// `fecs_unload_ctx` (`_nv033702rm`) -> `wait_gr_idle` -> `gr_init_tail_gm107` (the
+/// nouveau `gm107_gr_init` tail: GR FIFO access + interrupt enables).
 pub fn create_golden_gm107<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
@@ -694,7 +695,50 @@ pub fn create_golden_gm107<I: Io>(
     if st != NvStatus::OK {
         return st;
     }
-    wait_gr_idle(io)
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+    gr_init_tail_gm107(io);
+    NvStatus::OK
+}
+
+/// GR FIFO access enable (`0x400500`), PGRAPH interrupt disable trigger (`0x400100`),
+/// PGRAPH interrupt enable (`0x40013c`) and FECS host interrupt enable (`0x409c24`).
+pub const GR_FIFO_ACCESS: u32 = 0x40_0500;
+pub const PGRAPH_INTR_DISABLE: u32 = 0x40_0100;
+pub const PGRAPH_INTR_ENABLE: u32 = 0x40_013c;
+pub const FECS_HOST_INTR_ENABLE: u32 = 0x40_9c24;
+
+/// GM107 GR-init tail: the last writes of nouveau `gm107_gr_init`, after the GPC/TPC
+/// broadcast and geometry writes. `0x400500` is what hands GR its FIFO access, so with
+/// it clear the host never submits a GR method and FECS is never asked to load a context
+/// (hwtest 6: `0x400500` read 0 on the die, ENG_STATUS ctx_status INVALID, no chsw).
+///
+/// Values: `0x400500 = 0x00010001`, `0x400100 = 0xffffffff` and `0x409c24 = 0x000e0000`
+/// are nouveau's (`drm/nouveau/nvkm/engine/gr/gm107.c`, and `0x400500` also in `gf100.c`).
+/// `0x40013c` is the closed driver's narrowed enable `0x003901f3` (nouveau writes
+/// `0xffffffff`; the stock die reads `0x003901f3` with a live context).
+///
+/// Deliberately not written, after checking the sources:
+/// - `0x406000` (stock `0x00004044`): clock-gating state, owned by `clock_gating` (its
+///   table writes `0xc444`); nouveau's gm107 tail touches `0x406018`, not `0x406000`.
+/// - `0x409c00` (stock `0x2`): FECS ctx-transfer status - `engine/gr/fuc/hub.fuc` writes
+///   `0x409c08 = 4` then polls `0x409c00 & 0x2000` in `ctx_xfer`. A status read, not an
+///   init write.
+/// - `0x41ac94` (stock `0x001f003f`): GPCCS GPC/TPC mask; nouveau writes it only on gk20a
+///   (`(((1 << tpc_total) - 1) & 0xff) << 16`), not in the gm107 init path.
+/// - `0x419e10` (stock `0x1c01`, ours `0x1c00`): nvgpu `gr_pri_gpcs_tpcs_sm_dbgr_control0`,
+///   restored per context load (`ctxgm107.c` entry `{0x419e10, 1, 0x04, 0x00001c02}`), so
+///   the difference is context state, not init state.
+///
+/// PFIFO `0x2140` (stock `0x79810101`, ours `0`) is also left alone: this bring-up polls
+/// instead of taking the PFIFO interrupt, which is what the golden sequence already does.
+pub fn gr_init_tail_gm107<I: Io>(io: &mut I) {
+    io.write32(GR_FIFO_ACCESS, 0x0001_0001);
+    io.write32(PGRAPH_INTR_DISABLE, 0xffff_ffff);
+    io.write32(PGRAPH_INTR_ENABLE, 0x0039_01f3);
+    io.write32(FECS_HOST_INTR_ENABLE, 0x000e_0000);
 }
 
 /// GM107 subset of `_nv033275rm`: replays the four GR-netlist register lists onto
@@ -1003,6 +1047,11 @@ mod tests {
         // cleared, as GV100 create_golden does.
         assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
         assert!(gr.writes.contains(&(GR_CUR_CTX, 0x007f_db90)));
+        // GR-init tail (nouveau gm107_gr_init): GR FIFO access enable + interrupt enables.
+        assert!(gr.writes.contains(&(GR_FIFO_ACCESS, 0x0001_0001)));
+        assert!(gr.writes.contains(&(PGRAPH_INTR_DISABLE, 0xffff_ffff)));
+        assert!(gr.writes.contains(&(PGRAPH_INTR_ENABLE, 0x0039_01f3)));
+        assert!(gr.writes.contains(&(FECS_HOST_INTR_ENABLE, 0x000e_0000)));
         // Floorsweep uses the GM107 hardware counts (3 GPC, 12 TPC), not GV100 6/40.
         assert!(gr.writes.contains(&(CWD_FS, (12 << 8) | 3)));
         // sw_ctx_load (region 5) and sw_non_ctx_load (region 6) replayed.
