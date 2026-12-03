@@ -406,6 +406,29 @@ pub trait Engine {
     /// Level 6 (`fifo/context.rs`).
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus;
 
+    /// hwtest 11: emit one single-channel TSG header per channel instead of one per group.
+    /// The die schedules runlist 4 (four single-channel TSGs) but never runlist 0 (one
+    /// 8-channel TSG), so the legacy 8-byte arch tries the per-channel shape. Default: keep
+    /// the per-group shape.
+    fn single_channel_tsgs(&mut self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// hwtest 11: per-channel hook called by `submit_runlist` for every entry it writes.
+    /// The driver notes the chid -> TSG map and the channel's GR context pointer (`inst +
+    /// 0x210/0x214`), and sets the CCSR runlist field: nouveau masks `0x800004 + chid * 8`
+    /// with `0x000f0000 = runl << 16` in `gk104_fifo_gpfifo_init`
+    /// (`engine/fifo/gpfifogk104.c:191`) before the bind. Default: nothing.
+    fn channel_scheduled(
+        &mut self,
+        _gpu: u32,
+        _runlist: u32,
+        _tsg: u32,
+        _chid: u32,
+        _instance: Instance,
+    ) {
+    }
+
     /// TSG header fields `(TIMESLICE_TIMEOUT, TIMESLICE_SCALE)` for a timeslice in
     /// microseconds. Only the default (1,024 us = 0x80, 3) is established; the encoding of
     /// another value has to come from the original (`kfifoChannelGroupSetTimesliceSched`,
@@ -2169,12 +2192,18 @@ impl<A: RmAlloc> Table<A> {
                 .filter(listed)
                 .count();
             let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-            let result = engine.runlist_group(
-                gpu,
-                image::runlist_header(timeout, scale, count as u32, group.id),
-            );
-            if result != status::OK {
-                return result;
+            // hwtest 11: on the legacy 8-byte runlist arch the die schedules single-channel
+            // TSGs (runlist 4) but never a multi-channel one (runlist 0), so emit one header
+            // of length 1 per channel instead of one header of length `count` per group.
+            let per_channel = engine.single_channel_tsgs(gpu);
+            if !per_channel {
+                let result = engine.runlist_group(
+                    gpu,
+                    image::runlist_header(timeout, scale, count as u32, group.id),
+                );
+                if result != status::OK {
+                    return result;
+                }
             }
             let mut prev_ch: Option<u32> = None;
             loop {
@@ -2190,6 +2219,13 @@ impl<A: RmAlloc> Table<A> {
                     break;
                 };
                 prev_ch = Some(channel.id);
+                if per_channel {
+                    let result = engine
+                        .runlist_group(gpu, image::runlist_header(timeout, scale, 1, group.id));
+                    if result != status::OK {
+                        return result;
+                    }
+                }
                 let Some(entry) = image::runlist_entry(
                     channel.userd,
                     channel.instance,
@@ -2202,6 +2238,10 @@ impl<A: RmAlloc> Table<A> {
                 if result != status::OK {
                     return result;
                 }
+                // hwtest 11: the chid -> TSG map, the GR context pointer (`inst + 0x210/
+                // 0x214`) and the CCSR runlist field, noted from the builder that actually
+                // runs (this one, not `uvm_submit_ce_runlist`).
+                engine.channel_scheduled(gpu, runlist, group.id, channel.id, channel.instance);
             }
         }
         engine.runlist_submit(gpu, runlist)

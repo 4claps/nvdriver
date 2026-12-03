@@ -421,8 +421,11 @@ const NOTE_RL0_BRANCH: u32 = 0x4747_008b; // 1 = legacy per-group headers, 2 = v
 const NOTE_RL0_N: u32 = 0x4747_008c; // channels collected for this submit
 const NOTE_PBDMA_ENABLE: u32 = 0x4747_008d; // 0x204 PBDMA enable, end of activate_legacy
 const NOTE_PBDMA_MAP0: u32 = 0x4747_008e; // 0x2390 PBDMA0 -> runlist map
-const NOTE_PBDMA_MAP1: u32 = 0x4747_00a2; // 0x2394 PBDMA1 -> runlist map
-const NOTE_RL0_ENTRY_BASE: u32 = 0x4747_0090; // + i*2 = entry lo, + i*2+1 = entry hi, i < 9
+const NOTE_PBDMA_MAP1: u32 = 0x4747_00ee; // 0x2394 PBDMA1 -> runlist map
+const NOTE_RL0_ENTRY_BASE: u32 = 0x4747_0090; // + i*2 = entry lo, + i*2+1 = entry hi, i < 16
+const NOTE_RL4_BASE: u32 = 0x4747_0100; // 0x22a0 runlist 4 base (4K units)
+const NOTE_RL4_INFO: u32 = 0x4747_0101; // 0x22a4 runlist 4 info (count, pending)
+const NOTE_RL4_ENTRY_BASE: u32 = 0x4747_0102; // + i*2 = entry lo, + i*2+1 = entry hi, i < 16
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -4101,6 +4104,41 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    // hwtest 11: the builder that actually runs runlist 0 on GM107 is `ChannelTable::submit_runlist`
+    // (`src/nvidia/src/rmapi/channel.rs:2144-2207`), not `uvm_submit_ce_runlist` — which is why
+    // the hwtest 10 chid notes never printed (`uvm_rl_entries[0]` is empty there). These two
+    // hooks let the real builder report what it wrote.
+    fn single_channel_tsgs(&mut self, _gpu: u32) -> bool {
+        self.arch_mode.is_legacy_8b_runlist()
+    }
+
+    fn channel_scheduled(
+        &mut self,
+        _gpu: u32,
+        runlist: u32,
+        tsg: u32,
+        chid: u32,
+        instance: Instance,
+    ) {
+        let slot = chid & 0x1f;
+        self.note_bringup(NOTE_RL_CH_GROUP_BASE + slot, tsg);
+        self.note_bringup(
+            NOTE_RL_CH_CTX_LO_BASE + slot,
+            self.pramin_read32(instance.address + 0x210),
+        );
+        self.note_bringup(
+            NOTE_RL_CH_CTX_HI_BASE + slot,
+            self.pramin_read32(instance.address + 0x214),
+        );
+        // Nouveau writes the runlist id into CCSR bits 16-19 at channel init
+        // (`gpfifogk104.c:191`); ours were always 0. Done here rather than at bind time
+        // because the bind path does not know the runlist, and it still lands before the
+        // submit that lets PFIFO parse the list.
+        let reg = CCSR_BASE + 4 + 8 * u64::from(chid);
+        let cur = self.rd32(reg);
+        self.wr32(reg, (cur & !0x000f_0000) | ((runlist & 0xf) << 16));
+    }
+
     fn runlist_submit(&mut self, _gpu: u32, runlist: u32) -> NvStatus {
         let rl = runlist as usize;
         if rl >= MAX_RUNLISTS {
@@ -4161,7 +4199,7 @@ impl Engine for LiveEngine {
             self.note_bringup(NOTE_RL0_BASE, rl_base);
             self.note_bringup(NOTE_RL0_INFO, info);
             if rl_base != 0 {
-                let count = (info & 0xffff).min(9u32);
+                let count = (info & 0xffff).min(16u32);
                 let addr = u64::from(rl_base) << 12;
                 for i in 0..count {
                     let entry = addr + u64::from(i) * 8;
@@ -4171,6 +4209,29 @@ impl Engine for LiveEngine {
                     );
                     self.note_bringup(
                         NOTE_RL0_ENTRY_BASE + i * 2 + 1,
+                        self.pramin_read32(entry + 4),
+                    );
+                }
+            }
+        }
+        // hwtest 11: runlist 4 DOES schedule (PBDMA1 holds chid 8), so dump it the same way
+        // as runlist 0 and compare the two shapes byte for byte.
+        if runlist == 4 {
+            let rl_base = self.rd32(0x22a0);
+            let info = self.rd32(0x22a4);
+            self.note_bringup(NOTE_RL4_BASE, rl_base);
+            self.note_bringup(NOTE_RL4_INFO, info);
+            if rl_base != 0 {
+                let count = (info & 0xffff).min(16u32);
+                let addr = u64::from(rl_base) << 12;
+                for i in 0..count {
+                    let entry = addr + u64::from(i) * 8;
+                    self.note_bringup(
+                        NOTE_RL4_ENTRY_BASE + i * 2,
+                        self.pramin_read32(entry),
+                    );
+                    self.note_bringup(
+                        NOTE_RL4_ENTRY_BASE + i * 2 + 1,
                         self.pramin_read32(entry + 4),
                     );
                 }
@@ -5566,6 +5627,26 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_channel(gpu, entry),
             None => status::INVALID_STATE,
+        }
+    }
+
+    fn single_channel_tsgs(&mut self, gpu: u32) -> bool {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.single_channel_tsgs(gpu),
+            None => false,
+        }
+    }
+
+    fn channel_scheduled(
+        &mut self,
+        gpu: u32,
+        runlist: u32,
+        tsg: u32,
+        chid: u32,
+        instance: Instance,
+    ) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.channel_scheduled(gpu, runlist, tsg, chid, instance);
         }
     }
 
