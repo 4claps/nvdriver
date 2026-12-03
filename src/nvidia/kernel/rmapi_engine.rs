@@ -333,19 +333,38 @@ const NOTE_GM107_REPLAY: u32 = 0x4747_000b; // replay_init_lists_gm107 NvStatus
 const NOTE_GM107_SAVE: u32 = 0x4747_000c; // fecs_golden_save NvStatus
 const NOTE_GM107_SAVE_MB0: u32 = 0x4747_000d; // 0x409800 after save
 const NOTE_GM107_SAVE_RES: u32 = 0x4747_000e; // 0x409804 after save
-// FECS halt/fault state around the bind (CPUCTL 0x409100, GPCCS 0x41a100, GR_CUR_CTX
-// 0x409b00/0x409b04, MMU replayable-fault interrupt NV_PMC_INTR_EN_SET(0) 0x160 bit 0x200).
+// FECS halt state around the bind (CPUCTL 0x409100, GPCCS 0x41a100, GR_CUR_CTX
+// 0x409b00/0x409b04). The 0x160 replayable-fault register is Volta-only; dropped.
 const NOTE_GM107_CPUCTL_IDLE: u32 = 0x4747_000f; // CPUCTL after wait_gr_idle
 const NOTE_GM107_CPUCTL_PRE: u32 = 0x4747_0010; // CPUCTL entering bind (after reset)
 const NOTE_GM107_GPCCS_PRE: u32 = 0x4747_0011; // GPCCS entering bind
 const NOTE_GM107_CURCTX_PRE: u32 = 0x4747_0012; // GR_CUR_CTX entering bind
 const NOTE_GM107_CURCTX_HI_PRE: u32 = 0x4747_0013; // 0x409b04 entering bind
-const NOTE_GM107_FAULT_PRE: u32 = 0x4747_0014; // 0x160 entering bind
 const NOTE_GM107_CPUCTL_POST: u32 = 0x4747_0015; // CPUCTL leaving bind
 const NOTE_GM107_GPCCS_POST: u32 = 0x4747_0016; // GPCCS leaving bind
 const NOTE_GM107_CURCTX_POST: u32 = 0x4747_0017; // GR_CUR_CTX leaving bind
 const NOTE_GM107_CURCTX_HI_POST: u32 = 0x4747_0018; // 0x409b04 leaving bind
-const NOTE_GM107_FAULT_POST: u32 = 0x4747_0019; // 0x160 leaving bind
+// Readback of what FECS reads: instance-block words inst+0x200..0x214 and the PDE/PTE
+// for GOLDEN_CTX_VA. A 128K big-page size would make walk_va(va,16) pick PDE index
+// 0x40 instead of 0x20, so FECS would fetch an empty PDE and fault.
+const NOTE_GM107_RB_200: u32 = 0x4747_001a; // inst+0x200 (PDB word)
+const NOTE_GM107_RB_204: u32 = 0x4747_001b; // inst+0x204 (PDB hi)
+const NOTE_GM107_RB_208: u32 = 0x4747_001c; // inst+0x208 (VA limit lo)
+const NOTE_GM107_RB_20c: u32 = 0x4747_001d; // inst+0x20c (VA limit hi)
+const NOTE_GM107_RB_210: u32 = 0x4747_001e; // inst+0x210 (WFI/GR-ctx lo)
+const NOTE_GM107_RB_214: u32 = 0x4747_001f; // inst+0x214 (WFI/GR-ctx hi)
+const NOTE_GM107_PDE_LO: u32 = 0x4747_0020; // PDE for GOLDEN_CTX_VA (lo)
+const NOTE_GM107_PDE_HI: u32 = 0x4747_0021; // PDE for GOLDEN_CTX_VA (hi)
+const NOTE_GM107_PTE_LO: u32 = 0x4747_0022; // PTE for GOLDEN_CTX_VA (lo)
+const NOTE_GM107_PTE_HI: u32 = 0x4747_0023; // PTE for GOLDEN_CTX_VA (hi)
+// Maxwell MMU fault dump after a bind timeout (nouveau gk104_fifo_fault): PFIFO
+// intr 0x2100 (bit 28 = MMU fault), faulting-unit mask 0x259c, MMU control 0x100c80
+// (big-page size), and per faulting unit 0x2800+unit*0x10 (+0 inst, +4 VA lo, +8 VA
+// hi, +0xc info).
+const NOTE_GM107_FAULT_INTR: u32 = 0x4747_0024; // 0x2100
+const NOTE_GM107_FAULT_UNITS: u32 = 0x4747_0025; // 0x259c
+const NOTE_GM107_FAULT_MMUCTL: u32 = 0x4747_0026; // 0x100c80
+const NOTE_GM107_FAULT_UNIT_BASE: u32 = 0x4747_0030; // + unit*4 + field (unit 0..15)
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -2962,6 +2981,31 @@ impl LiveEngine {
         note(NOTE_GM107_INST, inst as u32);
         note(NOTE_GM107_PDE, pdb_lo);
 
+        // Read back what FECS reads: the instance-block words and the PDE/PTE for
+        // GOLDEN_CTX_VA. A 128K big-page size would make walk_va(va,16) compute PDE
+        // index 0x40 instead of 0x20, so FECS would fetch an empty PDE and fault.
+        note(NOTE_GM107_RB_200, self.pramin_read32(inst + 0x200));
+        note(NOTE_GM107_RB_204, self.pramin_read32(inst + 0x204));
+        note(NOTE_GM107_RB_208, self.pramin_read32(inst + 0x208));
+        note(NOTE_GM107_RB_20c, self.pramin_read32(inst + 0x20c));
+        note(NOTE_GM107_RB_210, self.pramin_read32(inst + 0x210));
+        note(NOTE_GM107_RB_214, self.pramin_read32(inst + 0x214));
+        let gw = mmu_v1::walk_va(GOLDEN_CTX_VA, 16).ok();
+        if gw.is_some() {
+            let w = gw.unwrap();
+            let pde_addr = pde + u64::from(w.pde_index) * 8;
+            let pde_lo = self.pramin_read32(pde_addr);
+            let pde_hi = self.pramin_read32(pde_addr + 4);
+            note(NOTE_GM107_PDE_LO, pde_lo);
+            note(NOTE_GM107_PDE_HI, pde_hi);
+            let dec = mmu_v1::decode_pde_multi(u64::from(pde_lo) | (u64::from(pde_hi) << 32));
+            if dec.addr_small != 0 {
+                let pte_addr = dec.addr_small + u64::from(w.small_pte_index) * 8;
+                note(NOTE_GM107_PTE_LO, self.pramin_read32(pte_addr));
+                note(NOTE_GM107_PTE_HI, self.pramin_read32(pte_addr + 4));
+            }
+        }
+
         // Golden header word required before FECS method 0x09 (`_nv033210rm`).
         self.pramin_write32(self.gr_ctx_vram + 0x1c, 1);
 
@@ -2982,7 +3026,6 @@ impl LiveEngine {
         note(NOTE_GM107_GPCCS_PRE, self.rd32(0x41a100));
         note(NOTE_GM107_CURCTX_PRE, self.rd32(0x409b00));
         note(NOTE_GM107_CURCTX_HI_PRE, self.rd32(0x409b04));
-        note(NOTE_GM107_FAULT_PRE, self.rd32(0x160));
         if st != NvStatus::OK {
             return false;
         }
@@ -2996,8 +3039,23 @@ impl LiveEngine {
         note(NOTE_GM107_GPCCS_POST, self.rd32(0x41a100));
         note(NOTE_GM107_CURCTX_POST, self.rd32(0x409b00));
         note(NOTE_GM107_CURCTX_HI_POST, self.rd32(0x409b04));
-        note(NOTE_GM107_FAULT_POST, self.rd32(0x160));
         if st != NvStatus::OK {
+            // Maxwell MMU fault dump (nouveau gk104_fifo_fault): did a fault fire,
+            // which units, and the VA/inst it faulted on. 0x100c80 also reveals the
+            // big-page size (64K vs 128K).
+            note(NOTE_GM107_FAULT_INTR, self.rd32(0x2100));
+            note(NOTE_GM107_FAULT_MMUCTL, self.rd32(0x100c80));
+            let fid = self.rd32(0x259c);
+            note(NOTE_GM107_FAULT_UNITS, fid);
+            for unit in 0u32..16 {
+                if fid & (1u32 << unit) != 0 {
+                    let fb = 0x2800 + unit * 0x10;
+                    note(NOTE_GM107_FAULT_UNIT_BASE + unit * 4 + 0, self.rd32(fb as u64));
+                    note(NOTE_GM107_FAULT_UNIT_BASE + unit * 4 + 1, self.rd32((fb + 4) as u64));
+                    note(NOTE_GM107_FAULT_UNIT_BASE + unit * 4 + 2, self.rd32((fb + 8) as u64));
+                    note(NOTE_GM107_FAULT_UNIT_BASE + unit * 4 + 3, self.rd32((fb + 0xc) as u64));
+                }
+            }
             return false;
         }
         let st = gr_golden::replay_init_lists_gm107(self, &regions, r6);
