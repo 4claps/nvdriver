@@ -659,7 +659,8 @@ pub fn create_golden<I: Io>(
 ///
 /// Sequence: `wait_gr_idle` -> `ctxsw_reset` (`_nv031734rm`) -> `fecs_bind`
 /// (`_nv031605rm`, method `0x03`) -> `replay_init_lists_gm107` (`_nv033275rm`
-/// GM10x subset) -> `fecs_golden_save` (`_nv013582rm` mode 2, method `0x09`).
+/// GM10x subset) -> `fecs_golden_save` (`_nv013582rm` mode 2, method `0x09`) ->
+/// `fecs_unload_ctx` (`_nv033702rm`) -> `wait_gr_idle`.
 pub fn create_golden_gm107<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
@@ -682,7 +683,18 @@ pub fn create_golden_gm107<I: Io>(
     if st != NvStatus::OK {
         return st;
     }
-    fecs_golden_save(io, inst_block_phys)
+    let st = fecs_golden_save(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return st;
+    }
+    // `_nv033702rm`: unload the golden scratch context and clear bit 31 of GR_CUR_CTX.
+    // Without this FECS keeps the scratch context current and the host's first real
+    // context switch never happens (hwtest 5 hang on the die).
+    let st = fecs_unload_ctx(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return st;
+    }
+    wait_gr_idle(io)
 }
 
 /// GM107 subset of `_nv033275rm`: replays the four GR-netlist register lists onto
@@ -987,6 +999,10 @@ mod tests {
         assert!(gr
             .writes
             .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
+        // Golden scratch context unloaded (`_nv033702rm`): save (0x01) + GR_CUR_CTX bit 31
+        // cleared, as GV100 create_golden does.
+        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
+        assert!(gr.writes.contains(&(GR_CUR_CTX, 0x007f_db90)));
         // Floorsweep uses the GM107 hardware counts (3 GPC, 12 TPC), not GV100 6/40.
         assert!(gr.writes.contains(&(CWD_FS, (12 << 8) | 3)));
         // sw_ctx_load (region 5) and sw_non_ctx_load (region 6) replayed.

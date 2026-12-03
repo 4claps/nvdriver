@@ -366,6 +366,13 @@ const NOTE_GM107_FAULT_INTR: u32 = 0x4747_0024; // 0x2100
 const NOTE_GM107_FAULT_UNITS: u32 = 0x4747_0025; // 0x259c
 const NOTE_GM107_FAULT_MMUCTL: u32 = 0x4747_0026; // 0x100c80
 const NOTE_GM107_FAULT_UNIT_BASE: u32 = 0x4747_0030; // + unit*4 + field (unit 0..15)
+// Golden scratch-context unload (`_nv033702rm`, GV100 create_golden steps 6-7). hwtest 5:
+// the GM107 path stopped after the save, FECS kept the scratch context current
+// (`0x409b00 = 0x800fcb9f`) and the host's first real context switch never happened.
+const NOTE_GM107_UNLOAD: u32 = 0x4747_0027; // fecs_unload_ctx NvStatus
+const NOTE_GM107_UNLOAD_MB0: u32 = 0x4747_0028; // 0x409800 after unload
+const NOTE_GM107_UNLOAD_CURCTX: u32 = 0x4747_0029; // GR_CUR_CTX 0x409b00 after unload
+const NOTE_GM107_IDLE_POST: u32 = 0x4747_002a; // wait_gr_idle after unload
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -3088,6 +3095,24 @@ impl LiveEngine {
         note(NOTE_GM107_SAVE, st.0);
         note(NOTE_GM107_SAVE_MB0, self.rd32(0x409800));
         note(NOTE_GM107_SAVE_RES, self.rd32(0x409804));
+        if st != NvStatus::OK {
+            return false;
+        }
+        // `_nv033702rm` (GV100 create_golden step 6): unload the golden scratch context —
+        // FECS bind (`0x03`) + save/unload (`0x01`) — then clear bit 31 of GR_CUR_CTX.
+        // hwtest 5: without this FECS keeps the scratch context current and the host's
+        // first real context switch never happens (hang). Expect status 0 and `0x409b00`
+        // with bit 31 clear.
+        let st = gr_golden::fecs_unload_ctx(self, inst);
+        note(NOTE_GM107_UNLOAD, st.0);
+        note(NOTE_GM107_UNLOAD_MB0, self.rd32(0x409800));
+        note(NOTE_GM107_UNLOAD_CURCTX, self.rd32(0x409b00));
+        if st != NvStatus::OK {
+            return false;
+        }
+        // Step 7 as GV100 does: GR must be idle again before the host schedules real work.
+        let st = gr_golden::wait_gr_idle(self);
+        note(NOTE_GM107_IDLE_POST, st.0);
         st == NvStatus::OK
     }
 
