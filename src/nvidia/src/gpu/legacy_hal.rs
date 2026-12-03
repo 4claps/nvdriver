@@ -339,6 +339,28 @@ pub mod mmu_v1 {
         Some((pde_idx, pte_idx))
     }
 
+    /// Big-page shift for MMU v1, taken from hardware `NV_PFB_PRI_MMU_CTRL` (`0x100c80`)
+    /// bit 0 (`vm_pg_size`): 0 = 128 KiB big pages (shift 17, each PDE covers 128 MiB),
+    /// 1 = 64 KiB big pages (shift 16, 64 MiB). Read-only: RM leaves 128 KiB on GM107
+    /// (hwtest 4 read `0x00208000` on the die), and the driver never writes the register.
+    #[inline]
+    pub const fn big_page_shift_from_mmuctl(mmuctl: u32) -> u8 {
+        if mmuctl & 1 != 0 {
+            16
+        } else {
+            17
+        }
+    }
+
+    /// Bytes of one small (4 KiB) PTE table covered by a single PDE entry: the PDE spans
+    /// `1 << (big_page_shift + 10)` bytes of VA = `1 << (big_page_shift - 2)` entries at
+    /// 8 bytes = `1 << (big_page_shift + 1)` bytes (256 KiB at 128 KiB big pages, 128 KiB
+    /// at 64 KiB).
+    #[inline]
+    pub const fn small_pt_bytes(big_page_shift: u8) -> u64 {
+        1u64 << (big_page_shift as u64 + 1)
+    }
+
     pub const NV_MMU_PTE_KIND_PITCH: u8 = 0x00;
     pub const NV_MMU_PTE_KIND_SMSKED_MESSAGE: u8 = 0xca;
 
@@ -2214,5 +2236,35 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+    }
+
+    #[test]
+    fn gm107_big_page_shift_from_hw_drives_pde_index_and_small_pt_size() {
+        // hwtest 4 on the die: NV_PFB_PRI_MMU_CTRL (0x100c80) = 0x00208000, bit 0 = 0
+        // -> 128 KiB big pages (shift 17); bit 0 = 1 -> 64 KiB (shift 16).
+        assert_eq!(mmu_v1::big_page_shift_from_mmuctl(0x0020_8000), 17);
+        assert_eq!(mmu_v1::big_page_shift_from_mmuctl(0x0020_8001), 16);
+
+        // GOLDEN_CTX_VA 0x1_0040_0000: with 128 KiB big pages the MMU reads PDE index
+        // 0x20 (hwtest 4's fault); the old hardcoded shift 16 filled 0x40 instead.
+        let walk_128k = mmu_v1::walk_va(
+            0x1_0040_0000,
+            mmu_v1::big_page_shift_from_mmuctl(0x0020_8000),
+        )
+        .unwrap();
+        let walk_64k = mmu_v1::walk_va(
+            0x1_0040_0000,
+            mmu_v1::big_page_shift_from_mmuctl(0x0020_8001),
+        )
+        .unwrap();
+        assert_eq!(walk_128k.pde_index, 0x20);
+        assert_eq!(walk_64k.pde_index, 0x40);
+        assert_eq!(walk_128k.small_pte_index, 0x400);
+        assert_eq!(walk_64k.small_pte_index, 0x400);
+
+        // Small PT sized from the shift: 32768 PTEs (256 KiB) at 128 KiB big pages,
+        // 16384 PTEs (128 KiB) at 64 KiB.
+        assert_eq!(mmu_v1::small_pt_bytes(17), 0x4_0000);
+        assert_eq!(mmu_v1::small_pt_bytes(16), 0x2_0000);
     }
 }
