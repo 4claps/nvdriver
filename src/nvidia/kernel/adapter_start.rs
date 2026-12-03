@@ -1733,6 +1733,9 @@ fn boot_gm10x_ctxsw(
     )
     .map_err(|_| -22)?;
     let region = |id: u32| netlist.get(id).map(|r| r.bytes).ok_or(-22);
+    // Hand the decoded netlist to `activate_legacy` (which owns the VRAM allocator)
+    // so it can replay regions 4/5/6/7 and save the golden context (FECS `0x09`).
+    crate::rmapi_engine::stash_gm107_netlist(decoded);
     let (fecs_data, fecs_code) = (region(0)?, region(1)?);
     let (gpccs_data, gpccs_code) = (region(2)?, region(3)?);
 
