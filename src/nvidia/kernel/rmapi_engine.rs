@@ -316,6 +316,24 @@ const NOTE_IRQ_STORM: u32 = 0x4952_0002;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 
+// GM107 golden-context bringup diagnostics (die 06:00.0 hardware test): which
+// golden step failed, the FECS mailbox/result after bind and save, the GPC/TPC
+// counts read from hardware, and the instance-block / PDB addresses.
+const NOTE_GM107_PREP: u32 = 0x4747_0001; // 1=no netlist, 2=parse fail
+const NOTE_GM107_GPC: u32 = 0x4747_0002; // GPC count read
+const NOTE_GM107_TPC: u32 = 0x4747_0003; // total TPC count read
+const NOTE_GM107_INST: u32 = 0x4747_0004; // instance block phys (low 32)
+const NOTE_GM107_PDE: u32 = 0x4747_0005; // PDB word written at inst+0x200
+const NOTE_GM107_IDLE: u32 = 0x4747_0006; // wait_gr_idle NvStatus
+const NOTE_GM107_RESET: u32 = 0x4747_0007; // ctxsw_reset NvStatus
+const NOTE_GM107_BIND: u32 = 0x4747_0008; // fecs_bind NvStatus
+const NOTE_GM107_BIND_MB0: u32 = 0x4747_0009; // 0x409800 after bind
+const NOTE_GM107_BIND_RES: u32 = 0x4747_000a; // 0x409804 after bind
+const NOTE_GM107_REPLAY: u32 = 0x4747_000b; // replay_init_lists_gm107 NvStatus
+const NOTE_GM107_SAVE: u32 = 0x4747_000c; // fecs_golden_save NvStatus
+const NOTE_GM107_SAVE_MB0: u32 = 0x4747_000d; // 0x409800 after save
+const NOTE_GM107_SAVE_RES: u32 = 0x4747_000e; // 0x409804 after save
+
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
 /// and PCE 1 + PCE 8 in NVLink mode (`GV100_NVLINK_PCE2LCE`). Reserved top TSG/ChID `0xffe`.
@@ -2850,8 +2868,12 @@ impl LiveEngine {
     fn run_gm107_golden(&mut self, ctx_size: u64) -> bool {
         use nv_rs_core::gpu::{gr_golden, gr_netlist};
         const EMPTY_REGION: &[u8] = &[];
+        let pci = self.pci;
+        let note = |code: u32, value: u32| unsafe { nv_rs_bringup_note(pci, code, value) };
+
         let decoded_opt = gm107_netlist_ref();
         if decoded_opt.is_none() {
+            note(NOTE_GM107_PREP, 1);
             return false;
         }
         let decoded = decoded_opt.unwrap();
@@ -2860,6 +2882,7 @@ impl LiveEngine {
             gr_netlist::Limits { max_bytes: decoded.len(), max_regions: 4096 },
         ).ok();
         if parsed_opt.is_none() {
+            note(NOTE_GM107_PREP, 2);
             return false;
         }
         let nl = parsed_opt.unwrap();
@@ -2880,6 +2903,8 @@ impl LiveEngine {
             counts[i] = tpc;
             total_tpcs += u32::from(tpc);
         }
+        note(NOTE_GM107_GPC, u32::from(gpc_count));
+        note(NOTE_GM107_TPC, total_tpcs);
         let regions = gr_golden::GoldenRegions {
             sw_bundle_init: r4,
             sw_ctx_load: r5,
@@ -2921,10 +2946,41 @@ impl LiveEngine {
         let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
         self.pramin_write32(inst + 0x210, wfi_lo);
         self.pramin_write32(inst + 0x214, wfi_hi);
+        note(NOTE_GM107_INST, inst as u32);
+        note(NOTE_GM107_PDE, pdb_lo);
 
         // Golden header word required before FECS method 0x09 (`_nv033210rm`).
         self.pramin_write32(self.gr_ctx_vram + 0x1c, 1);
-        let st = gr_golden::create_golden_gm107(self, inst, &regions, r6);
+
+        // Instrumented golden sequence (mirrors create_golden_gm107 step-for-step)
+        // so the hardware test can see which step failed and the FECS mailbox/result
+        // after the bind and after the save.
+        let st = gr_golden::wait_gr_idle(self);
+        note(NOTE_GM107_IDLE, st.0);
+        if st != NvStatus::OK {
+            return false;
+        }
+        let st = gr_golden::ctxsw_reset(self);
+        note(NOTE_GM107_RESET, st.0);
+        if st != NvStatus::OK {
+            return false;
+        }
+        let st = gr_golden::fecs_bind(self, inst);
+        note(NOTE_GM107_BIND, st.0);
+        note(NOTE_GM107_BIND_MB0, self.rd32(0x409800));
+        note(NOTE_GM107_BIND_RES, self.rd32(0x409804));
+        if st != NvStatus::OK {
+            return false;
+        }
+        let st = gr_golden::replay_init_lists_gm107(self, &regions, r6);
+        note(NOTE_GM107_REPLAY, st.0);
+        if st != NvStatus::OK {
+            return false;
+        }
+        let st = gr_golden::fecs_golden_save(self, inst);
+        note(NOTE_GM107_SAVE, st.0);
+        note(NOTE_GM107_SAVE_MB0, self.rd32(0x409800));
+        note(NOTE_GM107_SAVE_RES, self.rd32(0x409804));
         st == NvStatus::OK
     }
 
