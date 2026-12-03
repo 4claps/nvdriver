@@ -398,6 +398,24 @@ const NOTE_GM107_CHK_SMDBGR: u32 = 0x4747_0073; // 0x419e10
 const NOTE_GM107_PMC_GOLDEN: u32 = 0x4747_0074; // 0x200 after the golden + CE resets
 const NOTE_GM107_PMC_END: u32 = 0x4747_0075; // 0x200 at the end of activate_legacy
 
+// hwtest 8 lead: the channel CCSR words. CCSR(2) (`0x800014`) reads `0x12000000` on this die
+// (and so do chid 0/1/2), which in the `hw_ccsr_gk20a.h` field layout (enable = bit 0,
+// enable_set = bit 10, enable_clr = bit 11, runlist = bits 16-19, status = bits 24-27, busy =
+// bit 28) means: enable CLEAR, status 2 = PENDING_CTX_RELOAD, busy. Note the enable write and
+// then CCSR(2) at each stage of the CUDA-context bring-up to find where the enable bit is lost
+// (or whether it was ever set). `0x800014` is `CCSR_BASE + 4 + 8 * 2`.
+const CCSR_CH2_STATUS: u64 = 0x80_0014;
+const NOTE_CCSR_EN_CHID: u32 = 0x4747_0080; // channel handed to enable()
+const NOTE_CCSR_EN_WRITTEN: u32 = 0x4747_0081; // exact word written to CCSR(ch)
+const NOTE_CCSR_EN_STATUS: u32 = 0x4747_0082; // CCSR(ch) read back after the write
+const NOTE_CCSR_POST_SUBMIT: u32 = 0x4747_0083; // CCSR(2) after the runlist 0 submit
+const NOTE_CCSR_POST_KICK: u32 = 0x4747_0084; // CCSR(2) as our submit returns to RM (GP_PUT kick
+    // + doorbell are host-side, so this is the closest in-driver point)
+const NOTE_CCSR_IN_WAIT: u32 = 0x4747_0085; // CCSR(2) in service_interrupts (the host's wait)
+const NOTE_RL0_BASE: u32 = 0x4747_0086; // 0x2280 runlist 0 base (4K units)
+const NOTE_RL0_INFO: u32 = 0x4747_0087; // 0x2284 runlist 0 info (count, pending at bit 20)
+const NOTE_RL0_ENTRY_BASE: u32 = 0x4747_0090; // + i*2 = entry lo, + i*2+1 = entry hi, i < 9
+
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
 /// and PCE 1 + PCE 8 in NVLink mode (`GV100_NVLINK_PCE2LCE`). Reserved top TSG/ChID `0xffe`.
@@ -1465,6 +1483,10 @@ impl LiveEngine {
         let gpu_id = self.gpu_id;
         let _ = self.bind(gpu_id, hw_chid, bind_word);
         let _ = self.enable(gpu_id, hw_chid);
+        // hwtest 8 order check against the stock RM trace (`bind` -> `enable_set` -> TLB
+        // invalidate -> runlist submit): this path bound and enabled but never invalidated the
+        // TLB, so PFIFO could parse the runlist against stale TLB entries for the new PDB.
+        self.flush_tlb(pde3);
         Some(inst)
     }
 
@@ -1485,6 +1507,10 @@ impl LiveEngine {
             return;
         }
         let _ = self.runlist_submit(gpu_id, runlist);
+        // hwtest 8: RM writes GP_PUT in the channel's USERD page and rings the usermode doorbell
+        // (`0x810090`) around this call, so this is the closest in-driver point to "after the
+        // kick".
+        self.note_bringup(NOTE_CCSR_POST_KICK, self.rd32(CCSR_CH2_STATUS));
     }
 
     /// Phase 1 of `_nv028267rm` UVM CE channel teardown: disable channel, preempt TSG, bus flush.
@@ -2860,6 +2886,15 @@ impl LiveEngine {
         self.last_throttle = ThermalThrottleLevel::Nominal;
     }
 
+    /// hwtest 8: record a bring-up note from anywhere in the engine (no-op without a BAR0
+    /// handle). Same sink as the `note` closures in `activate_legacy`/`run_gm107_golden`.
+    #[inline(never)]
+    fn note_bringup(&self, code: u32, value: u32) {
+        if !self.pci.is_null() {
+            unsafe { nv_rs_bringup_note(self.pci, code, value) };
+        }
+    }
+
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
@@ -3495,6 +3530,9 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() {
             return;
         }
+        // hwtest 8: the host spins here while `cuCtxCreate` waits for the context to load, so
+        // this note holds the last CCSR(2) seen during the wait.
+        self.note_bringup(NOTE_CCSR_IN_WAIT, self.rd32(CCSR_CH2_STATUS));
         let fifo = self.rd32(0x2100);
         if (fifo & 0x4000_0000) != 0 {
             let rl_evt = self.rd32(0x2a00);
@@ -3819,6 +3857,13 @@ impl Engine for LiveEngine {
         let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
+            // hwtest 8: which channel was enabled, the exact word written, and the read-back.
+            self.note_bringup(NOTE_CCSR_EN_CHID, channel);
+            self.note_bringup(
+                NOTE_CCSR_EN_WRITTEN,
+                cur | legacy_fifo::NV_PCCSR_CHANNEL_ENABLE_SET,
+            );
+            self.note_bringup(NOTE_CCSR_EN_STATUS, self.rd32(reg));
         } else {
             self.wr32(reg, cur | 0x400);
         }
@@ -3986,6 +4031,32 @@ impl Engine for LiveEngine {
             unsafe { nv_rs_os_busy_us(1) };
         }
         self.runlist_flip[rl] ^= 1;
+        if runlist == 0 {
+            // hwtest 8: CCSR(2) right after the runlist 0 submit, plus the runlist 0 dump
+            // (base from `0x2280` in 4K units, count from `0x2284`) so the next run can check
+            // whether the entries are the Maxwell 8-byte format (`_nv040406rm`, what
+            // `runlist_channel` writes on this arch) or GV100's 16-byte ones.
+            self.note_bringup(NOTE_CCSR_POST_SUBMIT, self.rd32(CCSR_CH2_STATUS));
+            let rl_base = self.rd32(0x2280);
+            let info = self.rd32(0x2284);
+            self.note_bringup(NOTE_RL0_BASE, rl_base);
+            self.note_bringup(NOTE_RL0_INFO, info);
+            if rl_base != 0 {
+                let count = (info & 0xffff).min(9u32);
+                let addr = u64::from(rl_base) << 12;
+                for i in 0..count {
+                    let entry = addr + u64::from(i) * 8;
+                    self.note_bringup(
+                        NOTE_RL0_ENTRY_BASE + i * 2,
+                        self.pramin_read32(entry),
+                    );
+                    self.note_bringup(
+                        NOTE_RL0_ENTRY_BASE + i * 2 + 1,
+                        self.pramin_read32(entry + 4),
+                    );
+                }
+            }
+        }
         if cleared {
             status::OK
         } else {

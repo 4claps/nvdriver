@@ -1552,7 +1552,14 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    // hwtest 8: enable_set is bit 10 (`0x400`), not bit 8. `hw_ccsr_gk20a.h`
+    // `ccsr_channel_enable_set_true_f` returns `0x400` and `ccsr_channel_enable_clr_true_f`
+    // returns `0x800`; `channel_gk20a.c` enables with the former. The stock RM trace agrees
+    // (`W 0x800014 = 0x11000400`), and the GV100 branch of `LiveEngine::enable` already writes
+    // `cur | 0x400`. With `0x100` the write lands on a non-field bit, so the channel never
+    // enables and CCSR(2) keeps reading back `0x12000000` (enable clear, status 2 =
+    // PENDING_CTX_RELOAD, busy).
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -1656,7 +1663,7 @@ pub mod fifo {
         }
     }
 
-    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x100`.
+    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x400` (enable_set).
     pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32) -> MmioOp {
         MmioOp::Write32 {
             reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,
@@ -2182,7 +2189,7 @@ mod tests {
             fifo::ccsr_enable_mmio(5, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(
