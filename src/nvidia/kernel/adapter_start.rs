@@ -1616,6 +1616,12 @@ const NOTE_LEGACY_CTXSW: u32 = 0x4c47_0007;
 /// stages are noted in rmapi_engine as 47470074 / 47470075).
 const NOTE_LEGACY_PMC_WARM: u32 = 0x4c47_0008; // first BAR0 read of this bring-up
 const NOTE_LEGACY_PMC_CTXSW: u32 = 0x4c47_0009; // after boot_gm10x_ctxsw
+// hwtest 10: nouveau's GM107 bring-up order (`nvkm_mc_reset` of PFIFO bit 8 + GR bit 12, then
+// `gk104_fifo_init`) run before the FECS ctxsw, since `0x2640` still said "TSG 2" before our
+// first submit in tests 6-10.
+const NOTE_LEGACY_PMC_RESET: u32 = 0x4c47_000a; // 0x200 after the PFIFO/GR mc reset
+const NOTE_LEGACY_PBDMA_ENABLE: u32 = 0x4c47_000b; // 0x204 read back after writing all ones
+const NOTE_LEGACY_PBDMA_MAP: u32 = 0x4c47_000c; // 0x2390 PBDMA0 -> runlist map
 
 /// GM10x GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
 const GM10X_NETLIST: u32 = 0x114_82b8;
@@ -1678,6 +1684,58 @@ fn gm10x_fecs_method(guard: &mut LockedGpuRegisters, method: u32, data: u32) -> 
         unsafe { nv_rs_os_busy_us(20) };
     }
     Err(-110)
+}
+
+/// hwtest 10: nouveau's GM107 bring-up order, run before the FECS ctxsw.
+///
+/// 1. PMC reset of PFIFO (bit 8) and GR (bit 12): mask off, mask on, read back. Nouveau's
+///    `gk104_mc_reset[]` lists only FIFO (bit 8) plus PMU (bit 13); bit 12 is the GR bit from
+///    the pre-GK104 tables (`subdev/mc/gf100.c:30`), included here as requested.
+/// 2. `gk104_fifo_init` (`engine/fifo/gk104.c:665-691`): PBDMA enable, per-PBDMA `0x4013c`
+///    mask / `0x40108` INTR ack / `0x4010c` INTREN plus the HCE pair `0x40148`/`0x4014c`,
+///    `0x2254` BAR1 base, `0x2100` PFIFO intr ack, `0x2140` control enable.
+///
+/// Tests 6-10 all saw `0x2640` = `0x10021002` ("TSG 2") before our first submit with the
+/// runlists unschedulable-looking; this is what nouveau leaves behind before any runlist work.
+#[inline(never)]
+fn gm107_mc_reset_and_fifo_init(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut core::ffi::c_void,
+) {
+    const PMC_RESET_PFIFO_GR: u32 = 0x0000_1100; // bit 8 = PFIFO, bit 12 = GR
+    let pmc = guard.read(0x200).unwrap_or(0);
+    let _ = guard.write(0x200, pmc & !PMC_RESET_PFIFO_GR);
+    let cleared = guard.read(0x200).unwrap_or(0);
+    let _ = guard.write(0x200, cleared | PMC_RESET_PFIFO_GR);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PMC_RESET, guard.read(0x200).unwrap_or(0));
+    }
+    // Nouveau counts PBDMAs by writing all-ones to the enable register and popping the read
+    // back (`engine/fifo/gk104.c:597-598`), then enables `(1 << n) - 1` (`:672`).
+    let _ = guard.write(0x204, 0xffff_ffff);
+    let enable = guard.read(0x204).unwrap_or(0);
+    let pbdma_nr = usize::min(enable.count_ones() as usize, 8usize);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PBDMA_ENABLE, enable);
+    }
+    let _ = guard.write(0x204, (1u32 << pbdma_nr) - 1u32);
+    for i in 0..pbdma_nr {
+        let base = 0x40100u32 + (i as u32) * 0x2000u32;
+        let ctl = guard.read(base + 0x3c).unwrap_or(0);
+        let _ = guard.write(base + 0x3c, ctl & !0x1000_0100u32);
+        let _ = guard.write(base + 0x08, 0xffff_ffff);
+        let _ = guard.write(base + 0x0c, 0xffff_feff);
+        let _ = guard.write(base + 0x48, 0xffff_ffff);
+        let _ = guard.write(base + 0x4c, 0xffff_ffff);
+    }
+    // Nouveau ORs the BAR1 offset of the user context into `0x2254` (`fifo->user.bar.offset
+    // >> 12`); we keep 0, which is what activate_legacy already writes there.
+    let _ = guard.write(0x2254, 0x1000_0000);
+    let _ = guard.write(0x2100, 0xffff_ffff);
+    let _ = guard.write(0x2140, 0x7fff_ffff);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PBDMA_MAP, guard.read(0x2390).unwrap_or(0));
+    }
 }
 
 /// GM107 has no ACR, so its FECS and GPCCS run the ctxsw ucode of the GM10x GR netlist
@@ -2073,6 +2131,9 @@ fn boot_maxwell_pascal_pre_gsp(
             if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
+                        // hwtest 10: nouveau's order — `nvkm_mc_reset` of PFIFO (bit 8) and
+                        // GR (bit 12), then `gk104_fifo_init` — before the FECS ctxsw.
+                        gm107_mc_reset_and_fifo_init(&mut guard, pci);
                         let result = match boot_gm10x_ctxsw(&mut guard, &pack) {
                             Ok((us, size)) => {
                                 gm10x_image_size = Some(size);

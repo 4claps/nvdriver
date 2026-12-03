@@ -417,8 +417,15 @@ const NOTE_RL0_INFO: u32 = 0x4747_0087; // 0x2284 runlist 0 info (count, pending
 const NOTE_RL0_PRE_ENG_STATUS: u32 = 0x4747_0088; // 0x2640 before our first runlist-0 submit
 const NOTE_RL0_OUR_BASE: u32 = 0x4747_0089; // the buffer we submitted (base >> 12)
 const NOTE_RL0_OUR_COUNT: u32 = 0x4747_008a; // the entry count we submitted
+const NOTE_RL0_BRANCH: u32 = 0x4747_008b; // 1 = legacy per-group headers, 2 = volta loop
+const NOTE_RL0_N: u32 = 0x4747_008c; // channels collected for this submit
+const NOTE_PBDMA_ENABLE: u32 = 0x4747_008d; // 0x204 PBDMA enable, end of activate_legacy
+const NOTE_PBDMA_MAP0: u32 = 0x4747_008e; // 0x2390 PBDMA0 -> runlist map
+const NOTE_PBDMA_MAP1: u32 = 0x4747_00a2; // 0x2394 PBDMA1 -> runlist map
 const NOTE_RL0_ENTRY_BASE: u32 = 0x4747_0090; // + i*2 = entry lo, + i*2+1 = entry hi, i < 9
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
+const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
+const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -2996,6 +3003,11 @@ impl LiveEngine {
             note(NOTE_GM107_CHK_TPCMASK, self.rd32(0x41ac94));
             note(NOTE_GM107_CHK_SMDBGR, self.rd32(0x419e10));
             note(NOTE_GM107_PMC_END, self.rd32(0x200));
+            // hwtest 10: PBDMA enable and the PBDMA -> runlist map nouveau reads from HW
+            // (`engine/fifo/gk104.c:598-601`: `0x204` bit count, `0x2390 + i * 4`).
+            note(NOTE_PBDMA_ENABLE, self.rd32(0x204));
+            note(NOTE_PBDMA_MAP0, self.rd32(0x2390));
+            note(NOTE_PBDMA_MAP1, self.rd32(0x2394));
         }
     }
 
@@ -3949,6 +3961,11 @@ impl Engine for LiveEngine {
         // `words[1] = 1`, so the old loop submitted a group of N channels as N single-channel
         // groups. Volta/GSP keep the old per-channel shape (unchanged, it works there).
         let n = usize::min(self.uvm_rl_entries[rl].len(), 64);
+        self.note_bringup(NOTE_RL0_N, n as u32);
+        self.note_bringup(
+            NOTE_RL0_BRANCH,
+            if self.arch_mode.is_legacy_8b_runlist() { 1 } else { 2 },
+        );
         if self.arch_mode.is_legacy_8b_runlist() {
             let mut emitted = 0u64;
             while (emitted.count_ones() as usize) < n {
@@ -4122,6 +4139,23 @@ impl Engine for LiveEngine {
             self.note_bringup(NOTE_CCSR_POST_SUBMIT, self.rd32(CCSR_CH2_STATUS));
             self.note_bringup(NOTE_RL0_OUR_BASE, (buf >> 12) as u32);
             self.note_bringup(NOTE_RL0_OUR_COUNT, self.runlist_entries);
+            // hwtest 10: the chid -> TSG (RM channel group) map and each channel's GR context
+            // pointer — a TSG's channels must share one GR ctx. Emitted here rather than in
+            // runlist_begin so it prints whichever branch built the list.
+            let m = usize::min(self.uvm_rl_entries[rl].len(), 32);
+            for k in 0..m {
+                let (tsg, ch, inst, _) = self.uvm_rl_entries[rl].as_slice()[k];
+                let slot = u32::from(ch) & 0x1f;
+                self.note_bringup(NOTE_RL_CH_GROUP_BASE + slot, u32::from(tsg));
+                self.note_bringup(
+                    NOTE_RL_CH_CTX_LO_BASE + slot,
+                    self.pramin_read32(inst + 0x210),
+                );
+                self.note_bringup(
+                    NOTE_RL_CH_CTX_HI_BASE + slot,
+                    self.pramin_read32(inst + 0x214),
+                );
+            }
             let rl_base = self.rd32(0x2280);
             let info = self.rd32(0x2284);
             self.note_bringup(NOTE_RL0_BASE, rl_base);
