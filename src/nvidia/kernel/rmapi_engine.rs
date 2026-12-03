@@ -414,7 +414,11 @@ const NOTE_CCSR_POST_KICK: u32 = 0x4747_0084; // CCSR(2) as our submit returns t
 const NOTE_CCSR_IN_WAIT: u32 = 0x4747_0085; // CCSR(2) in service_interrupts (the host's wait)
 const NOTE_RL0_BASE: u32 = 0x4747_0086; // 0x2280 runlist 0 base (4K units)
 const NOTE_RL0_INFO: u32 = 0x4747_0087; // 0x2284 runlist 0 info (count, pending at bit 20)
+const NOTE_RL0_PRE_ENG_STATUS: u32 = 0x4747_0088; // 0x2640 before our first runlist-0 submit
+const NOTE_RL0_OUR_BASE: u32 = 0x4747_0089; // the buffer we submitted (base >> 12)
+const NOTE_RL0_OUR_COUNT: u32 = 0x4747_008a; // the entry count we submitted
 const NOTE_RL0_ENTRY_BASE: u32 = 0x4747_0090; // + i*2 = entry lo, + i*2+1 = entry hi, i < 9
+const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -596,6 +600,9 @@ pub struct LiveEngine {
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
+    /// hwtest 9: `0x2640` (GR ENG_STATUS) is noted once before the first runlist-0 submit, to
+    /// tell a stale warm-stock "TSG 2" from one our own scheduling produced.
+    pub rl0_pre_submit_noted: bool,
     /// Active PRAMIN window saved value during `instance_begin`..`instance_end`.
     pub saved_pramin: u32,
     pub pramin_depth: u32,
@@ -672,6 +679,7 @@ impl LiveEngine {
             rm_default_pdb: 0,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
             runlist_flip: [0; MAX_RUNLISTS],
+            rl0_pre_submit_noted: false,
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
@@ -2924,6 +2932,7 @@ impl LiveEngine {
         self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
         self.reset_mig_and_pmu_defaults(true);
         self.used_runlists = 0;
+        self.rl0_pre_submit_noted = false;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -3934,24 +3943,92 @@ impl Engine for LiveEngine {
                 let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
             }
         }
-        let n = self.uvm_rl_entries[rl].len();
-        for i in 0..n {
-            let (tsg, ch, inst, userd) = self.uvm_rl_entries[rl].as_slice()[i];
-            if let Ok(words) =
-                nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
-                    tsg,
-                    channel: ch,
-                    runqueue: 0,
-                    instance_address: inst,
-                    instance_aperture: Aperture::Video,
-                    userd_address: userd,
-                    userd_aperture: Aperture::SystemCoherent,
-                    timeslice_scale: 3,
-                    timeslice_timeout: 0x80,
-                })
-            {
-                let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
-                let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+        // hwtest 9: one TSG header per RM channel group (nouveau `gk110_runl_insert_cgrp` /
+        // `gk104_runl_commit`): the header carries that group's own id and its channel count,
+        // followed by that group's channel entries. `single_channel_runlist` hardcodes
+        // `words[1] = 1`, so the old loop submitted a group of N channels as N single-channel
+        // groups. Volta/GSP keep the old per-channel shape (unchanged, it works there).
+        let n = usize::min(self.uvm_rl_entries[rl].len(), 64);
+        if self.arch_mode.is_legacy_8b_runlist() {
+            let mut emitted = 0u64;
+            while (emitted.count_ones() as usize) < n {
+                let mut first = 0usize;
+                while first < n && (emitted >> first) & 1 != 0 {
+                    first += 1;
+                }
+                let group_tsg = self.uvm_rl_entries[rl].as_slice()[first].0;
+                let mut size = 0usize;
+                for j in 0..n {
+                    if (emitted >> j) & 1 == 0
+                        && self.uvm_rl_entries[rl].as_slice()[j].0 == group_tsg
+                    {
+                        size += 1;
+                    }
+                }
+                let mut header_written = false;
+                for j in 0..n {
+                    if (emitted >> j) & 1 != 0 {
+                        continue;
+                    }
+                    if self.uvm_rl_entries[rl].as_slice()[j].0 != group_tsg {
+                        continue;
+                    }
+                    emitted |= 1u64 << j;
+                    let (tsg, ch, inst, userd) = self.uvm_rl_entries[rl].as_slice()[j];
+                    // hwtest 9: which RM group (TSG id) each chid belongs to.
+                    self.note_bringup(
+                        NOTE_RL_CH_GROUP_BASE + (u32::from(ch) & 0x1f),
+                        u32::from(tsg),
+                    );
+                    if let Ok(words) =
+                        nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
+                            tsg,
+                            channel: ch,
+                            runqueue: 0,
+                            instance_address: inst,
+                            instance_aperture: Aperture::Video,
+                            userd_address: userd,
+                            userd_aperture: Aperture::SystemCoherent,
+                            timeslice_scale: 3,
+                            timeslice_timeout: 0x80,
+                        })
+                    {
+                        if !header_written {
+                            let header = [
+                                words[0],
+                                (size as u32) & 0x3f,
+                                words[2],
+                                words[3],
+                            ];
+                            let _ = self.runlist_group(gpu, header);
+                            header_written = true;
+                        }
+                        let _ = self.runlist_channel(
+                            gpu,
+                            [words[4], words[5], words[6], words[7]],
+                        );
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                let (tsg, ch, inst, userd) = self.uvm_rl_entries[rl].as_slice()[i];
+                if let Ok(words) =
+                    nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
+                        tsg,
+                        channel: ch,
+                        runqueue: 0,
+                        instance_address: inst,
+                        instance_aperture: Aperture::Video,
+                        userd_address: userd,
+                        userd_aperture: Aperture::SystemCoherent,
+                        timeslice_scale: 3,
+                        timeslice_timeout: 0x80,
+                    })
+                {
+                    let _ = self.runlist_group(gpu, [words[0], words[1], words[2], words[3]]);
+                    let _ = self.runlist_channel(gpu, [words[4], words[5], words[6], words[7]]);
+                }
             }
         }
         status::OK
@@ -4013,6 +4090,12 @@ impl Engine for LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         self.used_runlists |= 1u32 << rl;
+        if runlist == 0 && !self.rl0_pre_submit_noted {
+            // hwtest 9: capture the GR engine status before we schedule anything on runlist 0,
+            // so a stale warm-stock "TSG 2" can be told apart from one we produced.
+            self.rl0_pre_submit_noted = true;
+            self.note_bringup(NOTE_RL0_PRE_ENG_STATUS, self.rd32(0x2640));
+        }
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();
@@ -4037,6 +4120,8 @@ impl Engine for LiveEngine {
             // whether the entries are the Maxwell 8-byte format (`_nv040406rm`, what
             // `runlist_channel` writes on this arch) or GV100's 16-byte ones.
             self.note_bringup(NOTE_CCSR_POST_SUBMIT, self.rd32(CCSR_CH2_STATUS));
+            self.note_bringup(NOTE_RL0_OUR_BASE, (buf >> 12) as u32);
+            self.note_bringup(NOTE_RL0_OUR_COUNT, self.runlist_entries);
             let rl_base = self.rd32(0x2280);
             let info = self.rd32(0x2284);
             self.note_bringup(NOTE_RL0_BASE, rl_base);
