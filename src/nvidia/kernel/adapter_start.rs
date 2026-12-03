@@ -1611,6 +1611,11 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 /// GM107 FECS/GPCCS boot: microseconds until init-complete, or a negative errno.
 const NOTE_LEGACY_CTXSW: u32 = 0x4c47_0007;
+/// PMC_ENABLE (`0x200`) at the two pre-activate stages, to locate where GM107 drops the
+/// copy-engine bits (hwtest 7: CE0 bit 6 and GRCE bit 21 in reset vs stock; the other two
+/// stages are noted in rmapi_engine as 47470074 / 47470075).
+const NOTE_LEGACY_PMC_WARM: u32 = 0x4c47_0008; // first BAR0 read of this bring-up
+const NOTE_LEGACY_PMC_CTXSW: u32 = 0x4c47_0009; // after boot_gm10x_ctxsw
 
 /// GM10x GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
 const GM10X_NETLIST: u32 = 0x114_82b8;
@@ -2004,6 +2009,11 @@ fn boot_maxwell_pascal_pre_gsp(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // Warm-stock PMC_ENABLE: the first BAR0 read of this bring-up, before any of our writes.
+    // hwtest 7 ended with CE0 (bit 6) and GRCE (bit 21) in reset; this says whether they
+    // were already down when we took the die over from the harness's warm stock.
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PMC_WARM, guard.read(0x200).unwrap_or(0)) };
+
     // 0. 3-tier VRAM sizing (`_nv005925rm`: Maxwell `0x10f20c`, Pascal `0x100ce0` bitfield),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
@@ -2071,6 +2081,14 @@ fn boot_maxwell_pascal_pre_gsp(
                             Err(error) => error as u32,
                         };
                         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_CTXSW, result) };
+                        let pmc_after_ctxsw = guard.read(0x200).unwrap_or(0);
+                        unsafe {
+                            nv_rs_bringup_note(
+                                pci,
+                                NOTE_LEGACY_PMC_CTXSW,
+                                pmc_after_ctxsw
+                            );
+                        };
                     }
                 }
             }

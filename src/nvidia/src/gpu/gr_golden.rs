@@ -700,6 +700,8 @@ pub fn create_golden_gm107<I: Io>(
         return st;
     }
     gr_init_tail_gm107(io);
+    mc_reset_engine(io, PMC_RESET_CE0);
+    mc_reset_engine(io, PMC_RESET_GRCE);
     NvStatus::OK
 }
 
@@ -739,6 +741,28 @@ pub fn gr_init_tail_gm107<I: Io>(io: &mut I) {
     io.write32(PGRAPH_INTR_DISABLE, 0xffff_ffff);
     io.write32(PGRAPH_INTR_ENABLE, 0x0039_01f3);
     io.write32(FECS_HOST_INTR_ENABLE, 0x000e_0000);
+}
+
+/// PMC reset bits of the copy engines GM107 has to leave enabled: CE0 (engine 4, runlist
+/// 4) and GRCE (engine 5, runlist 0 - the runlist GR itself sits on).
+pub const PMC_RESET_CE0: u32 = 1 << 6;
+pub const PMC_RESET_GRCE: u32 = 1 << 21;
+
+/// nouveau's engine reset for one engine (`nvkm_mc_reset`: `nvkm_mask(0x200, mask, 0)` ->
+/// `nvkm_mask(0x200, mask, mask)` -> read back). Clearing the engine's `NV_PMC_ENABLE` bit
+/// stops it and setting it again brings it back up, so the engine ends enabled through the
+/// sequence rather than by copying a value over.
+///
+/// hwtest 7: `0x200` ended `0xf011312c` with CE0 (bit 6) and GRCE (bit 21) held in reset
+/// while stock has both on. GRCE shares runlist 0 with GR and CUDA's GR TSG allocates its
+/// copy object on GRCE, so with it in reset the runlist-0 scheduler never completes the
+/// TSG switch - the hang this whole sequence is chasing.
+pub fn mc_reset_engine<I: Io>(io: &mut I, mask: u32) {
+    let enable = io.read32(PMC_ENABLE);
+    io.write32(PMC_ENABLE, enable & !mask);
+    let cleared = io.read32(PMC_ENABLE);
+    io.write32(PMC_ENABLE, cleared | mask);
+    let _ = io.read32(PMC_ENABLE);
 }
 
 /// GM107 subset of `_nv033275rm`: replays the four GR-netlist register lists onto
@@ -1052,6 +1076,14 @@ mod tests {
         assert!(gr.writes.contains(&(PGRAPH_INTR_DISABLE, 0xffff_ffff)));
         assert!(gr.writes.contains(&(PGRAPH_INTR_ENABLE, 0x0039_01f3)));
         assert!(gr.writes.contains(&(FECS_HOST_INTR_ENABLE, 0x000e_0000)));
+        // Copy engines left enabled through nouveau's engine reset: CE0 (bit 6) then GRCE
+        // (bit 21), each cleared and set again from the read value.
+        assert!(gr
+            .writes
+            .contains(&(PMC_ENABLE, PMC_ENABLE_GR | PMC_RESET_CE0)));
+        assert!(gr
+            .writes
+            .contains(&(PMC_ENABLE, PMC_ENABLE_GR | PMC_RESET_GRCE)));
         // Floorsweep uses the GM107 hardware counts (3 GPC, 12 TPC), not GV100 6/40.
         assert!(gr.writes.contains(&(CWD_FS, (12 << 8) | 3)));
         // sw_ctx_load (region 5) and sw_non_ctx_load (region 6) replayed.

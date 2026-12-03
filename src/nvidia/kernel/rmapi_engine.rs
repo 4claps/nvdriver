@@ -391,6 +391,12 @@ const NOTE_GM107_CHK_GATE: u32 = 0x4747_0070; // 0x406000
 const NOTE_GM107_CHK_XFER: u32 = 0x4747_0071; // 0x409c00
 const NOTE_GM107_CHK_TPCMASK: u32 = 0x4747_0072; // 0x41ac94
 const NOTE_GM107_CHK_SMDBGR: u32 = 0x4747_0073; // 0x419e10
+// PMC_ENABLE (0x200) at the two activate-side stages. The other two stage notes live in
+// adapter_start (4c470008 = warm-stock, first BAR0 read; 4c470009 = after boot_gm10x_ctxsw),
+// so the four together show where GM107 leaves the copy-engine bits down (hwtest 7: CE0
+// bit 6 and GRCE bit 21 in reset vs stock, GRCE sharing GR's runlist 0).
+const NOTE_GM107_PMC_GOLDEN: u32 = 0x4747_0074; // 0x200 after the golden + CE resets
+const NOTE_GM107_PMC_END: u32 = 0x4747_0075; // 0x200 at the end of activate_legacy
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -2945,6 +2951,7 @@ impl LiveEngine {
             note(NOTE_GM107_CHK_XFER, self.rd32(0x409c00));
             note(NOTE_GM107_CHK_TPCMASK, self.rd32(0x41ac94));
             note(NOTE_GM107_CHK_SMDBGR, self.rd32(0x419e10));
+            note(NOTE_GM107_PMC_END, self.rd32(0x200));
         }
     }
 
@@ -3155,6 +3162,14 @@ impl LiveEngine {
         // `0x400500` was still 0, so GR never got FIFO access and the host never asked
         // FECS to load TSG 2. PFIFO `0x2140` is left at 0 - this bring-up polls.
         gr_golden::gr_init_tail_gm107(self);
+        // Then leave the copy engines enabled. hwtest 7: `0x200` ended `0xf011312c` with
+        // CE0 (bit 6) and GRCE (bit 21) in reset while stock has both on; GRCE shares
+        // runlist 0 with GR and CUDA's GR TSG allocates its copy object on GRCE, so with
+        // it in reset the runlist-0 scheduler never completes the TSG switch. Sequence is
+        // nouveau's `nvkm_mc_reset` (clear the engine's bit, set it again, read back).
+        gr_golden::mc_reset_engine(self, gr_golden::PMC_RESET_CE0);
+        gr_golden::mc_reset_engine(self, gr_golden::PMC_RESET_GRCE);
+        note(NOTE_GM107_PMC_GOLDEN, self.rd32(0x200));
         true
     }
 
