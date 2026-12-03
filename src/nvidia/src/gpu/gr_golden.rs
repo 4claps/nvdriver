@@ -201,41 +201,45 @@ pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
     TIMEOUT
 }
 
-/// `_nv031605rm`: clears `0x409840 = 0x30`, submits FECS method `0x03` with
-/// `inst_block_word_vidmem(inst_block_phys)`, polls `0x409800` for `0x10` (ok) or `0x21` (fail).
+/// `_nv031605rm`: clears the whole mailbox (`0x409840 = 0xffffffff`), submits FECS method
+/// `0x03` with `inst_block_word_vidmem(inst_block_phys)`, then polls `0x409800` with bit
+/// tests (nouveau `gf100_gr_fecs_bind_pointer`): ok on `& 0x10`, error on `& 0x20`. Bit
+/// tests (not equality) are required because the mailbox can hold a stale value (e.g. the
+/// boot size-query answer `0x1a800`) whose high bits would defeat an `== 0x10` check.
 pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     let inst_word = inst_block_word_vidmem(inst_block_phys);
-    io.write32(FECS_MAILBOX0_CLEAR, 0x30);
+    io.write32(FECS_MAILBOX0_CLEAR, 0xffff_ffff);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
-        if mb0 == 0x10 {
-            return NvStatus::OK;
-        }
-        if mb0 == 0x21 {
+        if mb0 & 0x20 != 0 {
             return GENERIC;
+        }
+        if mb0 & 0x10 != 0 {
+            return NvStatus::OK;
         }
         io.delay_us(1);
     }
     TIMEOUT
 }
 
-/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`):
-/// clears `0x409840 = 0x03`, submits FECS method with `inst_block_word_vidmem(inst_block_phys)`,
-/// polls `0x409800` for `0x01` (ok) or `0x02` (fail).
+/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`): clears the whole
+/// mailbox (`0x409840 = 0xffffffff`), submits FECS method with
+/// `inst_block_word_vidmem(inst_block_phys)`, then polls `0x409800` with bit tests
+/// (nouveau `gf100_gr_fecs_wfi_golden_save`): ok on `& 0x1`, error on `& 0x2`.
 pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStatus {
     let inst_word = inst_block_word_vidmem(inst_block_phys);
-    io.write32(FECS_MAILBOX0_CLEAR, 0x03);
+    io.write32(FECS_MAILBOX0_CLEAR, 0xffff_ffff);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, method);
     for _ in 0..MAX_POLLS {
         let mb0 = io.read32(FECS_MAILBOX0);
-        if mb0 == 0x01 {
-            return NvStatus::OK;
-        }
-        if mb0 == 0x02 {
+        if mb0 & 0x2 != 0 {
             return GENERIC;
+        }
+        if mb0 & 0x1 != 0 {
+            return NvStatus::OK;
         }
         io.delay_us(1);
     }
@@ -898,8 +902,8 @@ mod tests {
         assert!(gr.writes.contains(&(0x50_30c0, 0x2730)));
         assert!(gr.writes.contains(&(0x50_30f4, 0x1_e000)));
 
-        // Verify FECS bind uses 0x409840 = 0x30 and 0x807fdb90.
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x30)));
+        // Verify FECS bind clears the whole mailbox (0x409840 = 0xffffffff) and uses 0x807fdb90.
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
         assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
         assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
         // Verify sw_ctx_load write.
@@ -938,7 +942,7 @@ mod tests {
         // Verify 0x404154 restored to 0x1800.
         assert!(gr.writes.contains(&(FE_CTXSW_HALT_REG, 0x1800)));
         // Verify FECS golden save (0x09) and unload (_nv033702rm: 0x01 + GR_CUR_CTX bit 31 cleared).
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x03)));
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
         assert!(gr
             .writes
             .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
@@ -977,7 +981,7 @@ mod tests {
         let st = create_golden_gm107(&mut gr, 0x7_fdb9_0000, &regions, &non_ctx);
         assert_eq!(st, NvStatus::OK);
         // Bind (0x03) then golden save (0x09).
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x03)));
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
         assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
         assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
         assert!(gr

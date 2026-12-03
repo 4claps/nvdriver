@@ -333,6 +333,19 @@ const NOTE_GM107_REPLAY: u32 = 0x4747_000b; // replay_init_lists_gm107 NvStatus
 const NOTE_GM107_SAVE: u32 = 0x4747_000c; // fecs_golden_save NvStatus
 const NOTE_GM107_SAVE_MB0: u32 = 0x4747_000d; // 0x409800 after save
 const NOTE_GM107_SAVE_RES: u32 = 0x4747_000e; // 0x409804 after save
+// FECS halt/fault state around the bind (CPUCTL 0x409100, GPCCS 0x41a100, GR_CUR_CTX
+// 0x409b00/0x409b04, MMU replayable-fault interrupt NV_PMC_INTR_EN_SET(0) 0x160 bit 0x200).
+const NOTE_GM107_CPUCTL_IDLE: u32 = 0x4747_000f; // CPUCTL after wait_gr_idle
+const NOTE_GM107_CPUCTL_PRE: u32 = 0x4747_0010; // CPUCTL entering bind (after reset)
+const NOTE_GM107_GPCCS_PRE: u32 = 0x4747_0011; // GPCCS entering bind
+const NOTE_GM107_CURCTX_PRE: u32 = 0x4747_0012; // GR_CUR_CTX entering bind
+const NOTE_GM107_CURCTX_HI_PRE: u32 = 0x4747_0013; // 0x409b04 entering bind
+const NOTE_GM107_FAULT_PRE: u32 = 0x4747_0014; // 0x160 entering bind
+const NOTE_GM107_CPUCTL_POST: u32 = 0x4747_0015; // CPUCTL leaving bind
+const NOTE_GM107_GPCCS_POST: u32 = 0x4747_0016; // GPCCS leaving bind
+const NOTE_GM107_CURCTX_POST: u32 = 0x4747_0017; // GR_CUR_CTX leaving bind
+const NOTE_GM107_CURCTX_HI_POST: u32 = 0x4747_0018; // 0x409b04 leaving bind
+const NOTE_GM107_FAULT_POST: u32 = 0x4747_0019; // 0x160 leaving bind
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
 /// GV100 internal CE scrubber channel: CE3 (`runlist 7`) has PCE 1 in 1:1 default mode
@@ -2957,11 +2970,19 @@ impl LiveEngine {
         // after the bind and after the save.
         let st = gr_golden::wait_gr_idle(self);
         note(NOTE_GM107_IDLE, st.0);
+        note(NOTE_GM107_CPUCTL_IDLE, self.rd32(0x409100));
         if st != NvStatus::OK {
             return false;
         }
         let st = gr_golden::ctxsw_reset(self);
         note(NOTE_GM107_RESET, st.0);
+        // FECS state entering the bind (after ctxsw_reset): CPUCTL/GPCCS halt state, the
+        // current GR ctx pointer, and the MMU replayable-fault interrupt (bit 0x200).
+        note(NOTE_GM107_CPUCTL_PRE, self.rd32(0x409100));
+        note(NOTE_GM107_GPCCS_PRE, self.rd32(0x41a100));
+        note(NOTE_GM107_CURCTX_PRE, self.rd32(0x409b00));
+        note(NOTE_GM107_CURCTX_HI_PRE, self.rd32(0x409b04));
+        note(NOTE_GM107_FAULT_PRE, self.rd32(0x160));
         if st != NvStatus::OK {
             return false;
         }
@@ -2969,6 +2990,13 @@ impl LiveEngine {
         note(NOTE_GM107_BIND, st.0);
         note(NOTE_GM107_BIND_MB0, self.rd32(0x409800));
         note(NOTE_GM107_BIND_RES, self.rd32(0x409804));
+        // FECS state leaving the bind: did CPUCTL/GPCCS halt, did GR_CUR_CTX change, did a
+        // fault fire?
+        note(NOTE_GM107_CPUCTL_POST, self.rd32(0x409100));
+        note(NOTE_GM107_GPCCS_POST, self.rd32(0x41a100));
+        note(NOTE_GM107_CURCTX_POST, self.rd32(0x409b00));
+        note(NOTE_GM107_CURCTX_HI_POST, self.rd32(0x409b04));
+        note(NOTE_GM107_FAULT_POST, self.rd32(0x160));
         if st != NvStatus::OK {
             return false;
         }
