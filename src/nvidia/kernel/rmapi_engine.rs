@@ -130,7 +130,14 @@ pub fn stash_gm107_netlist(src: &[u8]) {
         } else {
             src.len()
         };
-        GM107_NETLIST_BUF[..n].copy_from_slice(&src[..n]);
+        // Volatile byte stores, not copy_from_slice: the kernel module gate forbids
+        // memcpy (and the inlined copy produced a GOT relocation to it).
+        let dst = core::ptr::addr_of_mut!(GM107_NETLIST_BUF).cast::<u8>();
+        let mut i = 0usize;
+        while i < n {
+            core::ptr::write_volatile(dst.add(i), src[i]);
+            i += 1;
+        }
         GM107_NETLIST_LEN = n as u32;
         GM107_NETLIST_PRESENT = true;
     }
@@ -2869,7 +2876,7 @@ impl LiveEngine {
         let mut total_tpcs = 0u32;
         let gpcs = (gpc_count as usize).min(32);
         for i in 0..gpcs {
-            let tpc = (self.rd32(0x502608 + u64::from(i) * 0x8000) & 0xff) as u8;
+            let tpc = (self.rd32(0x502608 + (i as u64) * 0x8000) & 0xff) as u8;
             counts[i] = tpc;
             total_tpcs += u32::from(tpc);
         }
