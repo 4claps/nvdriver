@@ -1163,6 +1163,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             if bind_st != NvStatus::OK {
                 return bind_st.0;
             }
+            unsafe {
+                crate::rmapi_node::uvm_hw_note(
+                    gpu_id,
+                    crate::uvm_node::NOTE_BIND_FFI_RAN,
+                    user_channel & 0xffff,
+                );
+            }
             if n > 0 {
                 if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
                     if gpu_id != 0 && pde3 != 0 {

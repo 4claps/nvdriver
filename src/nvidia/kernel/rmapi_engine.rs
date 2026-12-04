@@ -454,12 +454,16 @@ const NOTE_GOLDEN_PT_BASE: u32 = 0x4747_0500; // walker control: GOLDEN_CTX_VA w
 // mailboxes / current / next / watchdog and GPCCS at the hang.
 const NOTE_GR_CTX_WALK_BASE: u32 = 0x4747_0600; // + slot*8: ctx, bundle, pagepool, attrib
 const NOTE_CTX_IMAGE_BASE: u32 = 0x4747_0620; // + i = ctx image head, i < 64 (0x100 bytes)
-const NOTE_FECS_MAILBOX_BASE: u32 = 0x4747_0640; // + i = 0x409800 + i*4, i < 8
-const NOTE_FECS_WATCHDOG: u32 = 0x4747_0648; // 0x409c18
-const NOTE_FECS_CURCTX: u32 = 0x4747_0649; // 0x409b00
-const NOTE_FECS_NEXTCTX: u32 = 0x4747_064a; // 0x409b04
-const NOTE_GPCCS_DUMP_BASE: u32 = 0x4747_0650; // + i = 0x41a800 + i*4, i < 8
+// hwtest 20: FECS/GPCCS moved to 0x680+ (the 64-word ctx header dump ran to 0x65f).
+const NOTE_FECS_MAILBOX_BASE: u32 = 0x4747_0680; // + i = 0x409800 + i*4, i < 8
+const NOTE_FECS_WATCHDOG: u32 = 0x4747_0688; // 0x409c18
+const NOTE_FECS_CURCTX: u32 = 0x4747_0689; // 0x409b00
+const NOTE_FECS_NEXTCTX: u32 = 0x4747_068a; // 0x409b04
+const NOTE_GPCCS_DUMP_BASE: u32 = 0x4747_0690; // + i = 0x41a800 + i*4, i < 8
 const NOTE_GOLDEN_IMAGE_BASE: u32 = 0x4747_0700; // + i = golden image head, i < 64 (0x100 bytes)
+// hwtest 20: golden-space walk of the 3 CB VAs (the real PTEs behind the golden
+// image's CB registers) and the bind-path diagnostics written by uvm_node.
+const NOTE_GOLDEN_CB_WALK_BASE: u32 = 0x4747_0840; // + slot*8: bundle, pagepool, attrib
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -3030,7 +3034,7 @@ impl LiveEngine {
     /// hwtest 8: record a bring-up note from anywhere in the engine (no-op without a BAR0
     /// handle). Same sink as the `note` closures in `activate_legacy`/`run_gm107_golden`.
     #[inline(never)]
-    fn note_bringup(&self, code: u32, value: u32) {
+    pub fn note_bringup(&self, code: u32, value: u32) {
         if !self.pci.is_null() {
             unsafe { nv_rs_bringup_note(self.pci, code, value) };
         }
@@ -3207,6 +3211,50 @@ impl LiveEngine {
         let (pde, _) = vas.unwrap();
         if self
             .uvm_map_range(pde, pde, GOLDEN_CTX_VA, self.gr_ctx_vram, ctx_size, true)
+            .is_none()
+        {
+            return false;
+        }
+        // hwtest 20: allocate + zero the 3 global GR circular buffers and map them
+        // into the golden PDE at the golden VAs. The GM107 path never ran the GV100
+        // `setup_golden_instance_block` that sets `bundle_cb_phys`/`pagepool_phys`/
+        // `attrib_cb_phys`, so `global_ctx_buffers_phys()` returned phys = 0 and the
+        // per-channel map silently skipped every buffer.
+        let bundle_bytes = u64::from(GOLDEN_BUNDLE_CB_SIZE);
+        let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
+        let bundle_phys = self.alloc_vram(bundle_bytes, 0x1000).unwrap_or(0);
+        let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000).unwrap_or(0);
+        let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000).unwrap_or(0);
+        if bundle_phys == 0 || pagepool_phys == 0 || attrib_phys == 0 {
+            return false;
+        }
+        self.pramin_zero(bundle_phys, bundle_bytes);
+        self.pramin_zero(pagepool_phys, GOLDEN_PAGEPOOL_SIZE);
+        self.pramin_zero(attrib_phys, attrib_bytes);
+        self.bundle_cb_phys = bundle_phys;
+        self.pagepool_phys = pagepool_phys;
+        self.attrib_cb_phys = attrib_phys;
+        if self
+            .uvm_map_range(pde, pde, GOLDEN_BUNDLE_CB_VA, bundle_phys, bundle_bytes, true)
+            .is_none()
+        {
+            return false;
+        }
+        if self
+            .uvm_map_range(
+                pde,
+                pde,
+                GOLDEN_PAGEPOOL_VA,
+                pagepool_phys,
+                GOLDEN_PAGEPOOL_SIZE,
+                true,
+            )
+            .is_none()
+        {
+            return false;
+        }
+        if self
+            .uvm_map_range(pde, pde, GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes, true)
             .is_none()
         {
             return false;
@@ -3804,6 +3852,20 @@ impl LiveEngine {
         }
         if self.golden_pdb != 0 {
             self.note_pt_walk(NOTE_GOLDEN_PT_BASE, self.golden_pdb, GOLDEN_CTX_VA);
+            // hwtest 20: golden-space walk of the 3 CB VAs (the real PTEs behind the
+            // golden image's CB registers; PDE 0 = the golden scratch never had them
+            // either, so the channel map needs fresh allocations).
+            for (slot, va) in [
+                GOLDEN_BUNDLE_CB_VA,
+                GOLDEN_PAGEPOOL_VA,
+                GOLDEN_ATTRIB_CB_VA,
+            ].iter().enumerate() {
+                self.note_pt_walk(
+                    NOTE_GOLDEN_CB_WALK_BASE + (slot * 8) as u32,
+                    self.golden_pdb,
+                    *va,
+                );
+            }
             // hwtest 19: golden image header 0x00..0x100, side by side with the channel
             // ctx header (NOTE_CTX_IMAGE_BASE) to find the CB/patch fields the copy lost.
             if let Some(walk) = mmu_v1::walk_va(GOLDEN_CTX_VA, self.maxwell_big_page_shift()).ok() {

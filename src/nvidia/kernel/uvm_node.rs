@@ -589,13 +589,45 @@ fn map_peer_bar1(
     status::OK
 }
 
+// hwtest 20: bind-path diagnostics (notes at 0x4747_0800+, see results-19).
+pub(crate) const NOTE_BIND_FFI_RAN: u32 = 0x4747_0800; // FFI bind ran (handle)
+pub(crate) const NOTE_BIND_BACKEND_RAN: u32 = 0x4747_0801; // Backend bind ran (handle)
+pub(crate) const NOTE_ENSURE_CLIENT: u32 = 0x4747_0802;
+pub(crate) const NOTE_ENSURE_GPU: u32 = 0x4747_0803;
+pub(crate) const NOTE_ENSURE_TREE: u32 = 0x4747_0804; // 0/1
+pub(crate) const NOTE_ENSURE_ROOT: u32 = 0x4747_0805; // root_phys lo
+pub(crate) const NOTE_CB_TRIPLE_BASE: u32 = 0x4747_0810; // + buf*4: va_lo, phys_lo, size_lo, ok (0xff = skipped)
+pub(crate) const NOTE_ENSURE_FINAL: u32 = 0x4747_081c; // 0/1
+
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
 #[inline(never)]
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    // hwtest 20: note each (va, phys, size) triple and its per-buffer result so a
+    // silent skip (phys = 0) is distinguishable from a successful map.
+    let gpu_id = tree.gpu_id;
+    let mut seen = 0;
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
+            seen += 1;
+            unsafe {
+                rmapi_node::uvm_hw_note(
+                    gpu_id,
+                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4) as u32,
+                    va as u32,
+                );
+                rmapi_node::uvm_hw_note(
+                    gpu_id,
+                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 1) as u32,
+                    phys as u32,
+                );
+                rmapi_node::uvm_hw_note(
+                    gpu_id,
+                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 2) as u32,
+                    size as u32,
+                );
+            }
             let pages = size / PAGE_4K;
             for i in 0..pages {
                 if !tree.map_page_4k(
@@ -615,12 +647,37 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
                             }
                         }
                     }
+                    unsafe {
+                        rmapi_node::uvm_hw_note(
+                            gpu_id,
+                            NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 3) as u32,
+                            0,
+                        );
+                    }
                     return false;
                 }
             }
+            unsafe {
+                rmapi_node::uvm_hw_note(
+                    gpu_id,
+                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 3) as u32,
+                    1,
+                );
+            }
+        } else {
+            unsafe {
+                rmapi_node::uvm_hw_note(
+                    gpu_id,
+                    NOTE_CB_TRIPLE_BASE + (buf_idx * 4 + 3) as u32,
+                    0xff,
+                );
+            }
         }
     }
-    true
+    // hwtest 20 fix (b): only report success when at least one non-zero buffer
+    // existed and every non-zero buffer mapped; all-zero triples (GM107 before this
+    // round) must leave `globals_mapped` false for retry.
+    seen != 0
 }
 
 /// hwtest 19: the GSP-side bind path (`nv_rs_uvm_iface_bind_channel_resources`) binds
@@ -628,15 +685,31 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
 /// buffers would never be mapped into the channel's VA space and FECS stalls on the
 /// switch-in fetching the golden image's CB VAs. Idempotent via `globals_mapped`.
 #[inline(never)]
-pub(crate) unsafe fn ensure_globals_mapped(client: u32, gpu_id: u32) {
+pub(crate) unsafe fn ensure_globals_mapped(client: u32, gpu_id: u32) -> bool {
+    unsafe {
+        rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_CLIENT, client);
+        rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_GPU, gpu_id);
+    }
     if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+        unsafe {
+            rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_TREE, 1);
+            rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_ROOT, tree.root_phys as u32);
+        }
         if !tree.globals_mapped {
             let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-            if map_global_ctx_buffers(tree, &globals) {
-                tree.globals_mapped = true;
-            }
+            let ok = map_global_ctx_buffers(tree, &globals);
+            tree.globals_mapped = ok;
             unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            unsafe {
+                rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_FINAL, if ok { 1 } else { 0 });
+            }
+            return ok;
         }
+        true
+    } else {
+        // No tree for this (client, gpu_id): nothing to map; do not fail the bind.
+        unsafe { rmapi_node::uvm_hw_note(gpu_id, NOTE_ENSURE_TREE, 0); }
+        true
     }
 }
 
@@ -1140,21 +1213,15 @@ impl Backend for KernelUvmBackend {
             Ok(id) => id,
             Err(st) => return Ok(st),
         };
-        if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
-            // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
-            // referenced by the saved golden context image once per VA space, before
-            // promoting the channel context so OOM leaves channel state untouched and
-            // fails the current bind while preserving retry on a later bind. hwtest 19:
-            // on Maxwell the golden image's CB registers hold the golden VAs and FECS
-            // fetches them through THIS channel's VA space at switch-in, so the mapping
-            // must exist even when the bind carries no resources.
-            if !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
-                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
-                    return Ok(status::NO_MEMORY);
-                }
-                tree.globals_mapped = true;
+        unsafe {
+            rmapi_node::uvm_hw_note(gpu_id, NOTE_BIND_BACKEND_RAN, handle & 0xffff);
+        }
+        if let Some(_tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+            // hwtest 20: map the global CBs on first bind (instrumented
+            // `ensure_globals_mapped` does its own tree lookup); OOM fails this bind
+            // and leaves the flag false for retry on a later bind.
+            if !unsafe { ensure_globals_mapped(client, gpu_id) } {
+                return Ok(status::NO_MEMORY);
             }
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
