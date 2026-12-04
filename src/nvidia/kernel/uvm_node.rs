@@ -623,6 +623,23 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
     true
 }
 
+/// hwtest 19: the GSP-side bind path (`nv_rs_uvm_iface_bind_channel_resources`) binds
+/// the context without going through `Backend::bind_channel`, so the global GR circular
+/// buffers would never be mapped into the channel's VA space and FECS stalls on the
+/// switch-in fetching the golden image's CB VAs. Idempotent via `globals_mapped`.
+#[inline(never)]
+pub(crate) unsafe fn ensure_globals_mapped(client: u32, gpu_id: u32) {
+    if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
+        if !tree.globals_mapped {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
+            if map_global_ctx_buffers(tree, &globals) {
+                tree.globals_mapped = true;
+            }
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        }
+    }
+}
+
 fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
@@ -1125,10 +1142,13 @@ impl Backend for KernelUvmBackend {
         };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
             // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
-            // referenced by the saved golden context image once per V2 VA space, before
+            // referenced by the saved golden context image once per VA space, before
             // promoting the channel context so OOM leaves channel state untouched and
-            // fails the current bind while preserving retry on a later bind.
-            if !resources.is_empty() && !tree.globals_mapped {
+            // fails the current bind while preserving retry on a later bind. hwtest 19:
+            // on Maxwell the golden image's CB registers hold the golden VAs and FECS
+            // fetches them through THIS channel's VA space at switch-in, so the mapping
+            // must exist even when the bind carries no resources.
+            if !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
                 if !map_global_ctx_buffers(tree, &globals) {
                     unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };

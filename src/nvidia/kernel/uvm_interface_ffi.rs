@@ -1170,6 +1170,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                     }
                 }
             }
+            // hwtest 19: on Maxwell the channel's VA space is a v1 tree (pde3 == 0 above),
+            // so the GV100 mmu_v2 global-CB map is skipped and FECS stalls on the switch-in
+            // fetching the golden image's CB VAs through this channel's space. Map them
+            // into the tree instead (idempotent via `globals_mapped`).
+            if gpu_id != 0 {
+                crate::uvm_node::ensure_globals_mapped(user_client, gpu_id);
+            }
         }
         NvStatus::OK.0
     }
