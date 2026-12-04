@@ -437,6 +437,14 @@ const NOTE_CH2_USERD_GPGET: u32 = 0x4747_00f4; // host USERD + 0x88
 const NOTE_CH2_USERD_GPPUT: u32 = 0x4747_00f5; // host USERD + 0x8c
 const NOTE_CH2_HOST_USERD: u32 = 0x4747_00f6; // that USERD address
 const NOTE_PFIFO_BAR1_BASE: u32 = 0x4747_00f7; // 0x2254
+// hwtest 13: PBDMA0 holds a loaded channel (signature 0xface) that never fetches. Dump chid
+// 0's RAMFC word by word (nouveau's `gk104_chan_ramfc_write` is the reference), dump PBDMA0's
+// own register block, and read back the GP_BASE page tables.
+const NOTE_CH0_RAMFC_BASE: u32 = 0x4747_0200; // + i = inst + i*4, i < 64
+const NOTE_PBDMA0_DUMP_BASE: u32 = 0x4747_0300; // + i = 0x40000 + i*4, i < 85
+const NOTE_FIFO_PBDMA_STATUS0: u32 = 0x4747_00f8; // hw_fifo_gk20a.h 0x3080 + 0*4
+const NOTE_FIFO_PBDMA_STATUS1: u32 = 0x4747_00f9; // hw_fifo_gk20a.h 0x3080 + 1*4
+const NOTE_PT_WALK_BASE: u32 = 0x4747_0400; // + slot*8, see `note_pt_walk`
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -3562,6 +3570,32 @@ impl LiveEngine {
         )
     }
 
+    /// hwtest 13: read back the MMU v1 walk for one channel's GPFIFO VA, from that channel's
+    /// own PDB (RAMFC `+0x200/+0x204`), the same way `uvm_map_range` writes it: PDE index, raw
+    /// PDE entry, small-PT address, raw PTE entry, and whether the PDE points at a small PT at
+    /// all. A GP_BASE VA that is not mapped is the remaining candidate for PBDMA0 not fetching.
+    #[inline(never)]
+    fn note_pt_walk(&mut self, slot: usize, pde3: u64, va: u64) {
+        let base = NOTE_PT_WALK_BASE + (slot * 8) as u32;
+        let walk = mmu_v1::walk_va(va, self.maxwell_big_page_shift()).ok();
+        if let Some(walk) = walk {
+            let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+            let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+            let dec = mmu_v1::decode_pde_multi(raw_pde);
+            let mapped = dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                && dec.addr_small != 0;
+            self.note_bringup(base, walk.pde_index);
+            self.note_bringup(base + 1, raw_pde as u32);
+            self.note_bringup(base + 2, (raw_pde >> 32) as u32);
+            self.note_bringup(base + 3, dec.addr_small as u32);
+            let pte_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
+            self.note_bringup(base + 4, self.pramin_read32(pte_addr));
+            self.note_bringup(base + 5, self.pramin_read32(pte_addr + 4));
+            self.note_bringup(base + 6, if mapped { 1 } else { 0 });
+        }
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
@@ -3614,6 +3648,48 @@ impl LiveEngine {
                 NOTE_CH2_USERD_GPPUT,
                 self.pramin_read32(host_userd + 0x8c),
             );
+        }
+        // hwtest 13 task 1: chid 0 is the channel PBDMA0 holds (USERD 0 = 0 * 0x200). Dump its
+        // whole RAMFC block so it can be diffed word by word against nouveau's
+        // `gk104_chan_ramfc_write` (`gpfifogk104.c:312-338`), which writes +0x08/+0x0c =
+        // usermem, +0x10 = 0xface, +0x30 = 0xfffff902, +0x48/+0x4c = ioffset, +0x84 = 0x20400000,
+        // +0x94 = 0x30000001, +0x9c = 0x100, +0xac = 0x1f, +0xb8 = 0xf8000000, +0xe8 = chid,
+        // +0xf8 = 0x10003080 (runlist timeslice, enable bit 28) and +0xfc = 0x10000010 (PB
+        // timeslice, enable bit 28).
+        let inst0 = self.chid_inst[0];
+        if inst0 != 0 {
+            for i in 0..64 {
+                self.note_bringup(
+                    NOTE_CH0_RAMFC_BASE + i as u32,
+                    self.pramin_read32(inst0 + i as u64 * 4),
+                );
+            }
+        }
+        // hwtest 13 task 2: PBDMA0's own register block at the hang. `hw_pbdma_gm20b.h` names
+        // GP_PUT 0x40000, USERD 0x40008/0c, SIGNATURE 0x40010, GP_GET 0x40014, GP_BASE
+        // 0x40048/4c, GP_FETCH 0x40050, PB_HEADER 0x40084, SUBDEVICE 0x40094, TARGET 0x400ac,
+        // RUNLIST_TIMESLICE 0x400f8, STATUS 0x40100, INTR_0 0x40108, CHANNEL 0x40120, INTR_STALL
+        // 0x4013c, INTR_1 0x40148. That header defines no STATUS fields, so also read the FIFO
+        // side's own view: `hw_fifo_gk20a.h` `fifo_pbdma_status_r(i) = 0x3080 + i*4`.
+        for i in 0..85 {
+            self.note_bringup(
+                NOTE_PBDMA0_DUMP_BASE + i as u32,
+                self.rd32(0x40000 + i as u64 * 4),
+            );
+        }
+        self.note_bringup(NOTE_FIFO_PBDMA_STATUS0, self.rd32(0x3080));
+        self.note_bringup(NOTE_FIFO_PBDMA_STATUS1, self.rd32(0x3084));
+        // hwtest 13 task 3: is each channel's GP_BASE VA mapped in that channel's own page
+        // tables? Read the VA and the PDB back from RAMFC rather than assuming them.
+        for slot in 0..2 {
+            let inst = self.chid_inst[slot * 2];
+            if inst != 0 {
+                let pde3 = (u64::from(self.pramin_read32(inst + 0x204)) << 32)
+                    | (u64::from(self.pramin_read32(inst + 0x200)) & 0xffff_f000);
+                let va = (u64::from(self.pramin_read32(inst + 0x4c) & 0xff) << 32)
+                    | u64::from(self.pramin_read32(inst + 0x48));
+                self.note_pt_walk(slot, pde3, va);
+            }
         }
         let fifo = self.rd32(0x2100);
         if (fifo & 0x4000_0000) != 0 {
