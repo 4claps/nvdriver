@@ -154,8 +154,8 @@ impl SysmemPageTree {
         // directory at 0x210000.
         let root = if self.maxwell {
             match unsafe { rmapi_node::uvm_hw_tree_alloc_page(gpu_id, 0x4000) } {
-                Some(phys) => self.push_page(phys, ptr::null_mut(), u32::MAX, 0, 0)
-                None => None
+                Some(phys) => self.push_page(phys, ptr::null_mut(), u32::MAX, 0, 0),
+                None => None,
             }
         } else {
             self.alloc_page(u32::MAX, 0, 0)
@@ -233,8 +233,8 @@ impl SysmemPageTree {
             match unsafe {
                 rmapi_node::uvm_hw_tree_alloc_page(self.gpu_id, mmu_v1::small_pt_bytes(self.big_shift))
             } {
-                Some(phys) => self.push_page(phys, ptr::null_mut(), parent as u32, slot, level)
-                None => return None
+                Some(phys) => self.push_page(phys, ptr::null_mut(), parent as u32, slot, level)?,
+                None => return None,
             }
         } else {
             self.alloc_page(parent as u32, slot, level)?
