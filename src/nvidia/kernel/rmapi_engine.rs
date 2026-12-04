@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_dmesg_line(line: *const u8);
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
@@ -465,6 +466,9 @@ const NOTE_GOLDEN_IMAGE_BASE: u32 = 0x4747_0700; // + i = golden image head, i <
 // image's CB registers) and the bind-path diagnostics written by uvm_node.
 const NOTE_GOLDEN_CB_WALK_BASE: u32 = 0x4747_0840; // + slot*8: bundle, pagepool, attrib
 const NOTE_CB_COMMIT_BASE: u32 = 0x4747_0900; // hwtest 21: readback of the 16 core CB regs
+// hwtest 22: ctxctl debug dump (FECS/GPCCS/GPC1 at +u*16, nouveau offsets) + FECS PC ICD.
+const NOTE_CTXCTL_BASE: u32 = 0x4747_0a00; // + u*16 + k, u: FECS/GPCCS/GPC1, k: 12 offsets
+const NOTE_FECS_PC_BASE: u32 = 0x4747_0a30; // + s = ICD PC samples, s < 8
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -627,6 +631,19 @@ pub(crate) const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
     let floor = top - 0x2000_0000;
     (cursor, floor, floor - 1)
 }
+
+/// hwtest 22: golden-path BAR0 write log (reg, value) for dmesg diffing against
+/// handoff/stock-golden-commit.txt. Module-level so `wr32` keeps `&self`; one
+/// log across engines is fine for the single-die hwtest rig.
+struct GwLog {
+    on: bool,
+    n: u32,
+    entries: [(u32, u32); 8192],
+}
+
+const GW_LOG_CAP: u32 = 8192;
+
+static GW_LOG = GwLog { on: false, n: 0, entries: [(0, 0); 8192] };
 
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
@@ -1055,6 +1072,14 @@ impl LiveEngine {
         if !self.pci.is_null() {
             unsafe {
                 let _ = nv_rs_pci_write32(self.pci, offset, val);
+            }
+        }
+        // hwtest 22: append to the golden-path write log when active.
+        {
+            let log = unsafe { &mut *core::ptr::addr_of_mut!(GW_LOG) };
+            if log.on && log.n < GW_LOG_CAP {
+                log.entries[log.n as usize] = (offset as u32, val);
+                log.n += 1;
             }
         }
     }
@@ -3328,6 +3353,12 @@ impl LiveEngine {
         if st != NvStatus::OK {
             return false;
         }
+        // hwtest 22: start the golden-path BAR0 write log (dumped after the save).
+        unsafe {
+            let log = &mut *core::ptr::addr_of_mut!(GW_LOG);
+            log.on = true;
+            log.n = 0;
+        }
         let st = gr_golden::fecs_bind(self, inst);
         note(NOTE_GM107_BIND, st.0);
         note(NOTE_GM107_BIND_MB0, self.rd32(0x409800));
@@ -3417,6 +3448,32 @@ impl LiveEngine {
         note(NOTE_GM107_SAVE_RES, self.rd32(0x409804));
         if st != NvStatus::OK {
             return false;
+        }
+        // hwtest 22: dump the golden-path write log to dmesg as
+        // "GW <reg6hex> <val8hex>" lines for diffing against
+        // handoff/stock-golden-commit.txt.
+        unsafe {
+            let log = &mut *core::ptr::addr_of_mut!(GW_LOG);
+            log.on = false;
+            let digits = b"0123456789abcdef";
+            for i in 0..log.n.min(GW_LOG_CAP) {
+                let (reg, val) = log.entries[i as usize];
+                let mut line = [0u8; 24];
+                line[0] = 'G';
+                line[1] = 'W';
+                line[2] = ' ';
+                for k in 0..6 {
+                    line[3 + k] = digits[((reg >> ((5 - k) * 4)) & 0xf) as usize];
+                }
+                line[9] = ' ';
+                for k in 0..8 {
+                    line[10 + k] = digits[((val >> ((7 - k) * 4)) & 0xf) as usize];
+                }
+                line[18] = '\n';
+                line[19] = 0;
+                nv_rs_dmesg_line(line.as_ptr());
+            }
+            log.n = 0;
         }
         // `_nv033702rm` (GV100 create_golden step 6): unload the golden scratch context —
         // FECS bind (`0x03`) + save/unload (`0x01`) — then clear bit 31 of GR_CUR_CTX.
@@ -3999,6 +4056,26 @@ impl LiveEngine {
                 NOTE_GPCCS_DUMP_BASE + i as u32,
                 self.rd32(0x41_a800 + i as u64 * 4),
             );
+        }
+        // hwtest 22: FECS/GPCCS/GPC1 ctxctl debug dump at the hang (nouveau
+        // gf100_gr_ctxctl_debug_unit offsets: +0x100/0x10c status, +0x400,
+        // +0x800..0x80c, +0xb00..0xb0c).
+        for (u, base) in [0x40_9000u64, 0x41_a000u64, 0x50_2000u64].iter().enumerate() {
+            for (k, off) in [
+                0x100u64, 0x10cu64, 0x400u64, 0x800u64, 0x804u64, 0x808u64, 0x80cu64,
+                0xb00u64, 0xb04u64, 0xb08u64, 0xb0cu64,
+            ].iter().enumerate() {
+                self.note_bringup(
+                    NOTE_CTXCTL_BASE + (u * 16) as u32 + k as u32,
+                    self.rd32(*base + *off),
+                );
+            }
+        }
+        // hwtest 22: FECS program counter via the ICD (RREG PC command at
+        // 0x409200, result at 0x409204), 8 samples.
+        for s in 0..8 {
+            self.wr32(0x40_9200, 0x0000_0e08);
+            self.note_bringup(NOTE_FECS_PC_BASE + s as u32, self.rd32(0x40_9204));
         }
         let fifo = self.rd32(0x2100);
         if (fifo & 0x4000_0000) != 0 {

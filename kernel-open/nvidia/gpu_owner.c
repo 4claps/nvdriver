@@ -458,6 +458,12 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "bringup note %08x %08x\n", code, value);
 }
+
+/* hwtest 22: one dmesg line from the Rust golden-path write log. */
+void nv_rs_dmesg_line(const char *line)
+{
+    printk("%s", line);
+}
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
 {
     dev_info(nv_rs_pci_device(pci), "inventory %06x %08x\n", offset, value);
