@@ -5,6 +5,7 @@
 //! and VRAM (instance blocks, USERD clear, runlist buffers, context buffers via the
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
+use crate::gm107_stock_replay;
 use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
@@ -487,12 +488,15 @@ const SCRUB_SEM_VA: u64 = 0x1_0000_2000;
 const MMU_INVALIDATE_PDB_REG: u64 = 0x10_0cb8;
 const MMU_INVALIDATE_REG: u64 = 0x10_0cbc;
 const MMU_INVALIDATE_UPPER_REG: u64 = 0x10_0cec;
-const GOLDEN_BUNDLE_CB_VA: u64 = 0x1_0000_6000;
+// hwtest 23: golden CB VAs moved to the STOCK VAs so the replayed CB register
+// values stay verbatim (bundle 0x1_0001_d000/0x3000, pagepool 0x1_000a_0000/0x20000,
+// attrib 0x1_0020_0000/0x982c00). Same constants feed ensure_globals_mapped.
+const GOLDEN_BUNDLE_CB_VA: u64 = 0x1_0001_d000;
 const GOLDEN_BUNDLE_CB_SIZE: u32 = 0x3000;
-const GOLDEN_PAGEPOOL_VA: u64 = 0x1_0020_0000;
+const GOLDEN_PAGEPOOL_VA: u64 = 0x1_000a_0000;
 const GOLDEN_PAGEPOOL_SIZE: u64 = 0x2_0000;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
-const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
+const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0020_0000;
 const GOLDEN_ATTRIB_CB_SIZE: u32 = 0x98_2c00;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
@@ -3167,6 +3171,56 @@ impl LiveEngine {
         }
     }
 
+    // hwtest 23: replay stock's exact golden bind->save sequence (generated table
+    // in gm107_stock_replay.rs, FECS method pairs stripped: our fecs_bind/fecs_golden_save
+    // own FECS). Kind 5 ops run our own flush_tlb of the golden PDB in place of
+    // stock's 100cb8/100cbc pair. Returns the failed op index, None on success.
+    const GM107_STOCK_REPLAY: bool = true;
+
+    fn replay_stock_golden(&mut self) -> Option<u32> {
+        for (i, op) in gm107_stock_replay::STOCK_GOLDEN_REPLAY.iter().enumerate() {
+            match op.kind {
+                0 => self.wr32(u64::from(op.reg), op.val),
+                1 => {
+                    let _ = self.rd32(u64::from(op.reg));
+                }
+                2 => {
+                    // WAIT_GR_IDLE: poll 0x400700 == 0.
+                    let mut spins = 0;
+                    while self.rd32(0x40_0700) != 0 {
+                        spins += 1;
+                        if spins > 10_000 {
+                            return Some(i as u32);
+                        }
+                    }
+                }
+                3 => {
+                    // WAIT_FLUSH: poll op.reg == 0.
+                    let mut spins = 0;
+                    while self.rd32(u64::from(op.reg)) != 0 {
+                        spins += 1;
+                        if spins > 10_000 {
+                            return Some(i as u32);
+                        }
+                    }
+                }
+                4 => {
+                    // WAIT_TLB: poll MMU ctrl busy bit (1 << 15) clear.
+                    let mut spins = 0;
+                    while (self.rd32(u64::from(op.reg)) & 0x8000) != 0 {
+                        spins += 1;
+                        if spins > 10_000 {
+                            return Some(i as u32);
+                        }
+                    }
+                }
+                5 => self.flush_tlb(self.golden_pdb),
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// GM107 golden GR context. Replays the stashed GM10x GR netlist register lists
     /// (`sw_bundle_init` region 4, `sw_ctx_load` region 5, `sw_non_ctx_load` region 6,
     /// `sw_method_init` region 7) onto the bound scratch context and saves it with
@@ -3388,6 +3442,14 @@ impl LiveEngine {
             }
             return false;
         }
+        if Self::GM107_STOCK_REPLAY {
+            // hwtest 23: stock's exact golden sequence instead of our replay + CB block.
+            let failed = self.replay_stock_golden();
+            note(NOTE_GM107_REPLAY, failed.unwrap_or(0xffff_ffff));
+            if failed.is_some() {
+                return false;
+            }
+        } else {
         let st = gr_golden::replay_init_lists_gm107(self, &regions, r6);
         note(NOTE_GM107_REPLAY, st.0);
         if st != NvStatus::OK {
@@ -3441,6 +3503,7 @@ impl LiveEngine {
             0x41_9848u64, 0x41_9c2cu64, 0x40_5830u64, 0x40_64c4u64,
         ].iter().enumerate() {
             note(NOTE_CB_COMMIT_BASE + slot as u32, self.rd32(*reg));
+        }
         }
         let st = gr_golden::fecs_golden_save(self, inst);
         note(NOTE_GM107_SAVE, st.0);
