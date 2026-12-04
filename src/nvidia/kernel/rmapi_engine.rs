@@ -469,7 +469,11 @@ const NOTE_GOLDEN_CB_WALK_BASE: u32 = 0x4747_0840; // + slot*8: bundle, pagepool
 const NOTE_CB_COMMIT_BASE: u32 = 0x4747_0900; // hwtest 21: readback of the 16 core CB regs
 // hwtest 22: ctxctl debug dump (FECS/GPCCS/GPC1 at +u*16, nouveau offsets) + FECS PC ICD.
 const NOTE_CTXCTL_BASE: u32 = 0x4747_0a00; // + u*16 + k, u: FECS/GPCCS/GPC1, k: 12 offsets
-const NOTE_FECS_PC_BASE: u32 = 0x4747_0a30; // + s = ICD PC samples, s < 8
+// hwtest 26: proper ICD PC sampling (cmd 0x1508, ICD_RDATA +0x20c) + RAMFC +0x84 fix.
+const NOTE_FECS_PC_ICD: u32 = 0x4747_0c00; // 16 PC samples
+const NOTE_FECS_SP_ICD: u32 = 0x4747_0c10; // SP (cmd 0x1408)
+const NOTE_GPCCS_PC_ICD: u32 = 0x4747_0c20; // 8 samples
+const NOTE_RAMFC_84_FIX: u32 = 0x4747_0c30; // readback after clearing bit 30
 // hwtest 25: patch list + priv access map header readback and channel-tree walks.
 const NOTE_PATCH_PRIV_HEADER_BASE: u32 = 0x4747_0b10; // +0x10,+0x14,+0x18,+0xa0,+0xa4,+0xa8
 const NOTE_PATCH_PRIV_WALK_BASE: u32 = 0x4747_0b20; // +0: patch VA, +8: priv map VA
@@ -4246,11 +4250,19 @@ impl LiveEngine {
                 );
             }
         }
-        // hwtest 22: FECS program counter via the ICD (RREG PC command at
-        // 0x409200, result at 0x409204), 8 samples.
+        // hwtest 26: proper falcon ICD PC sampling (nvgpu): cmd 0x1508 = opc RREG 0x8 |
+        // idx 21 (PC) << 8, result in ICD_RDATA at +0x20c (hwtest 22's 0xe08/+0x204 read
+        // R14 from the wrong register). FECS is NOT halted (halting would perturb the
+        // hang; values may be mid-flight, that is acceptable).
+        for s in 0..16 {
+            self.wr32(0x40_9200, 0x0000_1508);
+            self.note_bringup(NOTE_FECS_PC_ICD + s as u32, self.rd32(0x40_920c));
+        }
+        self.wr32(0x40_9200, 0x0000_1408); // idx 20 = SP
+        self.note_bringup(NOTE_FECS_SP_ICD, self.rd32(0x40_920c));
         for s in 0..8 {
-            self.wr32(0x40_9200, 0x0000_0e08);
-            self.note_bringup(NOTE_FECS_PC_BASE + s as u32, self.rd32(0x40_9204));
+            self.wr32(0x41_a200, 0x0000_1508);
+            self.note_bringup(NOTE_GPCCS_PC_ICD + s as u32, self.rd32(0x41_a20c));
         }
         let fifo = self.rd32(0x2100);
         if (fifo & 0x4000_0000) != 0 {
@@ -4813,6 +4825,18 @@ impl Engine for LiveEngine {
     ) {
         if chid < 8 {
             self.chid_inst[chid as usize] = instance.address;
+        }
+        // hwtest 26: the C-side GSP bind writes RAMFC +0x84 = 0x60400000 (extra bit 30;
+        // our fifo::initialize_ramfc writes 0x20400000 but channel_image::ramfc_words
+        // writes the word back as-read, preserving the GSP's value). Stock GM107 and
+        // nouveau gk104 chan_ramfc_write both use 0x20400000: clear bit 30 for Maxwell
+        // at schedule time (after the GSP's bind-time write), readback note follows.
+        if self.arch_mode.is_maxwell() && instance.address != 0 {
+            let ramfc_84 = self.pramin_read32(instance.address + 0x84);
+            if (ramfc_84 & 0x4000_0000) != 0 {
+                self.pramin_write32(instance.address + 0x84, ramfc_84 & 0xbfff_ffff);
+            }
+            self.note_bringup(NOTE_RAMFC_84_FIX, self.pramin_read32(instance.address + 0x84));
         }
         let slot = chid & 0x1f;
         self.note_bringup(NOTE_RL_CH_GROUP_BASE + slot, tsg);
