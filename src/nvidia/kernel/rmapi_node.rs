@@ -1008,6 +1008,65 @@ pub(crate) unsafe fn uvm_hw_create_vas(_gpu_id: u32) -> Option<(u64, u64)> {
     None
 }
 
+/// hwtest 16 follow-up (stock GM107 mmiotrace): the UVM Maxwell tree helpers
+/// (`uvm_node.rs`): arch gate, the hardware big-page shift, and the VRAM page-table
+/// pages + PRAMIN writes of the 2-level GF100 tree.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_is_maxwell(gpu_id: u32) -> bool {
+    unsafe {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => engine.arch_mode.is_maxwell(),
+            None => false,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_is_maxwell(_gpu_id: u32) -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_big_page_shift(gpu_id: u32) -> u8 {
+    unsafe {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => engine.maxwell_big_page_shift(),
+            None => 17,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_big_page_shift(_gpu_id: u32) -> u8 {
+    17
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_alloc_page(gpu_id: u32, bytes: u64) -> Option<u64> {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)?
+            .uvm_tree_alloc_page(bytes)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_alloc_page(_gpu_id: u32, _bytes: u64) -> Option<u64> {
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_write64(gpu_id: u32, phys: u64, val: u64) {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)?
+            .uvm_tree_write64(phys, val)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_write64(_gpu_id: u32, _phys: u64, _val: u64) {}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_range(
     gpu_id: u32,

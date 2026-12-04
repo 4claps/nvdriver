@@ -2727,6 +2727,11 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// A Maxwell GM10x GPU: MMU v1 with a 40-bit address space (hwtest 16
+    /// follow-up: the CUDA VA space and instance-block PDB words follow this).
+    pub fn is_gm10x(&self) -> bool {
+        self.arch()[0] == 0x110
+    }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
@@ -4068,11 +4073,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             return status::NOT_SUPPORTED;
         }
-        let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
+        // hwtest 16 follow-up (stock 580 GM107 mmiotrace): a GM10x device gets
+        // the MMU v1 space — 40-bit limit and Maxwell PDB words.
+        let maxwell = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|facts| facts.is_gm10x());
+        let default =
+            (device.va_mode != 2 && device.va_plain).then_some(VaSpace::device_default(maxwell));
         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
             return status::NOT_SUPPORTED;
         }
-        let space = match vaspace::construct(params, device.va_mode, default.as_ref()) {
+        let space = match vaspace::construct(params, device.va_mode, default.as_ref(), maxwell) {
             Ok(space) => space,
             Err(status) => return status,
         };

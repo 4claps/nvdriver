@@ -61,17 +61,25 @@ pub struct PdbWords {
 }
 
 impl PdbWords {
-    /// `kgmmuInstBlkPageDirBaseGet_GV100`: version-2 page tables with 64 KiB big pages;
-    /// the fault-replay bits when the space takes replayable faults. A directory in
-    /// system memory is taken as coherent and volatile (the original derives both from
-    /// the descriptor; only the video memory case was observed).
-    pub fn new(directory: &PageDir, fault_replay: bool) -> Self {
-        let mut lo = (directory.address as u32 & !0xfff) | PDB_VER2 | PDB_BIG_PAGE_64K;
+    /// `kgmmuInstBlkPageDirBaseGet_GV100`: version-2 page tables with 64 KiB big
+    /// pages; the fault-replay bits when the space takes replayable faults. A directory
+    /// in system memory is taken as coherent and volatile (the original derives both
+    /// from the descriptor; only the video memory case was observed).
+    ///
+    /// `maxwell` (GM10x, MMU v1 — hwtest 16 follow-up, stock 580 GM107 mmiotrace):
+    /// the word carries only the address and the aperture — no VER2/64K bits, and no
+    /// fault-replay bits either (replayable faults are a GV100 feature; the stock
+    /// CUDA channels write `+0x200 = 0x00210000`, `+0x204 = 0`).
+    pub fn new(directory: &PageDir, fault_replay: bool, maxwell: bool) -> Self {
+        let mut lo = (directory.address as u32) & !0xfff;
         if directory.sysmem {
             lo |= PDB_TARGET_SYS_COHERENT | PDB_VOLATILE;
         }
-        if fault_replay {
-            lo |= PDB_FAULT_REPLAY_TEX | PDB_FAULT_REPLAY_GCC;
+        if !maxwell {
+            lo |= PDB_VER2 | PDB_BIG_PAGE_64K;
+            if fault_replay {
+                lo |= PDB_FAULT_REPLAY_TEX | PDB_FAULT_REPLAY_GCC;
+            }
         }
         Self {
             lo,

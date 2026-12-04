@@ -1816,7 +1816,11 @@ impl<A: RmAlloc> Table<A> {
     ) -> NvStatus {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
+        let base = PdbWords::new(
+            &physical.directory,
+            physical.space.space.fault_capable,
+            physical.space.space.maxwell,
+        );
         // `_nv019335rm` -> `_nv040832rm`.
         let result = engine.instance_begin(gpu, instance, Phase::Directory);
         if result != status::OK {
@@ -1843,12 +1847,18 @@ impl<A: RmAlloc> Table<A> {
                 share.client == physical.client && share.group == group.handle && share.veid == veid
             })?;
             let space = resolver.space(physical.client, share.space).ok()?;
-            Some(PdbWords::new(&space.directory?, space.space.fault_capable))
+            Some(PdbWords::new(
+                &space.directory?,
+                space.space.fault_capable,
+                space.space.maxwell,
+            ))
         };
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        if result == status::OK && !physical.space.space.maxwell {
+            // hwtest 16 follow-up: Maxwell RAMIN has no subcontext PDB words
+            // (stock GM107 writes none; the kernel side gates them too).
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
         engine.instance_end(gpu, instance, Phase::Directory);

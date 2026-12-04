@@ -9,6 +9,9 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::mmu_v2;
+// hwtest 16 follow-up: the Maxwell (GM10x) form of the tree uses the MMU v1
+// GF100 encoders (same module `rmapi_engine.rs`'s `uvm_map_range` walks).
+use nv_rs_core::gpu::legacy_hal::mmu_v1;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
@@ -78,6 +81,12 @@ struct SysmemPageTree {
     dev: *mut c_void,
     root_phys: u64,
     pages: KernelVec<PtPage>,
+    /// hwtest 16 follow-up (stock GM107 mmiotrace): the CUDA VA space of a GM10x
+    /// device is a Maxwell MMU v1 tree — 2-level GF100 (root dual-PDE table + small
+    /// PTs), pages in VRAM read and written through PRAMIN, not a host-pointer
+    /// sysmem tree. `big_shift` is the hardware big-page shift from `mmu_ctl`.
+    maxwell: bool,
+    big_shift: u8,
     /// Last child found under a parent of each level. A hint only: `find_child`
     /// re-checks index, parent and slot, so a stale entry (after `clear_and_free`)
     /// just misses. Without it every PTE write scanned the whole page list four
@@ -97,8 +106,27 @@ impl SysmemPageTree {
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
+            maxwell: false,
+            big_shift: 17,
             last_child: core::cell::Cell::new([0; 5]),
         }
+    }
+
+    fn push_page(
+        &mut self,
+        phys: u64,
+        cpu: *mut c_void,
+        parent: u32,
+        slot: u16,
+        level: u8,
+    ) -> Option<usize> {
+        self.pages.push(PtPage {
+            phys,
+            cpu,
+            parent,
+            slot,
+            _level: level,
+        })
     }
 
     fn alloc_page(&mut self, parent: u32, slot: u16, level: u8) -> Option<usize> {
@@ -107,13 +135,7 @@ impl SysmemPageTree {
         if unsafe { nv_rs_uvm_alloc_pt_page_for_dev(self.dev, &mut phys, &mut cpu) } != 0 {
             return None;
         }
-        let Some(idx) = self.pages.push(PtPage {
-            phys,
-            cpu,
-            parent,
-            slot,
-            _level: level,
-        }) else {
+        let Some(idx) = self.push_page(phys, cpu, parent, slot, level) else {
             unsafe { nv_rs_uvm_free_pt_page_for_dev(self.dev, cpu, phys) };
             return None;
         };
@@ -125,7 +147,20 @@ impl SysmemPageTree {
             return true;
         }
         self.dev = unsafe { nv_rs_uvm_dev_get(gpu_id) };
-        if let Some(root) = self.alloc_page(u32::MAX, 0, 0) {
+        self.maxwell = unsafe { rmapi_node::uvm_hw_is_maxwell(gpu_id) };
+        self.big_shift = unsafe { rmapi_node::uvm_hw_big_page_shift(gpu_id) };
+        // hwtest 16 follow-up: the Maxwell root is a 16 KiB VRAM dual-PDE table
+        // (2048 entries; VA < 256 GiB at 128 KiB big pages), like the stock CUDA
+        // directory at 0x210000.
+        let root = if self.maxwell {
+            match unsafe { rmapi_node::uvm_hw_tree_alloc_page(gpu_id, 0x4000) } {
+                Some(phys) => self.push_page(phys, ptr::null_mut(), u32::MAX, 0, 0)
+                None => None
+            }
+        } else {
+            self.alloc_page(u32::MAX, 0, 0)
+        };
+        if let Some(root) = root {
             self.token = token;
             self.owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
             self.gpu_id = gpu_id;
@@ -143,6 +178,8 @@ impl SysmemPageTree {
 
     fn destroy(&mut self) {
         let dev = self.dev;
+        // hwtest 16 follow-up: Maxwell tree pages are VRAM (null cpu) and stay
+        // allocated in the bump allocator, same as `uvm_create_vas` tables.
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
@@ -190,14 +227,40 @@ impl SysmemPageTree {
         if let Some(i) = self.find_child(parent, slot) {
             return Some(i);
         }
-        let child = self.alloc_page(parent as u32, slot, level)?;
+        // hwtest 16 follow-up: on Maxwell a child is a small PT in VRAM, sized
+        // from the hardware big-page shift (256 KiB at 128 KiB big pages).
+        let child = if self.maxwell {
+            match unsafe {
+                rmapi_node::uvm_hw_tree_alloc_page(self.gpu_id, mmu_v1::small_pt_bytes(self.big_shift))
+            } {
+                Some(phys) => self.push_page(phys, ptr::null_mut(), parent as u32, slot, level)
+                None => return None
+            }
+        } else {
+            self.alloc_page(parent as u32, slot, level)?
+        };
         let mut last = self.last_child.get();
         last[usize::from(level.saturating_sub(1)).min(4)] = child as u32;
         self.last_child.set(last);
         let slice = self.pages.as_slice();
         let child_phys = slice[child].phys;
         let parent_cpu = slice[parent].cpu;
-        if level == 4 {
+        if self.maxwell {
+            // GF100 dual PDE entry: the small half points at the PT (VRAM);
+            // the big half stays empty (all mappings are 4 KiB PTEs).
+            let pde = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+                aperture_big: mmu_v1::PdeAperture::Invalid,
+                size: mmu_v1::PdeSize::Full,
+                addr_big: 0,
+                vol_big: false,
+                aperture_small: mmu_v1::PdeAperture::VideoMemory,
+                vol_small: false,
+                addr_small: child_phys,
+            });
+            unsafe {
+                rmapi_node::uvm_hw_tree_write64(self.gpu_id, slice[parent].phys + u64::from(slot) * 8, pde)
+            };
+        } else if level == 4 {
             // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
             // upper 8 B points to the 4K PTE table. Clear low 8 B in case a 2M PTE
             // previously lived in this slot.
@@ -249,6 +312,25 @@ impl SysmemPageTree {
         if !self.active {
             return false;
         }
+        // hwtest 16 follow-up: Maxwell = 2-level walk; the PDE entry is created
+        // on demand and the PTE lands in the small PT (v1 layout, 8 bytes).
+        if self.maxwell {
+            let Some(walk) = mmu_v1::walk_va(va, self.big_shift).ok() else {
+                return false;
+            };
+            let Some(pt) = self.find_or_alloc_child(0, walk.pde_index as u16, 1) else {
+                return false;
+            };
+            let pt_phys = self.pages.as_slice()[pt].phys;
+            unsafe {
+                rmapi_node::uvm_hw_tree_write64(
+                    self.gpu_id,
+                    pt_phys + u64::from(walk.small_pte_index) * 8,
+                    pte,
+                )
+            };
+            return true;
+        }
         let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
         let Some(p2) = self.find_or_alloc_child(0, i3, 1) else {
             return false;
@@ -278,10 +360,7 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
-        self.write_pte_4k(
-            va,
-            mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind),
-        )
+        self.write_pte_4k(va, self.pte_4k(phys, is_video, prot, cached, kind))
     }
 
     fn map_page_4k(
@@ -295,12 +374,78 @@ impl SysmemPageTree {
         self.map_page_4k_kind(va, phys, is_video, prot, cached, mmu_v2::PTE_KIND_PITCH)
     }
 
+    /// hwtest 16 follow-up: the 4 KiB PTE word in the tree's MMU format — the
+    /// v1 GF100 layout on Maxwell (`mmu_v1::encode_pte`, aperture from the
+    /// mapping), the v2 layout otherwise.
+    fn pte_4k(&self, phys: u64, is_video: bool, prot: Protection, cached: bool, kind: u64) -> u64 {
+        if self.maxwell {
+            mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: matches!(prot, Protection::ReadOnly),
+                encrypted: false,
+                phys_addr: phys,
+                peer_id: 0,
+                volatile: !cached,
+                aperture: if is_video {
+                    mmu_v1::PteAperture::VideoMemory
+                } else {
+                    mmu_v1::PteAperture::SysMemCoh
+                },
+                lock: false,
+                kind: kind as u8,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: matches!(prot, Protection::ReadOnly),
+            })
+        } else {
+            mmu_v2::make_pte_4k_kind(phys, is_video, prot, cached, kind)
+        }
+    }
+
     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
-        self.write_pte_4k(va, mmu_v2::make_sked_reflected_pte())
+        // hwtest 16 follow-up: the SMSKED message PTE in the v1 layout on Maxwell.
+        let pte = if self.maxwell {
+            mmu_v1::encode_pte(mmu_v1::PteParams {
+                valid: true,
+                privilege: false,
+                read_only: false,
+                encrypted: false,
+                phys_addr: 0,
+                peer_id: 0,
+                volatile: false,
+                aperture: mmu_v1::PteAperture::SysMemCoh,
+                lock: false,
+                kind: mmu_v1::NV_MMU_PTE_KIND_SMSKED_MESSAGE,
+                comptagline: 0,
+                read_disable: false,
+                write_disable: false,
+            })
+        } else {
+            mmu_v2::make_sked_reflected_pte()
+        };
+        self.write_pte_4k(va, pte)
     }
 
     fn unmap_page_4k(&self, va: u64) {
         if !self.active {
+            return;
+        }
+        // hwtest 16 follow-up: Maxwell = clear the v1 PTE in the small PT.
+        if self.maxwell {
+            let Some(walk) = mmu_v1::walk_va(va, self.big_shift).ok() else {
+                return;
+            };
+            if let Some(pt) = self.find_child(0, walk.pde_index as u16) {
+                let pt_phys = self.pages.as_slice()[pt].phys;
+                unsafe {
+                    rmapi_node::uvm_hw_tree_write64(
+                        self.gpu_id,
+                        pt_phys + u64::from(walk.small_pte_index) * 8,
+                        0,
+                    )
+                };
+            }
             return;
         }
         let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
@@ -318,6 +463,16 @@ impl SysmemPageTree {
 
     fn unmap_range(&self, base: u64, length: u64) {
         if !self.active {
+            return;
+        }
+        // hwtest 16 follow-up: the 2 MiB fast path below reads the MMU v2 tree
+        // structure; Maxwell has no 2 MiB PDE0 slots, so clear page by page.
+        if self.maxwell {
+            let mut cur = 0u64;
+            while cur < length {
+                self.unmap_page_4k(base + cur);
+                cur += PAGE_4K;
+            }
             return;
         }
         let slice = self.pages.as_slice();
@@ -688,7 +843,23 @@ impl Backend for KernelUvmBackend {
         }
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
-        Ok(unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) })
+        // hwtest 16 follow-up: the Maxwell tree root is a VRAM PDE table (stock
+        // CUDA directory 0x210000): commit it with the vidmem aperture and 2048
+        // PDE entries, so the instance-block PDB gets aperture 0 and the 40-bit
+        // limit from `VaSpace`.
+        Ok(if tree.maxwell {
+            unsafe {
+                rmapi_node::set_vaspace_page_directory_full(
+                    client,
+                    handle,
+                    Some(tree.root_phys),
+                    2048,
+                    false,
+                )
+            }
+        } else {
+            unsafe { rmapi_node::set_vaspace_page_directory(client, handle, Some(tree.root_phys)) }
+        })
     }
 
     fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -779,7 +950,9 @@ impl Backend for KernelUvmBackend {
         let mut cur = 0u64;
         while cur < length {
             let va = base + cur;
-            if is_video && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
+            // hwtest 16 follow-up: Maxwell has no 2 MiB pages; the 4 KiB path
+            // below covers the span as 512 v1 PTEs.
+            if !tree.maxwell && is_video && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
                 let phys = token_or_vram + offset + cur;
                 if (phys & (PAGE_2M - 1)) == 0 {
                     let pte = if is_peer_vram {
@@ -1431,7 +1604,9 @@ impl FaultPageMapper for ManagedFaultMapper {
                 // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
                 // pages are DMA-contiguous and 2 MiB-aligned on this GPU, install a single
                 // 2 MiB PDE0 entry instead of splitting into 512 x 4 KiB PTEs.
-                if let Some(aligned_va) = aligned_va_opt {
+                // hwtest 16 follow-up: Maxwell has no 2 MiB pages, so the filter
+                // sends it down the 4 KiB path below.
+                if let Some(aligned_va) = aligned_va_opt.filter(|_| !tree.maxwell) {
                     let base_idx = ((aligned_va - range.base) / PAGE_4K) as usize;
                     let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
                     if !base_cpu.is_null() {

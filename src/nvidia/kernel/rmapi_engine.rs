@@ -1225,6 +1225,28 @@ impl LiveEngine {
         }
     }
 
+    /// hwtest 16 follow-up (stock GM107 mmiotrace): one zeroed VRAM page-table
+    /// page for the UVM Maxwell tree (`uvm_node.rs`): the root PDE table and its
+    /// small PTs live in VRAM like the stock CUDA directory at 0x210000, so the
+    /// instance-block PDB gets aperture 0 and `note_pt_walk` reads the walk through
+    /// PRAMIN. The bump allocator never frees, same as `uvm_create_vas`.
+    #[inline(never)]
+    pub fn uvm_tree_alloc_page(&mut self, bytes: u64) -> Option<u64> {
+        let page = self.alloc_vram(bytes, 0x1000)?;
+        self.pramin_zero(page, bytes);
+        self.flush_bus();
+        Some(page)
+    }
+
+    /// hwtest 16 follow-up: write one page-table word of the UVM Maxwell tree
+    /// (a GF100 dual PDE entry or a v1 PTE) into its VRAM page. The bus flush keeps
+    /// the window writes ordered like `uvm_map_range` does.
+    #[inline]
+    pub fn uvm_tree_write64(&mut self, phys: u64, val: u64) {
+        self.pramin_write64(phys, val);
+        self.flush_bus();
+    }
+
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
     /// (MMU v1 2-level on Maxwell, MMU v2 5-level on Pascal/Volta) and invalidates the MMU TLB.
     #[inline(never)]
