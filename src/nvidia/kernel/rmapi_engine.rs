@@ -474,6 +474,7 @@ const NOTE_FECS_PC_ICD: u32 = 0x4747_0c00; // 16 PC samples
 const NOTE_FECS_SP_ICD: u32 = 0x4747_0c10; // SP (cmd 0x1408)
 const NOTE_GPCCS_PC_ICD: u32 = 0x4747_0c20; // 8 samples
 const NOTE_RAMFC_84_FIX: u32 = 0x4747_0c30; // readback after clearing bit 30
+const NOTE_RAMFC_84_HANG: u32 = 0x4747_0c31; // hwtest 27: +0x84 for chid 0 at the hang
 // hwtest 25: patch list + priv access map header readback and channel-tree walks.
 const NOTE_PATCH_PRIV_HEADER_BASE: u32 = 0x4747_0b10; // +0x10,+0x14,+0x18,+0xa0,+0xa4,+0xa8
 const NOTE_PATCH_PRIV_WALK_BASE: u32 = 0x4747_0b20; // +0: patch VA, +8: priv map VA
@@ -4093,6 +4094,9 @@ impl LiveEngine {
                     self.pramin_read32(inst0 + i as u64 * 4),
                 );
             }
+            // hwtest 27: explicit hang-time readback of RAMFC +0x84 for chid 0 (did
+            // the channel_alloc gate stick?).
+            self.note_bringup(NOTE_RAMFC_84_HANG, self.pramin_read32(inst0 + 0x84));
         }
         // hwtest 13 task 2: PBDMA0's own register block at the hang. `hw_pbdma_gm20b.h` names
         // GP_PUT 0x40000, USERD 0x40008/0c, SIGNATURE 0x40010, GP_GET 0x40014, GP_BASE
