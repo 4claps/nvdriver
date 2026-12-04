@@ -2719,6 +2719,7 @@ impl LiveEngine {
                 group_id,
                 vram,
             };
+            self.gm107_chan_ctx_header_fixup(vram);
             return Ok((vram, main_sz));
         }
         let vram = match self.alloc_vram(main_sz, 0x1000) {
@@ -2738,7 +2739,28 @@ impl LiveEngine {
             group_id,
             vram,
         });
+        self.gm107_chan_ctx_header_fixup(vram);
         Ok((vram, main_sz))
+    }
+
+    /// hwtest 24 (stock mmiotrace, CUDA channel ctx header after the golden copy): stock
+    /// writes +0xf4 = 0 and +0xf8 = 0 (save/restore op counts, as nvgpu
+    /// load_golden_ctx_image does), +0x1c = 1, +0x20 = 0, +0x28 = 0, +0x2c = 0. The patch
+    /// list (+0x10/+0x14/+0x18) and priv access map (+0xa0..+0xa8) are not done here yet:
+    /// patch_count stays 0 and the map config stays as golden.
+    fn gm107_chan_ctx_header_fixup(&mut self, vram: u64) {
+        if !self.arch_mode.is_maxwell() {
+            return;
+        }
+        self.pramin_write32(vram + 0xf4, 0);
+        self.pramin_write32(vram + 0xf8, 0);
+        self.pramin_write32(vram + 0x1c, 1);
+        self.pramin_write32(vram + 0x20, 0);
+        self.pramin_write32(vram + 0x28, 0);
+        self.pramin_write32(vram + 0x2c, 0);
+        self.flush_bus();
+        self.note_bringup(0x4747_0b00, self.pramin_read32(vram + 0xf4));
+        self.note_bringup(0x4747_0b01, self.pramin_read32(vram + 0xf8));
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
@@ -3205,9 +3227,10 @@ impl LiveEngine {
                     }
                 }
                 4 => {
-                    // WAIT_TLB: poll MMU ctrl busy bit (1 << 15) clear.
+                    // WAIT_TLB: poll until bit 15 is SET (stock reads 0x208000 here; nouveau
+                    // gf100_vmm_invalidate waits for 0x100c80 & 0x8000 after queueing a flush).
                     let mut spins = 0;
-                    while (self.rd32(u64::from(op.reg)) & 0x8000) != 0 {
+                    while (self.rd32(u64::from(op.reg)) & 0x8000) == 0 {
                         spins += 1;
                         if spins > 10_000 {
                             return Some(i as u32);
