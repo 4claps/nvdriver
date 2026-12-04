@@ -447,6 +447,18 @@ const NOTE_FIFO_PBDMA_STATUS1: u32 = 0x4747_00f9; // hw_fifo_gk20a.h 0x3080 + 1*
 const NOTE_PT_WALK_BASE: u32 = 0x4747_0400; // + slot*8, see `note_pt_walk`
 const NOTE_CH_PDB_WORDS_BASE: u32 = 0x4747_0440; // + slot*8 + i = inst + 0x200 + i*4, i < 6
 const NOTE_GOLDEN_PT_BASE: u32 = 0x4747_0500; // walker control: GOLDEN_CTX_VA walk
+// hwtest 18: FECS times out (0x409c18 watchdog) loading chid 0's GR context
+// (0x2640 ctx_status LOAD) after SET_OBJECT. Walk chid 0's own tree for the ctx
+// VA (inst +0x210/+0x214) and the buffer VAs the saved golden image header
+// points at, dump the image head when the ctx VA resolves, and note the FECS
+// mailboxes / current / next / watchdog and GPCCS at the hang.
+const NOTE_GR_CTX_WALK_BASE: u32 = 0x4747_0600; // + slot*8: ctx, bundle, pagepool, attrib
+const NOTE_CTX_IMAGE_BASE: u32 = 0x4747_0620; // + i = ctx image head, i < 32 (0x80 bytes)
+const NOTE_FECS_MAILBOX_BASE: u32 = 0x4747_0640; // + i = 0x409800 + i*4, i < 8
+const NOTE_FECS_WATCHDOG: u32 = 0x4747_0648; // 0x409c18
+const NOTE_FECS_CURCTX: u32 = 0x4747_0649; // 0x409b00
+const NOTE_FECS_NEXTCTX: u32 = 0x4747_064a; // 0x409b04
+const NOTE_GPCCS_DUMP_BASE: u32 = 0x4747_0650; // + i = 0x41a800 + i*4, i < 8
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -3791,6 +3803,67 @@ impl LiveEngine {
         }
         if self.golden_pdb != 0 {
             self.note_pt_walk(NOTE_GOLDEN_PT_BASE, self.golden_pdb, GOLDEN_CTX_VA);
+        }
+        // hwtest 18: FECS times out (0x409c18) loading chid 0's GR context. Walk
+        // chid 0's own tree for the ctx VA (inst +0x210/+0x214) and the buffer VAs
+        // the saved golden image header points at (bundle, pagepool, attrib); dump
+        // the image head when the ctx VA resolves; note FECS mailboxes/current/next/
+        // watchdog and GPCCS at the hang. Unmapped or garbage there = FECS stalls
+        // with no MMU fault reported.
+        if inst0 != 0 {
+            let pdb_lo = self.pramin_read32(inst0 + 0x200);
+            let pdb_hi = self.pramin_read32(inst0 + 0x204);
+            let ctx_pde3 = u64::from(pdb_lo & !0xfff) | (u64::from(pdb_hi & 0xff) << 32);
+            let ctx_va = (u64::from(self.pramin_read32(inst0 + 0x214) & 0xff) << 32)
+                | u64::from(self.pramin_read32(inst0 + 0x210) & 0xffff_f000u32);
+            let ctx_vas = [
+                ctx_va,
+                GOLDEN_BUNDLE_CB_VA,
+                GOLDEN_PAGEPOOL_VA,
+                GOLDEN_ATTRIB_CB_VA,
+            ];
+            for (slot, va) in ctx_vas.iter().enumerate() {
+                self.note_pt_walk(
+                    NOTE_GR_CTX_WALK_BASE + (slot * 8) as u32,
+                    ctx_pde3,
+                    *va,
+                );
+            }
+            if let Some(walk) = mmu_v1::walk_va(ctx_va, self.maxwell_big_page_shift()).ok() {
+                let pde_addr = ctx_pde3 + u64::from(walk.pde_index) * 8;
+                let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                    | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                let dec = mmu_v1::decode_pde_multi(raw_pde);
+                if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory && dec.addr_small != 0 {
+                    let pte_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
+                    let raw_pte = u64::from(self.pramin_read32(pte_addr))
+                        | (u64::from(self.pramin_read32(pte_addr + 4)) << 32);
+                    let pte = mmu_v1::decode_pte(raw_pte);
+                    if pte.valid && pte.phys_addr != 0 {
+                        for i in 0..32 {
+                            self.note_bringup(
+                                NOTE_CTX_IMAGE_BASE + i as u32,
+                                self.pramin_read32(pte.phys_addr + i as u64 * 4),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..8 {
+            self.note_bringup(
+                NOTE_FECS_MAILBOX_BASE + i as u32,
+                self.rd32(0x40_9800 + i as u64 * 4),
+            );
+        }
+        self.note_bringup(NOTE_FECS_WATCHDOG, self.rd32(0x40_9c18));
+        self.note_bringup(NOTE_FECS_CURCTX, self.rd32(0x40_9b00));
+        self.note_bringup(NOTE_FECS_NEXTCTX, self.rd32(0x40_9b04));
+        for i in 0..8 {
+            self.note_bringup(
+                NOTE_GPCCS_DUMP_BASE + i as u32,
+                self.rd32(0x41_a800 + i as u64 * 4),
+            );
         }
         let fifo = self.rd32(0x2100);
         if (fifo & 0x4000_0000) != 0 {
