@@ -1990,7 +1990,10 @@ impl LiveEngine {
         if intr != 0 {
             self.wr32(0x2100, intr);
         }
-        let fstat = self.rd32(0x10_0e60);
+        // `0x100e60` is the GV100 HUB MMU fault status; it does not exist on GM10x, where
+        // touching it raises a PRI timeout (ringmaster 0x120058 bit 8, error 0xbadf1100 at
+        // 0x122120) that is never acknowledged (claude hwtest 27b).
+        let fstat = if self.arch_mode.is_maxwell() { 0 } else { self.rd32(0x10_0e60) };
         if fstat != 0 {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
@@ -2899,7 +2902,7 @@ impl LiveEngine {
             // preempt (`0x2634` PENDING bit 20) is latched, reset CE0..CE8 via `NV_PMC_ENABLE`
             // and clear PFIFO/PBDMA/MMU fault status so PMU unbind (`_nv052303rm`) and ACR
             // WPR unlock never time out and leave BAR0 leaked across module reloads.
-            if (self.rd32(0x10_0e60) & 0x8000_0000) != 0
+            if (!self.arch_mode.is_maxwell() && (self.rd32(0x10_0e60) & 0x8000_0000) != 0)
                 || (self.rd32(TSG_PREEMPT_REG) & (1 << 20)) != 0
             {
                 const PMC_ENABLE_ALL_CE: u32 = (1 << 6)
@@ -3885,7 +3888,10 @@ impl LiveEngine {
                 }
             }
         }
-        let fstat = self.rd32(0x10_0e60);
+        // `0x100e60` is the GV100 HUB MMU fault status; it does not exist on GM10x, where
+        // touching it raises a PRI timeout (ringmaster 0x120058 bit 8, error 0xbadf1100 at
+        // 0x122120) that is never acknowledged (claude hwtest 27b).
+        let fstat = if self.arch_mode.is_maxwell() { 0 } else { self.rd32(0x10_0e60) };
         if fstat != 0 {
             self.wr32(0x10_0e60, 0x8000_0000);
         }
