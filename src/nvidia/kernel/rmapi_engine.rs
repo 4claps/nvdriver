@@ -643,7 +643,7 @@ struct GwLog {
 
 const GW_LOG_CAP: u32 = 8192;
 
-static GW_LOG = GwLog { on: false, n: 0, entries: [(0, 0); 8192] };
+static mut GW_LOG: GwLog = GwLog { on: false, n: 0, entries: [(0, 0); 8192] };
 
 /// Live hardware state of one initialized GPU behind the RM API node.
 pub struct LiveEngine {
@@ -3459,17 +3459,17 @@ impl LiveEngine {
             for i in 0..log.n.min(GW_LOG_CAP) {
                 let (reg, val) = log.entries[i as usize];
                 let mut line = [0u8; 24];
-                line[0] = 'G';
-                line[1] = 'W';
-                line[2] = ' ';
+                line[0] = b'G';
+                line[1] = b'W';
+                line[2] = b' ';
                 for k in 0..6 {
                     line[3 + k] = digits[((reg >> ((5 - k) * 4)) & 0xf) as usize];
                 }
-                line[9] = ' ';
+                line[9] = b' ';
                 for k in 0..8 {
                     line[10 + k] = digits[((val >> ((7 - k) * 4)) & 0xf) as usize];
                 }
-                line[18] = '\n';
+                line[18] = b'\n';
                 line[19] = 0;
                 nv_rs_dmesg_line(line.as_ptr());
             }
