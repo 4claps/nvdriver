@@ -464,6 +464,7 @@ const NOTE_GOLDEN_IMAGE_BASE: u32 = 0x4747_0700; // + i = golden image head, i <
 // hwtest 20: golden-space walk of the 3 CB VAs (the real PTEs behind the golden
 // image's CB registers) and the bind-path diagnostics written by uvm_node.
 const NOTE_GOLDEN_CB_WALK_BASE: u32 = 0x4747_0840; // + slot*8: bundle, pagepool, attrib
+const NOTE_CB_COMMIT_BASE: u32 = 0x4747_0900; // hwtest 21: readback of the 16 core CB regs
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -3360,6 +3361,55 @@ impl LiveEngine {
         note(NOTE_GM107_REPLAY, st.0);
         if st != NvStatus::OK {
             return false;
+        }
+        // hwtest 21: stock programs the GR CB registers directly over BAR0 between
+        // the golden bind (method 3) and the golden save (method 9) so the saved image
+        // carries them (handoff/stock-golden-cb-block.txt). Our VAs/sizes substituted
+        // for the address-derived registers; stock non-address values kept verbatim
+        // (same GM107 die). Without this the restored contexts see zero CB registers.
+        let bundle_base = (GOLDEN_BUNDLE_CB_VA >> 8) as u32;
+        let pagepool_base = (GOLDEN_PAGEPOOL_VA >> 8) as u32;
+        let attrib_base = (GOLDEN_ATTRIB_CB_VA >> 12) as u32;
+        let bundle_sz_word = 0x8000_0000 | (GOLDEN_BUNDLE_CB_SIZE >> 8);
+        self.wr32(0x40_800c, pagepool_base);
+        self.wr32(0x40_8010, 0x8000_0000);
+        self.wr32(0x41_9004, pagepool_base);
+        self.wr32(0x41_9008, 0);
+        self.wr32(0x40_64cc, 0x8000_0000);
+        self.wr32(0x41_8e30, 0x8000_0000);
+        self.wr32(0x40_8004, bundle_base);
+        self.wr32(0x40_8008, bundle_sz_word);
+        self.wr32(0x41_8e24, bundle_base);
+        self.wr32(0x41_8e28, bundle_sz_word);
+        self.wr32(0x40_64c8, 0x0180_02c0);
+        self.wr32(0x41_8810, 0x8000_0000 | attrib_base);
+        self.wr32(0x41_9848, 0x1000_0000 | attrib_base);
+        self.wr32(0x41_9c2c, 0x1000_0000 | attrib_base);
+        self.wr32(0x40_5830, 0x0aa0_1000);
+        self.wr32(0x40_64c4, 0x0400_ffff);
+        // Per-TPC attrib/alpha registers (GPC-unit offsets, stock values).
+        self.wr32(0x50_30c0, 0x1fe0);
+        self.wr32(0x50_30f4, 0x0);
+        self.wr32(0x50_30e4, 0x3000);
+        self.wr32(0x50_30f8, 0x4fb0);
+        self.wr32(0x41_8ea0, 0x0aa0_1fe0);
+        self.wr32(0x50_32c0, 0x1540);
+        self.wr32(0x50_32f4, 0x2fd0);
+        self.wr32(0x50_32e4, 0x2000);
+        self.wr32(0x50_32f8, 0x97b0);
+        self.wr32(0x41_8ea4, 0x0715_1540);
+        self.wr32(0x41_980c, 0x10);
+        self.wr32(0x41_be08, 0x4);
+        self.wr32(0x40_64c0, 0x8040_0280);
+        self.wr32(0x40_5800, 0x0f80_01bf);
+        // hwtest 21 note: read back the 16 core CB registers after the writes.
+        for (slot, reg) in [
+            0x40_800cu64, 0x40_8010u64, 0x41_9004u64, 0x41_9008u64,
+            0x40_64ccu64, 0x41_8e30u64, 0x40_8004u64, 0x40_8008u64,
+            0x41_8e24u64, 0x41_8e28u64, 0x40_64c8u64, 0x41_8810u64,
+            0x41_9848u64, 0x41_9c2cu64, 0x40_5830u64, 0x40_64c4u64,
+        ].iter().enumerate() {
+            note(NOTE_CB_COMMIT_BASE + slot as u32, self.rd32(*reg));
         }
         let st = gr_golden::fecs_golden_save(self, inst);
         note(NOTE_GM107_SAVE, st.0);
