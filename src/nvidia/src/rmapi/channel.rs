@@ -406,14 +406,6 @@ pub trait Engine {
     /// Level 6 (`fifo/context.rs`).
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus;
 
-    /// hwtest 11: emit one single-channel TSG header per channel instead of one per group.
-    /// The die schedules runlist 4 (four single-channel TSGs) but never runlist 0 (one
-    /// 8-channel TSG), so the legacy 8-byte arch tries the per-channel shape. Default: keep
-    /// the per-group shape.
-    fn single_channel_tsgs(&mut self, _gpu: u32) -> bool {
-        false
-    }
-
     /// hwtest 11: per-channel hook called by `submit_runlist` for every entry it writes.
     /// The driver notes the chid -> TSG map and the channel's GR context pointer (`inst +
     /// 0x210/0x214`), and sets the CCSR runlist field: nouveau masks `0x800004 + chid * 8`
@@ -2192,18 +2184,15 @@ impl<A: RmAlloc> Table<A> {
                 .filter(listed)
                 .count();
             let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
-            // hwtest 11: on the legacy 8-byte runlist arch the die schedules single-channel
-            // TSGs (runlist 4) but never a multi-channel one (runlist 0), so emit one header
-            // of length 1 per channel instead of one header of length `count` per group.
-            let per_channel = engine.single_channel_tsgs(gpu);
-            if !per_channel {
-                let result = engine.runlist_group(
-                    gpu,
-                    image::runlist_header(timeout, scale, count as u32, group.id),
-                );
-                if result != status::OK {
-                    return result;
-                }
+            // hwtest 12: the single-channel-TSG experiment is reverted — RM's table puts chid
+            // 0-7 in group 0, so per-channel headers all duplicated TSG id 0 and the list was
+            // not a valid test. One header per group, length = that group's channel count.
+            let result = engine.runlist_group(
+                gpu,
+                image::runlist_header(timeout, scale, count as u32, group.id),
+            );
+            if result != status::OK {
+                return result;
             }
             let mut prev_ch: Option<u32> = None;
             loop {
@@ -2219,13 +2208,6 @@ impl<A: RmAlloc> Table<A> {
                     break;
                 };
                 prev_ch = Some(channel.id);
-                if per_channel {
-                    let result = engine
-                        .runlist_group(gpu, image::runlist_header(timeout, scale, 1, group.id));
-                    if result != status::OK {
-                        return result;
-                    }
-                }
                 let Some(entry) = image::runlist_entry(
                     channel.userd,
                     channel.instance,

@@ -426,6 +426,17 @@ const NOTE_RL0_ENTRY_BASE: u32 = 0x4747_0090; // + i*2 = entry lo, + i*2+1 = ent
 const NOTE_RL4_BASE: u32 = 0x4747_0100; // 0x22a0 runlist 4 base (4K units)
 const NOTE_RL4_INFO: u32 = 0x4747_0101; // 0x22a4 runlist 4 info (count, pending)
 const NOTE_RL4_ENTRY_BASE: u32 = 0x4747_0102; // + i*2 = entry lo, + i*2+1 = entry hi, i < 16
+// hwtest 12: Maxwell has no doorbell, so the host only sees work through GP_PUT in the
+// channel's USERD. These note both ends for chid 2: what RAMFC tells the GPU, and what the
+// host reaches through BAR1 at (`0x2254` offset + chid * 0x200).
+const NOTE_CH2_RAMFC_USERD_LO: u32 = 0x4747_00f0; // inst + 0x08
+const NOTE_CH2_RAMFC_USERD_HI: u32 = 0x4747_00f1; // inst + 0x0c
+const NOTE_CH2_RAMFC_GPBASE_LO: u32 = 0x4747_00f2; // inst + 0x48 (RAMFC GP_BASE)
+const NOTE_CH2_RAMFC_GPBASE_HI: u32 = 0x4747_00f3; // inst + 0x4c
+const NOTE_CH2_USERD_GPGET: u32 = 0x4747_00f4; // host USERD + 0x88
+const NOTE_CH2_USERD_GPPUT: u32 = 0x4747_00f5; // host USERD + 0x8c
+const NOTE_CH2_HOST_USERD: u32 = 0x4747_00f6; // that USERD address
+const NOTE_PFIFO_BAR1_BASE: u32 = 0x4747_00f7; // 0x2254
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -657,6 +668,10 @@ pub struct LiveEngine {
     /// Persistent kernel UVM CE channel entries per runlist so RM user runlist
     /// rebuilds (`runlist_begin`) preserve stock `nvidia-uvm.ko`'s paging channels.
     pub uvm_rl_entries: [KernelVec<(u16, u16, u64, u64)>; MAX_RUNLISTS],
+    /// hwtest 12: instance block address of each of chid 0..8, recorded by
+    /// `channel_scheduled`, so the CtxCreate wait can read that channel's RAMFC USERD /
+    /// GP_BASE (Maxwell has no doorbell: the host only sees GP_PUT in the USERD).
+    pub chid_inst: [u64; 8],
     /// GV100 hardware PCIe P2P Mailbox / NVLink HSHUB peer table (`0..8`).
     pub p2p_peers: [P2pPeerSlot; 8],
     /// GV100 NVLink 2.0 MINION ready flag, one-time PHY/PLL init flag, and per-link peer topology.
@@ -724,6 +739,7 @@ impl LiveEngine {
             fault_ring_dev: core::ptr::null_mut(),
             fault_ring_entries: 0,
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
+            chid_inst: [0; 8],
             p2p_peers: [P2pPeerSlot::empty(); 8],
             nvlink_ready: false,
             nvlink_phy_init_done: false,
@@ -3557,6 +3573,48 @@ impl LiveEngine {
         // hwtest 8: the host spins here while `cuCtxCreate` waits for the context to load, so
         // this note holds the last CCSR(2) seen during the wait.
         self.note_bringup(NOTE_CCSR_IN_WAIT, self.rd32(CCSR_CH2_STATUS));
+        // hwtest 12: Maxwell has no doorbell (`0x810090` is Volta usermode) — the host only
+        // learns of new work from GP_PUT in the channel's USERD. Nouveau keeps one shared
+        // USERD block per FIFO (`gk104.c:649-656`: `nr * 0x200` bytes, BAR1-mapped) and
+        // advertises it as `0x2254 = 0x10000000 | user.bar.offset >> 12` (`gk104.c:687`),
+        // with RAMFC `+0x08/+0x0c = user.mem addr + chid * 0x200` (`gpfifogk104.c:312-324`).
+        // Note both ends for chid 2: what RAMFC tells the GPU, and what the host reaches
+        // through BAR1. If they differ, CUDA's GP_PUT never reaches the USERD the GPU waits
+        // on and runlist 0 has no work.
+        let bar1_base = self.rd32(0x2254);
+        self.note_bringup(NOTE_PFIFO_BAR1_BASE, bar1_base);
+        let inst2 = self.chid_inst[2];
+        if inst2 != 0 {
+            self.note_bringup(
+                NOTE_CH2_RAMFC_USERD_LO,
+                self.pramin_read32(inst2 + 0x08),
+            );
+            self.note_bringup(
+                NOTE_CH2_RAMFC_USERD_HI,
+                self.pramin_read32(inst2 + 0x0c),
+            );
+            self.note_bringup(
+                NOTE_CH2_RAMFC_GPBASE_LO,
+                self.pramin_read32(inst2 + 0x48),
+            );
+            self.note_bringup(
+                NOTE_CH2_RAMFC_GPBASE_HI,
+                self.pramin_read32(inst2 + 0x4c),
+            );
+            // The USERD the host reaches: BAR1 offset from `0x2254` (bit 28 is the valid flag)
+            // plus the channel's 0x200 slot. Our `0x2254` is `0x10000000` (offset 0), which is
+            // the identity window, so the slot reads as the VRAM address `chid * 0x200`.
+            let host_userd = ((u64::from(bar1_base & 0x0fff_ffff)) << 12) + 2 * 0x200;
+            self.note_bringup(NOTE_CH2_HOST_USERD, host_userd as u32);
+            self.note_bringup(
+                NOTE_CH2_USERD_GPGET,
+                self.pramin_read32(host_userd + 0x88),
+            );
+            self.note_bringup(
+                NOTE_CH2_USERD_GPPUT,
+                self.pramin_read32(host_userd + 0x8c),
+            );
+        }
         let fifo = self.rd32(0x2100);
         if (fifo & 0x4000_0000) != 0 {
             let rl_evt = self.rd32(0x2a00);
@@ -4108,10 +4166,6 @@ impl Engine for LiveEngine {
     // (`src/nvidia/src/rmapi/channel.rs:2144-2207`), not `uvm_submit_ce_runlist` — which is why
     // the hwtest 10 chid notes never printed (`uvm_rl_entries[0]` is empty there). These two
     // hooks let the real builder report what it wrote.
-    fn single_channel_tsgs(&mut self, _gpu: u32) -> bool {
-        self.arch_mode.is_legacy_8b_runlist()
-    }
-
     fn channel_scheduled(
         &mut self,
         _gpu: u32,
@@ -4120,6 +4174,9 @@ impl Engine for LiveEngine {
         chid: u32,
         instance: Instance,
     ) {
+        if chid < 8 {
+            self.chid_inst[chid as usize] = instance.address;
+        }
         let slot = chid & 0x1f;
         self.note_bringup(NOTE_RL_CH_GROUP_BASE + slot, tsg);
         self.note_bringup(
@@ -5627,13 +5684,6 @@ impl Engine for LiveEnginePool {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_channel(gpu, entry),
             None => status::INVALID_STATE,
-        }
-    }
-
-    fn single_channel_tsgs(&mut self, gpu: u32) -> bool {
-        match self.by_gpu_mut(gpu) {
-            Some(e) => e.single_channel_tsgs(gpu),
-            None => false,
         }
     }
 
