@@ -597,13 +597,13 @@ pub(crate) const NOTE_ENSURE_GPU: u32 = 0x4747_0803;
 pub(crate) const NOTE_ENSURE_TREE: u32 = 0x4747_0804; // 0/1
 pub(crate) const NOTE_ENSURE_ROOT: u32 = 0x4747_0805; // root_phys lo
 pub(crate) const NOTE_CB_TRIPLE_BASE: u32 = 0x4747_0810; // + buf*4: va_lo, phys_lo, size_lo, ok (0xff = skipped)
-pub(crate) const NOTE_ENSURE_FINAL: u32 = 0x4747_081c; // 0/1
+pub(crate) const NOTE_ENSURE_FINAL: u32 = 0x4747_0824; // 0/1 (hwtest 25: moved past the 5 triples)
 
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
 #[inline(never)]
-fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 5]) -> bool {
     // hwtest 20: note each (va, phys, size) triple and its per-buffer result so a
     // silent skip (phys = 0) is distinguishable from a successful map.
     let gpu_id = tree.gpu_id;

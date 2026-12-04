@@ -470,6 +470,9 @@ const NOTE_CB_COMMIT_BASE: u32 = 0x4747_0900; // hwtest 21: readback of the 16 c
 // hwtest 22: ctxctl debug dump (FECS/GPCCS/GPC1 at +u*16, nouveau offsets) + FECS PC ICD.
 const NOTE_CTXCTL_BASE: u32 = 0x4747_0a00; // + u*16 + k, u: FECS/GPCCS/GPC1, k: 12 offsets
 const NOTE_FECS_PC_BASE: u32 = 0x4747_0a30; // + s = ICD PC samples, s < 8
+// hwtest 25: patch list + priv access map header readback and channel-tree walks.
+const NOTE_PATCH_PRIV_HEADER_BASE: u32 = 0x4747_0b10; // +0x10,+0x14,+0x18,+0xa0,+0xa4,+0xa8
+const NOTE_PATCH_PRIV_WALK_BASE: u32 = 0x4747_0b20; // +0: patch VA, +8: priv map VA
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -498,6 +501,12 @@ const GOLDEN_PAGEPOOL_SIZE: u64 = 0x2_0000;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0020_0000;
 const GOLDEN_ATTRIB_CB_SIZE: u32 = 0x98_2c00;
+// hwtest 25: per-channel patch buffer (26 (reg,val) pairs = the CB commit with the
+// channel's VAs) and priv access map, at stock's channel-space VAs.
+const GOLDEN_PATCH_BUF_VA: u64 = 0x4_004d_e000;
+const GOLDEN_PATCH_BUF_SIZE: u64 = 0x1000;
+const GOLDEN_PRIV_MAP_VA: u64 = 0x4_003a_0000;
+const GOLDEN_PRIV_MAP_SIZE: u64 = 0x8_0000;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
@@ -689,6 +698,10 @@ pub struct LiveEngine {
     pub bundle_cb_phys: u64,
     pub pagepool_phys: u64,
     pub attrib_cb_phys: u64,
+    /// hwtest 25: per-channel patch buffer (26-entry CB commit list) and priv access
+    /// map, mapped into the channel VA space and referenced by the ctx header.
+    pub patch_buf_phys: u64,
+    pub priv_map_phys: u64,
     /// Tracking state for clean preemption/unbind on `deactivate()` (unbounded TSG/ChIDs).
     pub used_runlists: u32,
     pub tracked_tsgs: KernelVec<TsgTrack>,
@@ -772,6 +785,8 @@ impl LiveEngine {
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
+            patch_buf_phys: 0,
+            priv_map_phys: 0,
             used_runlists: 0,
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
@@ -2758,14 +2773,30 @@ impl LiveEngine {
         self.pramin_write32(vram + 0x20, 0);
         self.pramin_write32(vram + 0x28, 0);
         self.pramin_write32(vram + 0x2c, 0);
+        // hwtest 25: patch list (+0x10 = 26 entries, +0x14/18 = patch buffer VA) and
+        // priv access map (+0xa0 = 2 USE_MAP, +0xa4/a8 = map VA), per stock's per-channel
+        // header written via BAR2 after the golden copy.
+        self.pramin_write32(vram + 0x10, 26);
+        self.pramin_write32(vram + 0x14, (GOLDEN_PATCH_BUF_VA as u32) & 0xffff_ffff);
+        self.pramin_write32(vram + 0x18, (GOLDEN_PATCH_BUF_VA >> 32) as u32);
+        self.pramin_write32(vram + 0xa0, 2);
+        self.pramin_write32(vram + 0xa4, (GOLDEN_PRIV_MAP_VA as u32) & 0xffff_ffff);
+        self.pramin_write32(vram + 0xa8, (GOLDEN_PRIV_MAP_VA >> 32) as u32);
         self.flush_bus();
         self.note_bringup(0x4747_0b00, self.pramin_read32(vram + 0xf4));
         self.note_bringup(0x4747_0b01, self.pramin_read32(vram + 0xf8));
+        // hwtest 25: header readback of the patch list + priv map fields.
+        self.note_bringup(NOTE_PATCH_PRIV_HEADER_BASE, self.pramin_read32(vram + 0x10));
+        self.note_bringup(NOTE_PATCH_PRIV_HEADER_BASE + 1, self.pramin_read32(vram + 0x14));
+        self.note_bringup(NOTE_PATCH_PRIV_HEADER_BASE + 2, self.pramin_read32(vram + 0x18));
+        self.note_bringup(NOTE_PATCH_PRIV_HEADER_BASE + 3, self.pramin_read32(vram + 0xa0));
+        self.note_bringup(NOTE_PATCH_PRIV_HEADER_BASE + 4, self.pramin_read32(vram + 0xa4));
+        self.note_bringup(NOTE_PATCH_PRIV_HEADER_BASE + 5, self.pramin_read32(vram + 0xa8));
     }
 
     /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
-    pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 3] {
+    pub fn global_ctx_buffers_phys(&self) -> [(u64, u64, u64); 5] {
         let attrib_bytes = u64::from(GOLDEN_ATTRIB_CB_SIZE).div_ceil(0x1000) * 0x1000;
         [
             (
@@ -2775,6 +2806,9 @@ impl LiveEngine {
             ),
             (GOLDEN_PAGEPOOL_VA, self.pagepool_phys, GOLDEN_PAGEPOOL_SIZE),
             (GOLDEN_ATTRIB_CB_VA, self.attrib_cb_phys, attrib_bytes),
+            // hwtest 25: patch buffer + priv access map ride the same channel-tree map.
+            (GOLDEN_PATCH_BUF_VA, self.patch_buf_phys, GOLDEN_PATCH_BUF_SIZE),
+            (GOLDEN_PRIV_MAP_VA, self.priv_map_phys, GOLDEN_PRIV_MAP_SIZE),
         ]
     }
 
@@ -2936,6 +2970,8 @@ impl LiveEngine {
         self.bundle_cb_phys = 0;
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
+        self.patch_buf_phys = 0;
+        self.priv_map_phys = 0;
         self.bar1_identity_base = 0;
         self.rm_default_pdb = 0;
         self.gpu_id = 0;
@@ -3362,6 +3398,56 @@ impl LiveEngine {
         {
             return false;
         }
+        // hwtest 25: per stock's per-channel ctx header, the CUDA channel's ctx carries
+        // a 26-entry patch list (+0x10/14/18 = the CB commit with the channel's VAs)
+        // and a priv access map (+0xa0 = 2, +0xa4/a8). Allocate + fill the patch buffer
+        // (26 (reg,val) pairs; our CB VAs are the stock golden VAs now, so the values
+        // match stock verbatim) and a zeroed 512 KiB priv access map (nvgpu
+        // gm20b priv_access_map_size; stock's candidate pages are zero-filled). Both
+        // are mapped into the channel VA space by the globals machinery.
+        let patch_phys = self.alloc_vram(GOLDEN_PATCH_BUF_SIZE, 0x1000).unwrap_or(0);
+        let priv_map_phys = self.alloc_vram(GOLDEN_PRIV_MAP_SIZE, 0x1000).unwrap_or(0);
+        if patch_phys == 0 || priv_map_phys == 0 {
+            return false;
+        }
+        self.pramin_zero(priv_map_phys, GOLDEN_PRIV_MAP_SIZE);
+        let bundle_base = (GOLDEN_BUNDLE_CB_VA >> 8) as u32;
+        let pagepool_base = (GOLDEN_PAGEPOOL_VA >> 8) as u32;
+        let attrib_base = (GOLDEN_ATTRIB_CB_VA >> 12) as u32;
+        let patch_pairs: [(u32, u32); 26] = [
+            (0x40800c, pagepool_base),
+            (0x408010, 0x8000_0000),
+            (0x419004, pagepool_base),
+            (0x419008, 0),
+            (0x4064cc, 0x8000_0000),
+            (0x418e30, 0x8000_0000),
+            (0x408004, bundle_base),
+            (0x408008, 0x8000_0030),
+            (0x418e24, bundle_base),
+            (0x418e28, 0x8000_0030),
+            (0x4064c8, 0x0180_02c0),
+            (0x418810, 0x8000_0000 | attrib_base),
+            (0x419848, 0x1000_0000 | attrib_base),
+            (0x419c2c, 0x1000_0000 | attrib_base),
+            (0x405830, 0x0aa0_1000),
+            (0x4064c4, 0x0400_ffff),
+            (0x5030c0, 0x1fe0),
+            (0x5030f4, 0x0),
+            (0x5030e4, 0x3000),
+            (0x5030f8, 0x4fb0),
+            (0x418ea0, 0x0aa0_1fe0),
+            (0x5032c0, 0x1540),
+            (0x5032f4, 0x2fd0),
+            (0x5032e4, 0x2000),
+            (0x5032f8, 0x97b0),
+            (0x418ea4, 0x0715_1540),
+        ];
+        for (i, pair) in patch_pairs.iter().enumerate() {
+            self.pramin_write32(patch_phys + i as u64 * 8, pair.0);
+            self.pramin_write32(patch_phys + i as u64 * 8 + 4, pair.1);
+        }
+        self.patch_buf_phys = patch_phys;
+        self.priv_map_phys = priv_map_phys;
         let inst_opt = self.alloc_vram(0x1000, 0x1000);
         if inst_opt.is_none() {
             return false;
@@ -4107,6 +4193,9 @@ impl LiveEngine {
                     *va,
                 );
             }
+            // hwtest 25: walk the patch buffer + priv access map VAs in chid 0's tree.
+            self.note_pt_walk(NOTE_PATCH_PRIV_WALK_BASE, ctx_pde3, GOLDEN_PATCH_BUF_VA);
+            self.note_pt_walk(NOTE_PATCH_PRIV_WALK_BASE + 8, ctx_pde3, GOLDEN_PRIV_MAP_VA);
             if let Some(walk) = mmu_v1::walk_va(ctx_va, self.maxwell_big_page_shift()).ok() {
                 let pde_addr = ctx_pde3 + u64::from(walk.pde_index) * 8;
                 let raw_pde = u64::from(self.pramin_read32(pde_addr))

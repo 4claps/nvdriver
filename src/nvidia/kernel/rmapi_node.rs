@@ -543,11 +543,11 @@ pub(crate) unsafe fn lookup_channel(
 /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
 /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3] {
+pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 5] {
     unsafe {
         (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
-            .map_or([(0, 0, 0); 3], |eng| eng.global_ctx_buffers_phys())
+            .map_or([(0, 0, 0); 5], |eng| eng.global_ctx_buffers_phys())
     }
 }
 
