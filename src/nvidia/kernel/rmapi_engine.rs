@@ -445,6 +445,8 @@ const NOTE_PBDMA0_DUMP_BASE: u32 = 0x4747_0300; // + i = 0x40000 + i*4, i < 85
 const NOTE_FIFO_PBDMA_STATUS0: u32 = 0x4747_00f8; // hw_fifo_gk20a.h 0x3080 + 0*4
 const NOTE_FIFO_PBDMA_STATUS1: u32 = 0x4747_00f9; // hw_fifo_gk20a.h 0x3080 + 1*4
 const NOTE_PT_WALK_BASE: u32 = 0x4747_0400; // + slot*8, see `note_pt_walk`
+const NOTE_CH_PDB_WORDS_BASE: u32 = 0x4747_0440; // + slot*8 + i = inst + 0x200 + i*4, i < 6
+const NOTE_GOLDEN_PT_BASE: u32 = 0x4747_0500; // walker control: GOLDEN_CTX_VA walk
 const NOTE_RL_CH_GROUP_BASE: u32 = 0x4747_00b0; // + (chid & 0x1f) = that channel's TSG id
 const NOTE_RL_CH_CTX_LO_BASE: u32 = 0x4747_00c0; // + (chid & 0x1f) = inst + 0x210 (GR ctx lo)
 const NOTE_RL_CH_CTX_HI_BASE: u32 = 0x4747_00e0; // + (chid & 0x1f) = inst + 0x214 (GR ctx hi)
@@ -680,6 +682,9 @@ pub struct LiveEngine {
     /// `channel_scheduled`, so the CtxCreate wait can read that channel's RAMFC USERD /
     /// GP_BASE (Maxwell has no doorbell: the host only sees GP_PUT in the USERD).
     pub chid_inst: [u64; 8],
+    /// hwtest 14: page directory the golden context was mapped in, kept so the CtxCreate wait
+    /// can re-run the walker on a VA known to be mapped (the walker control).
+    pub golden_pdb: u64,
     /// GV100 hardware PCIe P2P Mailbox / NVLink HSHUB peer table (`0..8`).
     pub p2p_peers: [P2pPeerSlot; 8],
     /// GV100 NVLink 2.0 MINION ready flag, one-time PHY/PLL init flag, and per-link peer topology.
@@ -748,6 +753,7 @@ impl LiveEngine {
             fault_ring_entries: 0,
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
             chid_inst: [0; 8],
+            golden_pdb: 0,
             p2p_peers: [P2pPeerSlot::empty(); 8],
             nvlink_ready: false,
             nvlink_phy_init_done: false,
@@ -1500,7 +1506,11 @@ impl LiveEngine {
         self.pramin_write32(inst + 0x08, userd_lo);
         self.pramin_write32(inst + 0x0c, userd_hi);
         self.pramin_write32(inst + 0x10, 0xface);
-        self.pramin_write32(inst + 0x30, 0x7fff_f902);
+        // hwtest 14: match nouveau `gk104_chan_ramfc_write` (`gpfifogk104.c:312-338`) on the
+        // six words chid 0's RAMFC disagreed on. `0x30` is the ACQUIRE word: nouveau's
+        // `0xfffff902` has the timeout enable (bit 31, `pbdma_acquire_timeout_en_enable_f`)
+        // set, ours came from `fifo::acquire_word`'s disabled case (`0x7ffff902`).
+        self.pramin_write32(inst + 0x30, 0xffff_f902);
         self.pramin_write32(inst + 0x48, gpfifo_va as u32);
         self.pramin_write32(
             inst + 0x4c,
@@ -1508,14 +1518,21 @@ impl LiveEngine {
         );
         self.pramin_write32(inst + 0x84, 0x2040_0000);
         self.pramin_write32(inst + 0x94, 0x3000_0001);
-        self.pramin_write32(inst + 0xac, 0x0002_0000);
+        self.pramin_write32(inst + 0x9c, 0x0000_0100);
+        self.pramin_write32(inst + 0xac, 0x0000_001f);
+        self.pramin_write32(inst + 0xb8, 0xf800_0000);
         // UVM channels are privileged (CE physical vidmem writes + MEM_OP TLB invalidates):
         // RAMFC 0xe4 = 0x20 (HCE_CTRL_PRIV) and 0xf4 = 0x1120 (bit 8 = flag_3f9 / PRIV).
+        // hwtest 14: `0xe4 = 0x20` is our own privileged flag (`fifo::initialize_ramfc` writes
+        // it as `if p.privileged { 0x20 }`), not a nouveau word.
         self.pramin_write32(inst + 0xe4, 0x20);
         self.pramin_write32(inst + 0xe8, hw_chid);
         self.pramin_write32(inst + 0xf4, 0x1120);
         self.pramin_write32(inst + 0xf8, 0x1000_3080);
-        self.pramin_write32(inst + 0xfc, 0);
+        // hwtest 14: the PB timeslice. Nouveau writes `0x10000010`; ours left the enable bit
+        // (28) clear, which is the leading candidate for PBDMA0 loading chid 0 and never
+        // fetching (`GP_FETCH` 0, no fault).
+        self.pramin_write32(inst + 0xfc, 0x1000_0010);
         self.pramin_write32(inst + 0x218, 0);
         self.pramin_write32(inst + 0x220, mb as u32);
         self.pramin_write32(inst + 0x224, (mb >> 32) as u32);
@@ -2171,7 +2188,7 @@ impl LiveEngine {
         self.pramin_write32(inst_vram + 0x08, userd_lo);
         self.pramin_write32(inst_vram + 0x0c, userd_hi);
         self.pramin_write32(inst_vram + 0x10, 0xface);
-        self.pramin_write32(inst_vram + 0x30, 0x7fff_f902);
+        self.pramin_write32(inst_vram + 0x30, 0xffff_f902);
         self.pramin_write32(inst_vram + 0x48, SCRUB_GPFIFO_VA as u32);
         self.pramin_write32(
             inst_vram + 0x4c,
@@ -2180,13 +2197,15 @@ impl LiveEngine {
         );
         self.pramin_write32(inst_vram + 0x84, 0x2040_0000);
         self.pramin_write32(inst_vram + 0x94, 0x3000_0001);
-        self.pramin_write32(inst_vram + 0xac, 0x0002_0000);
+        self.pramin_write32(inst_vram + 0x9c, 0x0000_0100);
+        self.pramin_write32(inst_vram + 0xac, 0x0000_001f);
+        self.pramin_write32(inst_vram + 0xb8, 0xf800_0000);
         // Privileged CE channel: HCE_CTRL_PRIV (0xe4 = 0x20) + PRIV bit 8 (0xf4 = 0x1120).
         self.pramin_write32(inst_vram + 0xe4, 0x20);
         self.pramin_write32(inst_vram + 0xe8, u32::from(SCRUB_CHID));
         self.pramin_write32(inst_vram + 0xf4, 0x1120);
         self.pramin_write32(inst_vram + 0xf8, 0x1000_3080);
-        self.pramin_write32(inst_vram + 0xfc, 0);
+        self.pramin_write32(inst_vram + 0xfc, 0x1000_0010);
         self.pramin_write32(inst_vram + 0x218, 0);
         self.pramin_write32(inst_vram + 0x220, mb_vram as u32);
         self.pramin_write32(inst_vram + 0x224, (mb_vram >> 32) as u32);
@@ -3141,6 +3160,7 @@ impl LiveEngine {
         note(NOTE_GM107_RB_20c, self.pramin_read32(inst + 0x20c));
         note(NOTE_GM107_RB_210, self.pramin_read32(inst + 0x210));
         note(NOTE_GM107_RB_214, self.pramin_read32(inst + 0x214));
+        self.golden_pdb = pde;
         let gw = mmu_v1::walk_va(GOLDEN_CTX_VA, self.maxwell_big_page_shift()).ok();
         if gw.is_some() {
             let w = gw.unwrap();
@@ -3575,8 +3595,7 @@ impl LiveEngine {
     /// PDE entry, small-PT address, raw PTE entry, and whether the PDE points at a small PT at
     /// all. A GP_BASE VA that is not mapped is the remaining candidate for PBDMA0 not fetching.
     #[inline(never)]
-    fn note_pt_walk(&mut self, slot: usize, pde3: u64, va: u64) {
-        let base = NOTE_PT_WALK_BASE + (slot * 8) as u32;
+    fn note_pt_walk(&mut self, base: u32, pde3: u64, va: u64) {
         let walk = mmu_v1::walk_va(va, self.maxwell_big_page_shift()).ok();
         if let Some(walk) = walk {
             let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
@@ -3684,12 +3703,28 @@ impl LiveEngine {
         for slot in 0..2 {
             let inst = self.chid_inst[slot * 2];
             if inst != 0 {
+                // hwtest 14: the walk returned an uninitialised-looking PDE (0xbfffffff_fffffdfe)
+                // for both channels, so note the PDB words themselves (inst +0x200..+0x214) next
+                // to the walk, and re-run the walker on the golden context as a control: the
+                // golden VA is known mapped (hwtest 5 read sane PDE/PTE there), so a sane walk
+                // there proves the walker and indicts the channels' PDB, while garbage there
+                // means the walker itself is wrong.
+                let words = NOTE_CH_PDB_WORDS_BASE + (slot * 8) as u32;
+                for i in 0..6 {
+                    self.note_bringup(
+                        words + i as u32,
+                        self.pramin_read32(inst + 0x200 + i as u64 * 4),
+                    );
+                }
                 let pde3 = (u64::from(self.pramin_read32(inst + 0x204)) << 32)
                     | (u64::from(self.pramin_read32(inst + 0x200)) & 0xffff_f000);
                 let va = (u64::from(self.pramin_read32(inst + 0x4c) & 0xff) << 32)
                     | u64::from(self.pramin_read32(inst + 0x48));
-                self.note_pt_walk(slot, pde3, va);
+                self.note_pt_walk(NOTE_PT_WALK_BASE + (slot * 8) as u32, pde3, va);
             }
+        }
+        if self.golden_pdb != 0 {
+            self.note_pt_walk(NOTE_GOLDEN_PT_BASE, self.golden_pdb, GOLDEN_CTX_VA);
         }
         let fifo = self.rd32(0x2100);
         if (fifo & 0x4000_0000) != 0 {
