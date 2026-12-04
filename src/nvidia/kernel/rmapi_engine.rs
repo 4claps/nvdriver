@@ -1203,6 +1203,28 @@ impl LiveEngine {
         Some((pde3, pde0))
     }
 
+    /// Instance-block PDB words + VA limit for a VRAM page directory, in the format
+    /// the arch's MMU actually reads (hwtest 16, stock GM107 mmiotrace).
+    ///
+    /// - Maxwell (`GM107`) MMU v1 GF100: target 0 (VRAM), not volatile, 128 KiB big
+    ///   pages (bit 11 CLEAR — `mmu_ctl` leaves the 128 KiB shift), 40-bit VA limit
+    ///   `0xff_ffffffff`. This is exactly `mmu_v1::encode_inst_pdb` with a 40-bit VA.
+    ///   The stock CUDA channels read `+0x200 = 0x00210000`, `+0x208 = 0xff_ffffffff`.
+    /// - Volta GV100 MMU v2: `| 0xc00` (VER2 bit 10 + 64 KiB bit 11), 45-bit limit.
+    ///
+    /// Returns `(word_200, word_204, limit_lo, limit_hi)`. On Maxwell the subcontext
+    /// PDBs at `+0x2a0` are NOT written (callers gate on `is_maxwell`).
+    #[inline]
+    fn inst_pdb_words(&self, pdb_phys: u64) -> (u32, u32, u32, u32) {
+        if self.arch_mode.is_maxwell() {
+            (((pdb_phys as u32) & 0xffff_f000), ((pdb_phys >> 32) as u32) & 0xff,
+             0xFFFF_FFFF, 0x0000_00ff)
+        } else {
+            (((pdb_phys as u32) & !0xfff) | 0xc00, (pdb_phys >> 32) as u32,
+             0xffff_ffff, 0x0001_ffff)
+        }
+    }
+
     /// Maps a contiguous 4 KiB-aligned sysmem or VRAM range into a UVM VA space
     /// (MMU v1 2-level on Maxwell, MMU v2 5-level on Pascal/Volta) and invalidates the MMU TLB.
     #[inline(never)]
@@ -1222,6 +1244,13 @@ impl LiveEngine {
             // Big-page shift from hardware `0x100c80` bit 0 (hwtest 4: the die runs 128
             // KiB big pages, so the MMU reads PDE index `va>>27`, not the hardcoded
             // `va>>26`). The small PT is sized from the same shift.
+            //
+            // hwtest 16 task 2: the GPFIFO/USERD PTEs written here use the GF100 /
+            // Maxwell-1 8-byte layout (`mmu_v1::encode_pte` = `_nv040780rm`
+            // `gmmuFmtInitPte_GM10X`), NOT the Volta VER2 layout the non-Maxwell
+            // branch below uses (`pte_flags = 0x01/0x0d`). The CUDA channel's GPFIFO
+            // is mapped through this branch (`channel_allocate` → `uvm_hw_map_range`);
+            // the USERD is sysmem reached via the RAMFC aperture, so it has no PTE.
             let big_page_shift = self.maxwell_big_page_shift();
             let pt_bytes = mmu_v1::small_pt_bytes(big_page_shift);
             let total_pages = bytes.div_ceil(0x1000);
@@ -1482,22 +1511,26 @@ impl LiveEngine {
         self.pramin_zero(inst, 0x1000);
         self.pramin_zero(mb, 0x1000);
 
-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
-        let pdb_hi = (pde3 >> 32) as u32;
+        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde3);
         self.pramin_write32(inst + 0x200, pdb_lo);
         self.pramin_write32(inst + 0x204, pdb_hi);
-        self.pramin_write32(inst + 0x208, 0xffff_ffff);
-        self.pramin_write32(inst + 0x20c, 0x0001_ffff);
+        self.pramin_write32(inst + 0x208, limit_lo);
+        self.pramin_write32(inst + 0x20c, limit_hi);
 
-        // Subcontext 0 valid with PDB.
-        self.pramin_write32(inst + 0x298, 0x1);
-        self.pramin_write32(inst + 0x29c, 0x0);
-        self.pramin_write32(inst + 0x2a0, pdb_lo);
-        self.pramin_write32(inst + 0x2a4, pdb_hi);
-        for sc in 1..64u64 {
-            let off = 0x2a0 + sc * 16;
-            self.pramin_write32(inst + off, 1);
-            self.pramin_write32(inst + off + 4, 1);
+        // Subcontext PDBs (+0x298 mask, +0x2a0 table) are a Volta GV100 MMU v2
+        // feature. Maxwell (GM107) MMU v1 has no subcontext PDBs — the stock driver
+        // writes nothing there (hwtest 16 trace).
+        if !self.arch_mode.is_maxwell() {
+            // Subcontext 0 valid with PDB.
+            self.pramin_write32(inst + 0x298, 0x1);
+            self.pramin_write32(inst + 0x29c, 0x0);
+            self.pramin_write32(inst + 0x2a0, pdb_lo);
+            self.pramin_write32(inst + 0x2a4, pdb_hi);
+            for sc in 1..64u64 {
+                let off = 0x2a0 + sc * 16;
+                self.pramin_write32(inst + off, 1);
+                self.pramin_write32(inst + off + 4, 1);
+            }
         }
 
         // RAMFC words matching `fifo::initialize_ramfc` + `fifo::userd_words` bit-for-bit.
@@ -1506,11 +1539,12 @@ impl LiveEngine {
         self.pramin_write32(inst + 0x08, userd_lo);
         self.pramin_write32(inst + 0x0c, userd_hi);
         self.pramin_write32(inst + 0x10, 0xface);
-        // hwtest 14: match nouveau `gk104_chan_ramfc_write` (`gpfifogk104.c:312-338`) on the
-        // six words chid 0's RAMFC disagreed on. `0x30` is the ACQUIRE word: nouveau's
-        // `0xfffff902` has the timeout enable (bit 31, `pbdma_acquire_timeout_en_enable_f`)
-        // set, ours came from `fifo::acquire_word`'s disabled case (`0x7ffff902`).
-        self.pramin_write32(inst + 0x30, 0xffff_f902);
+        // hwtest 16 (stock GM107 mmiotrace): the stock driver writes RAMFC +0x30 =
+        // 0x7ffff902 — the ACQUIRE word's DISABLED case (`fifo::acquire_word`), NOT
+        // nouveau's `0xfffff902` (hwtest 14's guess, which the trace disproves). The
+        // stock RAMFC matches ours on every other word; the only remaining diff was
+        // +0x9c (now set below).
+        self.pramin_write32(inst + 0x30, 0x7fff_f902);
         self.pramin_write32(inst + 0x48, gpfifo_va as u32);
         self.pramin_write32(
             inst + 0x4c,
@@ -1519,8 +1553,10 @@ impl LiveEngine {
         self.pramin_write32(inst + 0x84, 0x2040_0000);
         self.pramin_write32(inst + 0x94, 0x3000_0001);
         self.pramin_write32(inst + 0x9c, 0x0000_0100);
-        self.pramin_write32(inst + 0xac, 0x0000_001f);
-        self.pramin_write32(inst + 0xb8, 0xf800_0000);
+        // hwtest 16 (stock GM107 mmiotrace): the stock driver writes NOTHING at
+        // +0xac, +0xb8 or +0xfc. Those three were the PB-timeslice plumbing hwtest 14
+        // added from nouveau's PFIFO_FIXED_CTX path; the trace disproves it, so they
+        // stay 0 (the pramin_zero above already cleared them).
         // UVM channels are privileged (CE physical vidmem writes + MEM_OP TLB invalidates):
         // RAMFC 0xe4 = 0x20 (HCE_CTRL_PRIV) and 0xf4 = 0x1120 (bit 8 = flag_3f9 / PRIV).
         // hwtest 14: `0xe4 = 0x20` is our own privileged flag (`fifo::initialize_ramfc` writes
@@ -1529,10 +1565,6 @@ impl LiveEngine {
         self.pramin_write32(inst + 0xe8, hw_chid);
         self.pramin_write32(inst + 0xf4, 0x1120);
         self.pramin_write32(inst + 0xf8, 0x1000_3080);
-        // hwtest 14: the PB timeslice. Nouveau writes `0x10000010`; ours left the enable bit
-        // (28) clear, which is the leading candidate for PBDMA0 loading chid 0 and never
-        // fetching (`GP_FETCH` 0, no fault).
-        self.pramin_write32(inst + 0xfc, 0x1000_0010);
         self.pramin_write32(inst + 0x218, 0);
         self.pramin_write32(inst + 0x220, mb as u32);
         self.pramin_write32(inst + 0x224, (mb >> 32) as u32);
@@ -1620,14 +1652,24 @@ impl LiveEngine {
             self.pramin_write32(new_pde3 + 4, rm_pde3_0_hi);
         }
         let aperture_bits: u32 = if vidmem { 0x0 } else { 0x2 };
-        let pdb_lo = ((new_pde3 as u32) & !0xfff) | 0xc00 | aperture_bits;
-        let pdb_hi = (new_pde3 >> 32) as u32;
+        // Maxwell (GM107) MMU v1: the page directory is a VRAM GF100 PDB word (target
+        // 0, no VER2/64K bits). Volta GV100 keeps the `| 0xc00 | aperture` V2 root.
+        let (pdb_lo, pdb_hi) =
+            if self.arch_mode.is_maxwell() {
+                (((new_pde3 as u32) & 0xffff_f000), ((new_pde3 >> 32) as u32) & 0xff)
+            } else {
+                (((new_pde3 as u32) & !0xfff) | 0xc00 | aperture_bits,
+                 (new_pde3 >> 32) as u32)
+            };
         for &inst in channel_insts {
             if inst != 0 {
                 self.pramin_write32(inst + 0x200, pdb_lo);
                 self.pramin_write32(inst + 0x204, pdb_hi);
-                self.pramin_write32(inst + 0x2a0, pdb_lo);
-                self.pramin_write32(inst + 0x2a4, pdb_hi);
+                // Subcontext PDBs are Volta-only; Maxwell writes nothing at +0x2a0.
+                if !self.arch_mode.is_maxwell() {
+                    self.pramin_write32(inst + 0x2a0, pdb_lo);
+                    self.pramin_write32(inst + 0x2a4, pdb_hi);
+                }
             }
         }
         self.flush_bus();
@@ -1779,28 +1821,31 @@ impl LiveEngine {
         self.map_v2_range_in_pde0(pde0, GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes)?;
 
         // Instance block (`_nv040832rm` + `_nv019334rm` / `_nv027693rm`).
-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
-        let pdb_hi = (pde3 >> 32) as u32;
+        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde3);
         self.pramin_write32(scratch_inst + 0x200, pdb_lo);
         self.pramin_write32(scratch_inst + 0x204, pdb_hi);
-        self.pramin_write32(scratch_inst + 0x208, 0xffff_ffff);
-        self.pramin_write32(scratch_inst + 0x20c, 0x0001_ffff);
+        self.pramin_write32(scratch_inst + 0x208, limit_lo);
+        self.pramin_write32(scratch_inst + 0x20c, limit_hi);
 
         let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
         let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
         self.pramin_write32(scratch_inst + 0x210, wfi_lo);
         self.pramin_write32(scratch_inst + 0x214, wfi_hi);
 
-        self.pramin_write32(scratch_inst + 0x298, 0x3);
-        self.pramin_write32(scratch_inst + 0x29c, 0);
-        for sc in 0..64u64 {
-            let off = 0x2a0 + sc * 16;
-            if sc < 2 {
-                self.pramin_write32(scratch_inst + off, pdb_lo);
-                self.pramin_write32(scratch_inst + off + 4, pdb_hi);
-            } else {
-                self.pramin_write32(scratch_inst + off, 1);
-                self.pramin_write32(scratch_inst + off + 4, 1);
+        // Subcontext PDBs are a Volta GV100 MMU v2 feature; Maxwell (GM107) MMU v1
+        // writes nothing at +0x298..+0x2a0.
+        if !self.arch_mode.is_maxwell() {
+            self.pramin_write32(scratch_inst + 0x298, 0x3);
+            self.pramin_write32(scratch_inst + 0x29c, 0);
+            for sc in 0..64u64 {
+                let off = 0x2a0 + sc * 16;
+                if sc < 2 {
+                    self.pramin_write32(scratch_inst + off, pdb_lo);
+                    self.pramin_write32(scratch_inst + off + 4, pdb_hi);
+                } else {
+                    self.pramin_write32(scratch_inst + off, 1);
+                    self.pramin_write32(scratch_inst + off + 4, 1);
+                }
             }
         }
         self.pramin_write32(scratch_inst + 0xac, 0x3_0000);
@@ -2168,27 +2213,28 @@ impl LiveEngine {
 
         // Program GV100 privileged CE instance block (matching `uvm_bind_ce_channel`,
         // with `Aperture::Video` (0) for USERD and VRAM PDB).
-        let pdb_lo = ((pde3 as u32) & !0xfff) | 0xc00;
-        let pdb_hi = (pde3 >> 32) as u32;
+        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde3);
         self.pramin_write32(inst_vram + 0x200, pdb_lo);
         self.pramin_write32(inst_vram + 0x204, pdb_hi);
-        self.pramin_write32(inst_vram + 0x208, 0xffff_ffff);
-        self.pramin_write32(inst_vram + 0x20c, 0x0001_ffff);
-        self.pramin_write32(inst_vram + 0x298, 0x1);
-        self.pramin_write32(inst_vram + 0x29c, 0x0);
-        self.pramin_write32(inst_vram + 0x2a0, pdb_lo);
-        self.pramin_write32(inst_vram + 0x2a4, pdb_hi);
-        for sc in 1..64u64 {
-            let off = 0x2a0 + sc * 16;
-            self.pramin_write32(inst_vram + off, 1);
-            self.pramin_write32(inst_vram + off + 4, 1);
+        self.pramin_write32(inst_vram + 0x208, limit_lo);
+        self.pramin_write32(inst_vram + 0x20c, limit_hi);
+        if !self.arch_mode.is_maxwell() {
+            self.pramin_write32(inst_vram + 0x298, 0x1);
+            self.pramin_write32(inst_vram + 0x29c, 0x0);
+            self.pramin_write32(inst_vram + 0x2a0, pdb_lo);
+            self.pramin_write32(inst_vram + 0x2a4, pdb_hi);
+            for sc in 1..64u64 {
+                let off = 0x2a0 + sc * 16;
+                self.pramin_write32(inst_vram + off, 1);
+                self.pramin_write32(inst_vram + off + 4, 1);
+            }
         }
         let userd_lo = userd_vram as u32; // Aperture::Video = 0
         let userd_hi = ((userd_vram >> 32) as u32) & 0xff;
         self.pramin_write32(inst_vram + 0x08, userd_lo);
         self.pramin_write32(inst_vram + 0x0c, userd_hi);
         self.pramin_write32(inst_vram + 0x10, 0xface);
-        self.pramin_write32(inst_vram + 0x30, 0xffff_f902);
+        self.pramin_write32(inst_vram + 0x30, 0x7fff_f902);
         self.pramin_write32(inst_vram + 0x48, SCRUB_GPFIFO_VA as u32);
         self.pramin_write32(
             inst_vram + 0x4c,
@@ -2198,14 +2244,13 @@ impl LiveEngine {
         self.pramin_write32(inst_vram + 0x84, 0x2040_0000);
         self.pramin_write32(inst_vram + 0x94, 0x3000_0001);
         self.pramin_write32(inst_vram + 0x9c, 0x0000_0100);
-        self.pramin_write32(inst_vram + 0xac, 0x0000_001f);
-        self.pramin_write32(inst_vram + 0xb8, 0xf800_0000);
+        // hwtest 16: stock writes nothing at +0xac/+0xb8/+0xfc (PB-timeslice plumbing
+        // from nouveau, disproved by the trace) — they stay 0.
         // Privileged CE channel: HCE_CTRL_PRIV (0xe4 = 0x20) + PRIV bit 8 (0xf4 = 0x1120).
         self.pramin_write32(inst_vram + 0xe4, 0x20);
         self.pramin_write32(inst_vram + 0xe8, u32::from(SCRUB_CHID));
         self.pramin_write32(inst_vram + 0xf4, 0x1120);
         self.pramin_write32(inst_vram + 0xf8, 0x1000_3080);
-        self.pramin_write32(inst_vram + 0xfc, 0x1000_0010);
         self.pramin_write32(inst_vram + 0x218, 0);
         self.pramin_write32(inst_vram + 0x220, mb_vram as u32);
         self.pramin_write32(inst_vram + 0x224, (mb_vram >> 32) as u32);
@@ -3137,12 +3182,11 @@ impl LiveEngine {
         }
         let inst = inst_opt.unwrap();
         self.pramin_zero(inst, 0x1000);
-        let pdb_lo = ((pde as u32) & !0xfff) | 0xc00;
-        let pdb_hi = (pde >> 32) as u32;
+        let (pdb_lo, pdb_hi, limit_lo, limit_hi) = self.inst_pdb_words(pde);
         self.pramin_write32(inst + 0x200, pdb_lo);
         self.pramin_write32(inst + 0x204, pdb_hi);
-        self.pramin_write32(inst + 0x208, 0xffff_ffff);
-        self.pramin_write32(inst + 0x20c, 0x0001_ffff);
+        self.pramin_write32(inst + 0x208, limit_lo);
+        self.pramin_write32(inst + 0x20c, limit_hi);
         let wfi_lo = ((GOLDEN_CTX_VA as u32) & !0xfff) | 0x4;
         let wfi_hi = ((GOLDEN_CTX_VA >> 32) as u32) & 0xff;
         self.pramin_write32(inst + 0x210, wfi_lo);
