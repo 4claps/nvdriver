@@ -135,6 +135,10 @@ static unsigned int gm107_clocks = 1;
 module_param(gm107_clocks, uint, 0644);
 MODULE_PARM_DESC(gm107_clocks, "GM107 (Tesla M10): raise voltage and core/PLL clocks to the stock P0 values at bring-up (1=default, 0=leave boot clocks)");
 u32 nv_rs_gm107_clocks(void) { return READ_ONCE(gm107_clocks); }
+static unsigned int gm107_mclk = 0;
+module_param(gm107_mclk, uint, 0644);
+MODULE_PARM_DESC(gm107_mclk, "GM107 (Tesla M10): boot the PMU and switch the memory clock to stock P0 (0=default, off; 1=on)");
+u32 nv_rs_gm107_mclk(void) { return READ_ONCE(gm107_mclk); }
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");

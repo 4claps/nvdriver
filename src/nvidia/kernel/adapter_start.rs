@@ -1922,6 +1922,71 @@ static GM107_STOCK_FIFO_INIT: [(u32, u32); 17] = [
     (0x4_012c, 0xffff), (0x4_212c, 0xffff), (0xe208, 0x600),
 ];
 
+/// hwtest 29: decode + stash the GM107 PMU image (bundle 0x11437b8 tag 0x23,
+/// descriptor 0x114f638, 0x1d700 B — the "GM20x PMU LS" image stock boots non-secure
+/// on GM107; every descriptor field matches handoff/stock-pmu-boot.txt). `run_gm107_golden`
+/// picks it up via `gm107_pmu_image_ref` and boots the PMU before the golden replay.
+/// Returns 0 on success, negative on failure (noted by the caller).
+fn unpack_gm107_pmu_image(
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+) -> i32 {
+    use nv_rs_core::gpu::firmware_unpack;
+
+    const PMU_IMAGE_DESCRIPTOR: u32 = 0x114_f638;
+    const PMU_IMAGE_BYTES: usize = 0x1_d700;
+
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+    }
+    struct ScratchGuard(*mut core::ffi::c_void);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0) };
+        }
+    }
+
+    struct Scratch {
+        ws: firmware_unpack::Workspace,
+        image: [u8; PMU_IMAGE_BYTES],
+    }
+
+    let record = match pack.descriptor(PMU_IMAGE_DESCRIPTOR) {
+        Some(r) => r,
+        None => return -2,
+    };
+    let ptr = unsafe {
+        nv_rs_clock_store_alloc(core::mem::size_of::<Scratch>())
+    };
+    if ptr.is_null() {
+        return -12;
+    }
+    let _free = ScratchGuard(ptr);
+    let scratch = unsafe { &mut *ptr.cast::<Scratch>() };
+    let bytes = match firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        &mut scratch.image,
+        &mut scratch.ws,
+        firmware_unpack::Limits {
+            max_output: PMU_IMAGE_BYTES,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    ) {
+        Ok(unpacked) => unpacked.bytes(),
+        Err(_) => return -22,
+    };
+    let src = match scratch.image.get(..bytes) {
+        Some(s) => s,
+        None => return -22,
+    };
+    crate::rmapi_engine::stash_gm107_pmu_image(src);
+    0
+}
+
 /// GM107 has no ACR, so its FECS and GPCCS run the ctxsw ucode of the GM10x GR netlist
 /// loaded non-secure: regions 0/1 are FECS data/code, 2/3 GPCCS data/code. Once FECS reports
 /// init-complete (`CTXSW_MAILBOX(0)` bit 0), sets the ctxsw watchdog (method `0x21`) and asks
@@ -2350,6 +2415,11 @@ fn boot_maxwell_pascal_pre_gsp(
                             Err(error) => error as u32,
                         };
                         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_CTXSW, result) };
+                        // Decode + stash the PMU image (descriptor 0x114f638) for the
+                        // memory-clock switch at the end of run_gm107_golden.
+                        unsafe {
+                            nv_rs_bringup_note(pci, 0x4747_0d18, unpack_gm107_pmu_image(&pack) as u32);
+                        }
                         let pmc_after_ctxsw = guard.read(0x200).unwrap_or(0);
                         unsafe {
                             nv_rs_bringup_note(
