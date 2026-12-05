@@ -134,7 +134,14 @@ mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null
 i=0; while [ "$i" -lt "$GPU_COUNT" ]; do mknod -m 666 "/dev/nvidia$i" c 195 "$i" 2>/dev/null; i=$((i + 1)); done
 grep "^nvidia" /proc/modules
 # Every die must be opened (and so POSTed) by stock; our driver on an un-POSTed die froze the host.
-WARM_SEEN=$(LD_LIBRARY_PATH=/usr/lib64 /usr/bin/nvidia-smi -L | tee /dev/console | grep -c "^GPU ")
+# Stock 580.196 sometimes oopses in rm_init_adapter here (NULL deref in nv_open_q, hwtest 29ch/29cn)
+# and the guest then hangs until the host timeout: give up after 90 s so the run can be retried.
+(LD_LIBRARY_PATH=/usr/lib64 /usr/bin/nvidia-smi -L > /tmp/warm-smi.txt 2>&1; echo done > /tmp/warm-smi.rc) &
+w=0; while [ ! -e /tmp/warm-smi.rc ] && [ "$w" -lt 90 ]; do sleep 1; w=$((w + 1)); done
+if [ ! -e /tmp/warm-smi.rc ]; then
+    echo "NV_RS_VFIO_WARM_HUNG after ${w}s"; dmesg | grep -a -m1 "BUG:"; poweroff -f
+fi
+WARM_SEEN=$(tee /dev/console < /tmp/warm-smi.txt | grep -c "^GPU ")
 grep "^nvidia" /proc/modules; ls -l /proc/*/fd 2>/dev/null | grep -c nvidia
 rmmod nvidia_uvm 2>/dev/null
 i=0; until rmmod nvidia 2>/dev/null; do i=$((i+1)); [ $i -ge 20 ] && break; sleep 1; done
@@ -353,6 +360,10 @@ def main() -> int:
     if os.environ.get("GUEST_DATA_9P") == "1":
         qemu_cmd += ["-virtfs", "local,path=/data,mount_tag=hostdata,security_model=none,readonly=on"]
 
+    # QEMU runs under sudo, so the kill subprocess.run does on timeout only hits sudo and the
+    # root QEMU survived (hwtest 29cn): record its pid and stop it explicitly.
+    qemu_pidfile = f"/tmp/nv-rs-qemu-{os.getpid()}.pid"
+    qemu_cmd += ["-pidfile", qemu_pidfile]
     t0 = time.monotonic()
     timed_out = False
     try:
@@ -361,6 +372,13 @@ def main() -> int:
         rc = proc.returncode
     except subprocess.TimeoutExpired as e:
         timed_out = True
+        sh(f"sudo -n kill $(sudo -n cat {qemu_pidfile})", check=False)
+        for _ in range(60):
+            if sh(f"sudo -n kill -0 $(sudo -n cat {qemu_pidfile}) 2>/dev/null", check=False).returncode != 0:
+                break
+            time.sleep(1)
+        else:
+            sh(f"sudo -n kill -9 $(sudo -n cat {qemu_pidfile})", check=False)
         out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
         rc = None
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
