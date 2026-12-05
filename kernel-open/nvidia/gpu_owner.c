@@ -131,6 +131,10 @@ static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
+static unsigned int gm107_clocks = 1;
+module_param(gm107_clocks, uint, 0644);
+MODULE_PARM_DESC(gm107_clocks, "GM107 (Tesla M10): raise voltage and core/PLL clocks to the stock P0 values at bring-up (1=default, 0=leave boot clocks)");
+u32 nv_rs_gm107_clocks(void) { return READ_ONCE(gm107_clocks); }
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");

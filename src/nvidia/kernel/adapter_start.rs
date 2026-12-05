@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_force_pcie_gen() -> u32;
+    fn nv_rs_gm107_clocks() -> u32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_pci_bar2_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
@@ -1734,6 +1735,125 @@ fn gm107_pcie_link_gen3(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_v
     }
 }
 
+/// GM107: the CPU side of stock's switch to P0 clocks, replayed verbatim from the stock trace
+/// (mmio-mmio2.txt l.309443-309485 voltage, 309605-309712 GPCPLL and the 0x137040 PLL,
+/// 310932-310972 the 0x1370e0 PLL). Stock tears these back down to boot clocks when it
+/// unloads, so after the warm step the dies ran at ~365 MHz effective SM clock; with this
+/// they run at stock's 936 MHz (hwtest 29cy). The memory clock (a PMU script on stock) is
+/// not changed here. Skipped unless the PLLs are in the state stock started from.
+/// Polls: PLL lock = bit 17 of the PLL config; NDIV slide done = 0x1328a0 bit 24 (nvgpu
+/// `trim_gpc_bcast_gpcpll_ndiv_slowdown_debug` `pll_dynramp_done_synced`).
+fn gm107_clocks_up(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_void) {
+    const NOTE_CLK_RESULT: u32 = 0x4c47_0030;
+    const NOTE_CLK_SRC: u32 = 0x4c47_0031;
+    const LOCK: u32 = 0x2_0000;
+    let rd = |g: &mut LockedGpuRegisters, r: u32| g.read(r).unwrap_or(0);
+    let wr = |g: &mut LockedGpuRegisters, r: u32, v: u32| {
+        let _ = g.write(r, v);
+    };
+    let wait = |g: &mut LockedGpuRegisters, r: u32, bit: u32| -> bool {
+        (0..100_000).any(|_| g.read(r).unwrap_or(0) & bit != 0)
+    };
+    let note = |code: u32| unsafe { nv_rs_bringup_note(pci, NOTE_CLK_RESULT, code) };
+    if unsafe { nv_rs_gm107_clocks() } == 0 {
+        return note(0xd15a);
+    }
+    if rd(guard, 0x13_7100) != 0
+        || rd(guard, 0x13_7000) != 0x1_0000
+        || rd(guard, 0x13_7040) != 0x1_0000
+        || rd(guard, 0x13_70e0) != 0x1_0000
+    {
+        return note(0xbad0);
+    }
+    // 1. Voltage: PWM period 0x60, duty -> 0x2e -> 0x46 (bit 31 = latch).
+    wr(guard, 0x2_0340, 0x60);
+    wr(guard, 0x2_0344, 0x8000_002e);
+    unsafe { nv_rs_os_busy_us(300) };
+    wr(guard, 0x2_0340, 0x60);
+    wr(guard, 0x2_0344, 0x8000_0046);
+    unsafe { nv_rs_os_busy_us(1300) };
+    // 2. GPCPLL.
+    for (r, v) in [
+        (0x13_7140, 0x8710_0606),
+        (0x13_7120, 0x3),
+        (0x13_7004, 0x2_1408),
+        (0x13_701c, 0x4100_1d14),
+        (0x13_7014, 0xe600_1e80),
+        (0x13_7010, 0xe24),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_7014, 0xe600_1e80),
+        (0x13_7010, 0xe1a),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_7000, 0x1_0001),
+        (0x13_7000, 0x1_0021),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_7000, LOCK) {
+        return note(0xbad1);
+    }
+    for (r, v) in [
+        (0x13_7000, 0x1_0025),
+        (0x13_7100, 0x1),
+        (0x13_7160, 0x1000_0003),
+        (0x13_7004, 0x1_1408),
+        (0x13_7014, 0xe600_1e80),
+        (0x13_7010, 0xe1a),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_701c, 0x4140_1d14),
+        (0x13_700c, 0x0200_f4f0),
+        (0x13_7004, 0x1_2508),
+        (0x13_701c, 0xc140_1d14),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_28a0, 0x100_0000) {
+        return note(0xbad2);
+    }
+    for (r, v) in [(0x13_700c, 0x0200_f4f4), (0x13_701c, 0x4140_1d14), (0x13_701c, 0x4100_1d14)] {
+        wr(guard, r, v);
+    }
+    // 3. PLL 0x137040.
+    for (r, v) in [
+        (0x13_7148, 0x8120_0202),
+        (0x13_7128, 0x3),
+        (0x13_7044, 0x1_441d),
+        (0x13_7040, 0x1_0001),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_7040, LOCK) {
+        return note(0xbad3);
+    }
+    for (r, v) in [(0x13_7040, 0x1_0005), (0x13_7100, 0x5), (0x13_7168, 0x3000_0003)] {
+        wr(guard, r, v);
+    }
+    // 4. PLL 0x1370e0.
+    for (r, v) in [
+        (0x13_715c, 0x8120_0202),
+        (0x13_713c, 0x3),
+        (0x13_70e4, 0x1_2711),
+        (0x13_70e0, 0x1_0001),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_70e0, LOCK) {
+        return note(0xbad4);
+    }
+    for (r, v) in [
+        (0x13_70e0, 0x1_0005),
+        (0x13_726c, 0x8120_0002),
+        (0x13_717c, 0x6000_0003),
+        (0x13_717c, 0x6000_0103),
+        (0x13_7270, 0x8120_0301),
+    ] {
+        wr(guard, r, v);
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_CLK_SRC, rd(guard, 0x13_7100)) };
+    note(0x600d);
+}
+
 fn gm107_mc_reset_and_fifo_init(
     guard: &mut LockedGpuRegisters,
     pci: *mut core::ffi::c_void,
@@ -2291,6 +2411,10 @@ fn boot_maxwell_pascal_pre_gsp(
     unsafe {
         nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
+    }
+    // Stock raises the clocks after its golden context too.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+        gm107_clocks_up(&mut guard, pci);
     }
 
     drop(guard);
