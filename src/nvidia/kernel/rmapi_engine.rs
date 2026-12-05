@@ -3687,6 +3687,14 @@ impl LiveEngine {
         if st != NvStatus::OK {
             return false;
         }
+        // 29ai: stock GR debug/config words (mmio-mmio2.txt l.303315/303316). Stock writes
+        // them before the falcons load; written that early here the golden replay ICMD
+        // stalls (29ac/29ad), so they go in after the golden save, before CUDA channels run.
+        // At the 29ah hang these were the only GR differences left and GR never executed
+        // the SET_REPORT_SEMAPHORE release.
+        self.wr32(0x40_0080, 0x0030_03c2);
+        self.wr32(0x40_0088, 0x0001_bfe7);
+        note(0x4747_0e8f, self.rd32(0x40_0080));
         // hwtest 22: dump the golden-path write log to dmesg as
         // "GW <reg6hex> <val8hex>" lines for diffing against
         // handoff/stock-golden-commit.txt.
