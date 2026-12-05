@@ -130,15 +130,21 @@ if rmmod nvidia; then echo "NV_RS_VFIO_RMMOD_OK"; else echo "NV_RS_VFIO_RMMOD_FA
 # M10 exploration: let stock nvidia.ko POST (devinit) the freshly reset die, then unload it.
 echo "NV_RS_VFIO_WARM_START"
 insmod /kmods/stock/nvidia.ko && echo "WARM insmod ok"
-mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null; mknod -m 666 /dev/nvidia0 c 195 0 2>/dev/null
+mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null
+i=0; while [ "$i" -lt "$GPU_COUNT" ]; do mknod -m 666 "/dev/nvidia$i" c 195 "$i" 2>/dev/null; i=$((i + 1)); done
 grep "^nvidia" /proc/modules
-LD_LIBRARY_PATH=/usr/lib64 /usr/bin/nvidia-smi -L
+# Every die must be opened (and so POSTed) by stock; our driver on an un-POSTed die froze the host.
+WARM_SEEN=$(LD_LIBRARY_PATH=/usr/lib64 /usr/bin/nvidia-smi -L | tee /dev/console | grep -c "^GPU ")
 grep "^nvidia" /proc/modules; ls -l /proc/*/fd 2>/dev/null | grep -c nvidia
 rmmod nvidia_uvm 2>/dev/null
 i=0; until rmmod nvidia 2>/dev/null; do i=$((i+1)); [ $i -ge 20 ] && break; sleep 1; done
 grep -q "^nvidia " /proc/modules && echo "WARM rmmod FAILED" || echo "WARM rmmod ok after $i retries"
-rm -f /dev/nvidiactl /dev/nvidia0
-echo "NV_RS_VFIO_WARM_END"
+rm -f /dev/nvidiactl; i=0; while [ "$i" -lt "$GPU_COUNT" ]; do rm -f "/dev/nvidia$i"; i=$((i + 1)); done
+if [ "$WARM_SEEN" -ne "$GPU_COUNT" ]; then
+    echo "NV_RS_VFIO_WARM_INCOMPLETE stock saw $WARM_SEEN of $GPU_COUNT GPUs; not loading nvidia_rs"
+    poweroff -f
+fi
+echo "NV_RS_VFIO_WARM_END $WARM_SEEN"
 """
         load_block = warm + f"""
 if insmod /repo/kernel-open/nvidia_rs.ko pci_target="$GPU_BDFS" runtime_engines=1 {extra_modparams}; then
