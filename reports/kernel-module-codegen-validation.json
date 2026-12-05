@@ -31,8 +31,8 @@
   "ambiguous_truncated_names": 0,
   "unattributable_duplicate_names": 2,
   "elf_machine": "Advanced Micro Devices X86-64",
-  "object_sha256": "2403f6905a8826f19c760c152cbcf40140b6c1c388c305eb27ea873a994c49d6",
-  "module_sha256": "eaa7497f1ebc9400dae12cd7601493cf5659b45c9770c83ff4c9077799aa3d5c",
+  "object_sha256": "cc578740124bdb9169b16b386810b7172e93204656b84b10586d6fe1a5f4ec3c",
+  "module_sha256": "d596a92344f830d978b132dc8f7d4e3ec4d60aa9958607aa77ffbd57ad6261d6",
   "undefined_kernel_symbols": [
     "                 U BUG_func",
     "                 U __SCT__might_resched",

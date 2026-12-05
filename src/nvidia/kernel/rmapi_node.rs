@@ -910,6 +910,32 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+            // 29bs: the legacy path never set the UUID, so GID_INFO answered a synthetic one
+            // while the UVM node looked GPUs up by `facts.uuid` (all zero): every lookup
+            // missed and fell back to minor 0, building the second die's page tables on the
+            // first die. Derive it from the fuses as the GV100 path does; stock GM107 reads
+            // the same registers (0x2125c..0x21274, 0x0, 0xa00).
+            if facts.uuid == [0u8; 16] {
+                unsafe extern "C" {
+                    fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
+                }
+                let rd = |off: u64| -> u32 {
+                    let mut v = 0u32;
+                    let _ = nv_rs_pci_read32(pci, off, &mut v);
+                    v
+                };
+                facts.uuid = nv_rs_core::rmapi::gpu::compute_gpu_uuid_from_fuses(
+                    rd(0x2_125c),
+                    rd(0x2_1260),
+                    rd(0x2_1264),
+                    rd(0x2_1268),
+                    rd(0x2_126c),
+                    rd(0x2_1270),
+                    rd(0x2_1274),
+                    rd(0x0),
+                    rd(0xa00),
+                );
+            }
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 // VRAM [0, 1 MiB) holds the RM-owned BAR1 USERD slots (chid * 512).
                 base: 0x10_0000,
