@@ -3195,6 +3195,16 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
         }),
         Some(8u64 << 30)
     );
+    // GM107 (Tesla M10 die): two FBPs of 4096 MB each, per the stock trace.
+    assert_eq!(
+        read_vram_bytes_for_family(ArchFamily::Maxwell1, |r| match r {
+            0x2_2438 => Some(2),
+            0x11_020c | 0x11_120c => Some(0x1000),
+            0x10_f20c => Some(0x1000),
+            _ => None,
+        }),
+        Some(8u64 << 30)
+    );
     assert_eq!(
         read_vram_bytes_for_family(ArchFamily::Pascal, |r| {
             (r == 0x10_0ce0).then_some((16 << 4) | 10)

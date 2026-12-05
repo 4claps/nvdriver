@@ -2158,7 +2158,12 @@ fn boot_maxwell_pascal_pre_gsp(
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
         nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
-    } else if profile.hal_index <= 1 {
+    } else if matches!(
+        profile.id,
+        nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107
+            | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108
+    ) {
+        // 29cd: by chip id; GM107 hal_index is 0x18, so `hal_index <= 1` made it Maxwell2.
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1
     } else {
         nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
