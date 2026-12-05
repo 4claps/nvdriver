@@ -798,12 +798,11 @@ fn video_request(
         if params.physicality() != 3 {
             return Err(status::NO_MEMORY);
         }
-        // The non-contiguous retry of ALLOW_NONCONTIGUOUS: refused by the allocator when
-        // the alignment exceeds the page, short of memory when the free pages do not add
-        // up, and otherwise a page list this model does not build.
-        if align > frame_page {
-            return Err(status::INVALID_ARGUMENT);
-        }
+        // The non-contiguous retry of ALLOW_NONCONTIGUOUS: short of memory when the free
+        // pages do not add up, refused by the allocator when the alignment exceeds the
+        // page, and otherwise a page list this model does not build. Short of memory is
+        // checked first: a full heap answers NO_MEMORY (CUDA_ERROR_OUT_OF_MEMORY) as stock
+        // does, not INVALID_ARGUMENT for the aligned request that could not be placed.
         let avail = if first > last {
             0
         } else if let Some(sorted) = sorted_used {
@@ -823,6 +822,9 @@ fn video_request(
         };
         if avail < bytes {
             return Err(status::NO_MEMORY);
+        }
+        if align > frame_page {
+            return Err(status::INVALID_ARGUMENT);
         }
         return Err(status::NOT_SUPPORTED);
     };
@@ -1928,6 +1930,46 @@ mod tests {
                 kernel_mapped: false,
             }
         ));
+    }
+
+    #[test]
+    fn noncontiguous_retry_full_heap_is_no_memory() {
+        // ALLOW_NONCONTIGUOUS (attr physicality 3), 4 MiB aligned to 4 MiB, on a heap with
+        // no free page: CUDA's request on a full die. Stock answers NO_MEMORY
+        // (CUDA_ERROR_OUT_OF_MEMORY); the alignment rule used to answer INVALID_ARGUMENT.
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, 0x1_c101);
+        put(&mut block, 24, 0x1800_0000);
+        put_quad(&mut block, 64, 0x40_0000);
+        put_quad(&mut block, 72, 0x40_0000);
+        let region = VideoRegion {
+            base: 0,
+            last: 0xff_ffff,
+        };
+        let full = |index: usize| {
+            (index == 0).then_some(Extent {
+                base: 0,
+                last: 0xff_ffff,
+            })
+        };
+        assert_eq!(video(&mut block, &region, &full), Err(status::NO_MEMORY));
+        // Enough free pages (4 MiB at 2 MiB) but no 4 MiB-aligned block: still refused.
+        let holes = |index: usize| match index {
+            0 => Some(Extent {
+                base: 0,
+                last: 0x1f_ffff,
+            }),
+            1 => Some(Extent {
+                base: 0x60_0000,
+                last: 0xff_ffff,
+            }),
+            _ => None,
+        };
+        assert_eq!(
+            video(&mut block, &region, &holes),
+            Err(status::INVALID_ARGUMENT)
+        );
     }
 
     #[test]

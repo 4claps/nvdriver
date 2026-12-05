@@ -3397,3 +3397,28 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         Some(gb203_id)
     );
 }
+
+#[test]
+fn fb_info_v2_client_heap_answers_from_the_region() {
+    // GM107 die: client heap [1 MiB, 7.5 GiB), 7,000 MiB allocated in it.
+    let region = crate::rmapi::memory::Extent {
+        base: 0x10_0000,
+        last: 0x1_dfff_ffff,
+    };
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let mut fb = [0u8; 1028];
+    for (at, v) in [
+        (0usize, 3u32),
+        (4, 0x9),
+        (12, 0x16),
+        (20, 0x8),
+        (24, 0x80_0000),
+    ] {
+        fb[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fb_info_v2_client_heap(region, 7000 << 20, &mut fb);
+    let heap = 0x1_e000_0000u64 - 0x10_0000;
+    assert_eq!(word(&fb, 8), (heap >> 10) as u32);
+    assert_eq!(word(&fb, 16), ((heap - (7000u64 << 20)) >> 10) as u32);
+    assert_eq!(word(&fb, 24), 0x80_0000); // RAM_SIZE is left alone
+}

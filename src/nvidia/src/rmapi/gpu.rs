@@ -64,7 +64,7 @@ use crate::rmapi::ctrl_ext7;
 use crate::rmapi::ctrl_ext8;
 use crate::rmapi::ctrl_ext9;
 use crate::rmapi::event;
-use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
+use crate::rmapi::memory::{self, Backing, Extent, OsMemory, VideoRegion};
 use crate::rmapi::providers::bif::{self, Atomics};
 use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
 use crate::rmapi::providers::kernel_bus::{self, Chipset};
@@ -3138,6 +3138,24 @@ pub fn fb_info_v2_with_usable(
     status::OK
 }
 
+/// Answers `HEAP_SIZE` (0x09) and `HEAP_FREE` (0x16) of a `NV2080_CTRL_CMD_FB_GET_INFO_V2` reply
+/// from the client heap the VRAM allocator places in (`region`, `used` bytes allocated in it),
+/// as the GSP path does: the fixed V100 reserve made CUDA report up to 240 MiB free on a full
+/// GM107 die (cuMemGetInfo free > 0 while every cuMemAlloc failed).
+pub fn fb_info_v2_client_heap(region: Extent, used: u64, params: &mut [u8]) {
+    let heap = region.last.saturating_sub(region.base).saturating_add(1);
+    let heap_kib = (heap >> 10).min(u64::from(u32::MAX)) as u32;
+    let free_kib = (heap.saturating_sub(used) >> 10).min(u64::from(u32::MAX)) as u32;
+    let count = (get(params, 0) as usize).min(128);
+    for i in 0..count {
+        match get(params, 4 + 8 * i) {
+            0x9 => put(params, 8 + 8 * i, heap_kib),
+            0x16 => put(params, 8 + 8 * i, free_kib),
+            _ => {}
+        }
+    }
+}
+
 /// Exact 580.178.04 `_nv048788rm` SHA-1 hardware GPU UUID from silicon fuses
 /// (`0x2125c..0x21274`) + `PMC_BOOT_0 (0x0)` + `PMC_BOOT_42 (0xa00)`.
 #[allow(clippy::too_many_arguments)]
@@ -5731,7 +5749,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         .video
                         .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000));
                     match self.classes.memory.video_allocated_bytes(entry.gpu_id) {
-                        Ok(used) => fb_info_v2_with_usable(bars, usable_vram, used, params),
+                        Ok(used) => {
+                            let st = fb_info_v2_with_usable(bars, usable_vram, used, params);
+                            match gpu.video {
+                                Some(v) if st == status::OK && v.base <= v.last => {
+                                    let region = Extent {
+                                        base: v.base,
+                                        last: v.last,
+                                    };
+                                    match self.classes.memory.video_heap_stats(entry.gpu_id, region)
+                                    {
+                                        Ok((in_region, _)) => {
+                                            fb_info_v2_client_heap(region, in_region, params);
+                                            status::OK
+                                        }
+                                        Err(st) => st,
+                                    }
+                                }
+                                _ => st,
+                            }
+                        }
                         Err(st) => st,
                     }
                 }
