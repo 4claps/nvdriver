@@ -1623,8 +1623,11 @@ const NOTE_LEGACY_PMC_RESET: u32 = 0x4c47_000a; // 0x200 after the PFIFO/GR mc r
 const NOTE_LEGACY_PBDMA_ENABLE: u32 = 0x4c47_000b; // 0x204 read back after writing all ones
 const NOTE_LEGACY_PBDMA_MAP: u32 = 0x4c47_000c; // 0x2390 PBDMA0 -> runlist map
 
-/// GM10x GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
-const GM10X_NETLIST: u32 = 0x114_82b8;
+/// GM107 GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
+/// Stock GM107 runs this one: its FECS code is byte-identical to FECS IMEM dumped under the
+/// stock driver. The earlier pick, 0x114_82b8, has FECS ucode that hangs on a 0x122230/34
+/// handshake GM107 never answers.
+const GM10X_NETLIST: u32 = 0x114_7e08;
 /// Decoded netlist storage: the record declares 74,120 bytes.
 const GM10X_NETLIST_BYTES: usize = 0x1_4000;
 

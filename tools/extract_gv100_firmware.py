@@ -95,8 +95,11 @@ MINION_BUNDLES = (0x1143968,)
 #              from this netlist (#245, #84). Chosen by its 32-region Maxwell layout and by
 #              its SW_NON_CTX_LOAD matching 125 of 181 registers read live on a GM107 under
 #              the original driver (the GM20x candidate matches 113 of 309).
+#   0x1147e08  GR netlist that stock GM107 actually runs: its FECS code region is byte-identical
+#              to FECS IMEM dumped from a GM107 under the stock driver (2026-12-04). The FECS
+#              ucode in 0x11482b8 waits on a 0x122230/0x122234 handshake GM107 never answers.
 LEGACY_FAMILY_DIRECT = {
-    "gm20x": (0x11482b8,),
+    "gm20x": (0x11482b8, 0x1147e08),
 }
 LEGACY_FAMILY_BUNDLES = {
     "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
