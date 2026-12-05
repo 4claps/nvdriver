@@ -227,20 +227,34 @@ pub enum Space {
     Virtual,
 }
 
+/// Whether the GPU's MMU has 2 MiB pages (`kgmmuIsHugePageSupported`). Pascal and later
+/// do; Maxwell's MMU v1 does not, and RM then picks the big page for a default request and
+/// refuses an explicit HUGE one. Cleared by the engine when it starts on a Maxwell GPU.
+static HUGE_PAGES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Sets [`HUGE_PAGES`] (see there).
+pub fn set_huge_pages_supported(supported: bool) {
+    HUGE_PAGES.store(supported, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
 /// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
+/// Without 2 MiB pages (Maxwell) a default request gets the big page and HUGE is refused,
+/// as `_memmgrPickDefaultGpuPageSize` / `memmgrDeterminePageSize` do.
 pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
     let _ = format;
+    let huge = HUGE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
     let page = match *attr >> 23 & 3 {
         1 => PAGE_4K,
         2 => PAGE_64K,
+        3 if !huge => return 0,
         3 => match *attr2 >> 20 & 3 {
             0 | 1 => PAGE_2M,
             _ => return 0,
         },
         _ => match space {
             Space::System => PAGE_4K,
-            _ if size >= PAGE_2M => PAGE_2M,
+            _ if huge && size >= PAGE_2M => PAGE_2M,
             _ => PAGE_64K,
         },
     };

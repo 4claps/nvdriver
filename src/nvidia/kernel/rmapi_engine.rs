@@ -3202,6 +3202,9 @@ impl LiveEngine {
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        // 29ar: Maxwell has no 2 MiB pages; a HUGE answer made CUDA place its next
+        // allocation inside the rounded-up previous one (cuMemAlloc -> 208 ALREADY_MAPPED).
+        nv_rs_core::rmapi::memory::set_huge_pages_supported(!profile.id.is_maxwell());
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
