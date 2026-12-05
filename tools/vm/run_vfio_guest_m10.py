@@ -208,6 +208,10 @@ echo "NV_RS_VFIO_BOOT_OK"
 {kmod_block}
 
 mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostusr /usr
+# Optional read-only host /data (GUEST_DATA_9P=1): models and tuned llama.cpp builds.
+if grep -q hostdata /sys/bus/virtio/drivers/9pnet_virtio/*/mount_tag 2>/dev/null; then
+    mkdir -p /data && mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hostdata /data
+fi
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 repo /repo
 export PATH="/bin:/usr/bin:/usr/sbin"
 export LD_LIBRARY_PATH="{os.environ.get('GUEST_LD_LIBRARY_PATH', '/usr/lib64:/usr/local/cuda/lib64')}"
@@ -299,7 +303,7 @@ def main() -> int:
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path)
 
     hole64_gb = max(64, 64 * len(bdfs))
-    ram_mb = max(4096, 2048 * len(bdfs))
+    ram_mb = int(os.environ.get("GUEST_RAM_MB", max(4096, 2048 * len(bdfs))))
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
@@ -341,6 +345,13 @@ def main() -> int:
         "-initrd", str(initramfs_path),
         "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc log_buf_len=32M iomem=relaxed",
     ]
+    model_disk = os.environ.get("GUEST_MODEL_DISK")
+    if model_disk:
+        # Read-only raw virtio disk (/dev/vda in the guest): one large file read far faster
+        # than over 9p (~87 MB/s, hwtest 29cg).
+        qemu_cmd += ["-drive", f"file={model_disk},format=raw,readonly=on,if=virtio,cache=writeback"]
+    if os.environ.get("GUEST_DATA_9P") == "1":
+        qemu_cmd += ["-virtfs", "local,path=/data,mount_tag=hostdata,security_model=none,readonly=on"]
 
     t0 = time.monotonic()
     timed_out = False
