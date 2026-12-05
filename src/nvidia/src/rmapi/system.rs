@@ -329,6 +329,18 @@ impl SystemView for GpuTable {
     fn force_p2p(&self) -> u32 {
         self.force_p2p
     }
+    fn pcie_p2p_unsupported(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        // PMC_BOOT_0 architecture [28:24]: 0x11 = GM10x (GM107 0x117, GM108 0x118); GM20x is 0x12.
+        let gm10x = |id: u32| {
+            self.gpus
+                .iter()
+                .flatten()
+                .find(|g| g.card.gpu_id == id)
+                .and_then(|g| g.facts.as_ref())
+                .is_some_and(|f| (f.boot0 >> 24) & 0x1f == 0x11)
+        };
+        gm10x(gpu_a) || gm10x(gpu_b)
+    }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
             .gpus
