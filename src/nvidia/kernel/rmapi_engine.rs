@@ -4923,8 +4923,12 @@ impl Engine for LiveEngine {
         // runlist submit and CCSR unbind cleanly retire the channel.
         // Note: GR0 (runlist 0) and LCEs CE2..CE8 (runlists 6..=12) MUST use real hardware
         // TSG_PREEMPT (0x2634).
+        // 29bg: on GM107 only runlists 1..=3 are video (NVDEC/NVENC/SEC); runlist 4 is CE0
+        // (see engine_runlist). Skipping it left process 1's CE TSG resident on CE0, so a
+        // second CUDA process's CE channels stayed PENDING and cuCtxCreate hung.
+        let video_max: u8 = if self.arch_mode.is_maxwell() { 3 } else { 5 };
         if let Some(rl_u8) = self.tsg_runlist_of(group) {
-            if matches!(rl_u8, 1..=5) {
+            if (1..=video_max).contains(&rl_u8) {
                 let rl = rl_u8 as u32;
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);
