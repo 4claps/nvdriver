@@ -178,12 +178,25 @@ impl SysmemPageTree {
 
     fn destroy(&mut self) {
         let dev = self.dev;
-        // hwtest 16 follow-up: Maxwell tree pages are VRAM (null cpu) and stay
-        // allocated in the bump allocator, same as `uvm_create_vas` tables.
+        // Maxwell tree pages are VRAM (null cpu) from the engine's window: the 16 KiB root
+        // and small page tables go back to it, held until no bound channel uses this root.
+        // Kept for good, they leaked ~36 MiB a die per Inkling run until the window ran out.
+        let mut vram_pages = false;
         for page in self.pages.iter() {
             if !page.cpu.is_null() {
                 unsafe { nv_rs_uvm_free_pt_page_for_dev(dev, page.cpu, page.phys) };
+            } else if self.maxwell && self.active {
+                let bytes = if page.parent == u32::MAX {
+                    0x4000
+                } else {
+                    mmu_v1::small_pt_bytes(self.big_shift)
+                };
+                unsafe { rmapi_node::uvm_hw_tree_free_page(self.gpu_id, self.root_phys, page.phys, bytes) };
+                vram_pages = true;
             }
+        }
+        if vram_pages {
+            unsafe { rmapi_node::uvm_hw_tree_release(self.gpu_id) };
         }
         self.pages.clear_and_free();
         if !dev.is_null() {

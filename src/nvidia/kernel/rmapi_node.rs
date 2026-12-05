@@ -1082,6 +1082,26 @@ pub(crate) unsafe fn uvm_hw_tree_alloc_page(_gpu_id: u32, _bytes: u64) -> Option
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_free_page(gpu_id: u32, root: u64, phys: u64, bytes: u64) {
+    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+        engine.uvm_tree_free_page(root, phys, bytes);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_free_page(_gpu_id: u32, _root: u64, _phys: u64, _bytes: u64) {}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_release(gpu_id: u32) {
+    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+        engine.uvm_tree_release();
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_release(_gpu_id: u32) {}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_tree_write64(gpu_id: u32, phys: u64, val: u64) {
     if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
         engine.uvm_tree_write64(phys, val);
