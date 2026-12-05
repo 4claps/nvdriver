@@ -36,7 +36,7 @@ for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
 done
 say "stock unloaded"
 N0=$(dmesg | wc -l)
-if insmod $KO pci_target=$LIST runtime_engines=1; then say "INSMOD_OK $LIST"; else say "INSMOD_FAIL"; dmesg | tail -n +$((N0 + 1)) | tail -40; exit 1; fi
+if insmod $KO pci_target=$LIST runtime_engines=1 ${MODPARAMS:-}; then say "INSMOD_OK $LIST"; else say "INSMOD_FAIL"; dmesg | tail -n +$((N0 + 1)) | tail -40; exit 1; fi
 sleep 2
 ls /dev/nvidia-rs-*
 for DIE in "$@"; do say "0000:$DIE:00.0 driver=$(basename "$(readlink /sys/bus/pci/devices/0000:$DIE:00.0/driver)")"; done
