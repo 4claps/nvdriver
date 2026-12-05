@@ -3422,3 +3422,54 @@ fn fb_info_v2_client_heap_answers_from_the_region() {
     assert_eq!(word(&fb, 16), ((heap - (7000u64 << 20)) >> 10) as u32);
     assert_eq!(word(&fb, 24), 0x80_0000); // RAM_SIZE is left alone
 }
+
+#[test]
+fn fb_info_v2_gm10x_answers_like_stock_m10() {
+    // Stock 580.196 on a Tesla M10 die, indices 0x00..=0x40 (scripts/fbinfo_probe.py,
+    // 2026-12-05, same on all four dies). Heap, free and BAR1 availability are this die's.
+    const STOCK: [u32; 0x41] = [
+        0, 0, 32768, 0, 2, 262144, 131072, 8388608, 8388608, 8315584, 8315584, 128, 7, 8, 1, 0, 0,
+        0, 8315584, 0, 3, 1024, 8315584, 0, 0, 2, 3, 2097152, 6, 261120, 0, 260992, 8388480, 0, 2,
+        8, 0, 0, 0, 0, 0, 268435456, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 4294967295,
+        0, 0, 0, 0, 0,
+    ];
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let bars = PciBars {
+        bar0: 0,
+        bar0_size: 16 << 20,
+        bar1: 0,
+        bar1_size: 256 << 20,
+        bar2: 0,
+        bar2_size: 32 << 20,
+    };
+    let heap = Gm10xHeapKib {
+        size: 8_315_584,
+        free: 8_315_584,
+        largest_free: 8_315_584,
+    };
+    let mut fb = [0u8; 1028];
+    fb[0..4].copy_from_slice(&0x41u32.to_le_bytes());
+    for i in 0..0x41usize {
+        fb[4 + 8 * i..8 + 8 * i].copy_from_slice(&(i as u32).to_le_bytes());
+    }
+    assert_eq!(
+        fb_info_v2_gm10x(&bars, 8 << 20, heap, &mut fb),
+        nv_rs_abi::NvStatus(0)
+    );
+    for (i, &stock) in STOCK.iter().enumerate() {
+        let ours = word(&fb, 8 + 8 * i);
+        match i {
+            // BAR1 left after this driver's own mappings, not stock's.
+            0x1d | 0x1f => assert_eq!(ours, (256 << 10) - 2048, "index {i:#x}"),
+            0x13 => assert_eq!(ours, 0, "index {i:#x}"),
+            _ => assert_eq!(ours, stock, "index {i:#x}"),
+        }
+    }
+    let mut one = [0u8; 1028];
+    one[0..4].copy_from_slice(&1u32.to_le_bytes());
+    one[4..8].copy_from_slice(&0x41u32.to_le_bytes());
+    assert_ne!(
+        fb_info_v2_gm10x(&bars, 8 << 20, heap, &mut one),
+        nv_rs_abi::NvStatus(0)
+    );
+}

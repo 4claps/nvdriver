@@ -941,6 +941,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 base: 0x10_0000,
                 last: user_top.saturating_sub(1),
             });
+            facts.vram_bytes = total_vram;
             legacy_uuid = facts.uuid;
             legacy_pci_dev_id = facts.pci_device_id;
         }
