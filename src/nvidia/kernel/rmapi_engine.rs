@@ -507,10 +507,13 @@ const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0020_0000;
 const GOLDEN_ATTRIB_CB_SIZE: u32 = 0x98_2c00;
 // hwtest 25: per-channel patch buffer (26 (reg,val) pairs = the CB commit with the
-// channel's VAs) and priv access map, at stock's channel-space VAs.
-const GOLDEN_PATCH_BUF_VA: u64 = 0x4_004d_e000;
+// channel's VAs) and priv access map. 29an: moved off stock's channel-space VAs
+// (0x4_004d_e000 / 0x4_003a_0000): CUDA's own allocations land there in our VA spaces,
+// the globals mapper keeps their PTEs, and FECS read CUDA memory as the map (29am).
+// Placed after the attrib CB (ends 0x1_00b8_2c00) in the range the CBs already use.
+const GOLDEN_PATCH_BUF_VA: u64 = 0x1_00c0_0000;
 const GOLDEN_PATCH_BUF_SIZE: u64 = 0x1000;
-const GOLDEN_PRIV_MAP_VA: u64 = 0x4_003a_0000;
+const GOLDEN_PRIV_MAP_VA: u64 = 0x1_0100_0000;
 const GOLDEN_PRIV_MAP_SIZE: u64 = 0x8_0000;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
@@ -3469,6 +3472,24 @@ impl LiveEngine {
             return false;
         }
         self.pramin_zero(priv_map_phys, GOLDEN_PRIV_MAP_SIZE);
+        // 29aj: the map is a whitelist (one bit per register word) of priv registers a
+        // user pushbuffer may write through SET_FALCON04 firmware methods; a zero map makes
+        // FECS bounce every such write to the host as a FIRMWARE_METHOD interrupt (29ai:
+        // 0x400100 bit 19, trap 0x10510 / 0x419e10). Entries and fill rule copied from
+        // nvgpu gm20b wl_addr_gm20b + gr_gk20a_init_access_map.
+        const PRIV_WHITELIST: [u32; 30] = [
+            0x404468, 0x418300, 0x418800, 0x418e00, 0x418e40, 0x418e44, 0x418e48, 0x418e4c,
+            0x418e50, 0x418e58, 0x418e5c, 0x418e60, 0x418e64, 0x418e68, 0x418e6c, 0x418e70,
+            0x418e74, 0x418e78, 0x418e7c, 0x418e80, 0x418e84, 0x418e88, 0x418e8c, 0x418e90,
+            0x418e94, 0x419864, 0x419a04, 0x419a08, 0x419e10, 0x419f78,
+        ];
+        for addr in PRIV_WHITELIST {
+            let map_bit = addr >> 2;
+            let map_byte = map_bit >> 3;
+            let word = priv_map_phys + u64::from(map_byte & !3);
+            let x = self.pramin_read32(word) | (1 << ((map_byte % 4) * 8 + (map_bit & 7)));
+            self.pramin_write32(word, x);
+        }
         let bundle_base = (GOLDEN_BUNDLE_CB_VA >> 8) as u32;
         let pagepool_base = (GOLDEN_PAGEPOOL_VA >> 8) as u32;
         let attrib_base = (GOLDEN_ATTRIB_CB_VA >> 12) as u32;
