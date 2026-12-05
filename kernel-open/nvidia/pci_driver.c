@@ -69,6 +69,164 @@ static void nv_rs_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
+/* GM107 (Tesla M10) live core clock and temperature, per die:
+ *   gm107_temp  (ro): die temperature in degrees C from 0x20400 (nouveau g84_temp_get, which
+ *                     gm107_therm uses; 0x20460 is the Turing-era sensor), then both raw words.
+ *   gm107_gpc_n (rw): GPCPLL NDIV. A write slides the PLL to the new N with stock's own NDIV
+ *                     slide (the same writes gm107_clocks_up replays from the stock trace for
+ *                     its N 0x14 -> 0x25 step, only the target N differs): slowdown on, step
+ *                     config, coefficient, en_dynramp, wait 0x1328a0 bit 24, restore.
+ * The write is refused unless the PLL is in the state stock's P0 switch leaves (M 8, PL 1,
+ * 0x13700c 0x0200f4f4, 0x13701c 0x41001d14, GPC on the PLL), and N is kept to 20..47
+ * (N 37 = stock P0 1032 MHz; 47 ~ 1310 MHz, stock's highest listed boost clock is 1306). */
+#define NV_RS_GM107_CLK_SLOTS 8
+static DEFINE_MUTEX(nv_rs_gm107_clk_lock);
+static struct {
+    struct pci_dev *pdev;
+    struct nv_rs_pci *lease;
+} nv_rs_gm107_clk_slots[NV_RS_GM107_CLK_SLOTS];
+
+static struct nv_rs_pci *nv_rs_gm107_clk_lease(struct device *dev)
+{
+    int i;
+    for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++)
+        if (nv_rs_gm107_clk_slots[i].pdev == to_pci_dev(dev))
+            return nv_rs_gm107_clk_slots[i].lease;
+    return NULL;
+}
+static u32 nv_rs_gm107_rd(struct nv_rs_pci *p, u64 reg)
+{
+    u32 v = 0;
+    if (nv_rs_pci_read32(p, reg, &v))
+        v = U32_MAX;
+    return v;
+}
+static ssize_t gm107_temp_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct nv_rs_pci *p;
+    u32 t = 0, raw460 = 0;
+    (void)attr;
+    mutex_lock(&nv_rs_gm107_clk_lock);
+    p = nv_rs_gm107_clk_lease(dev);
+    if (p) {
+        t = nv_rs_gm107_rd(p, 0x20400);
+        raw460 = nv_rs_gm107_rd(p, 0x20460);
+    }
+    mutex_unlock(&nv_rs_gm107_clk_lock);
+    if (!p)
+        return -ENODEV;
+    return sysfs_emit(buf, "%u raw20400=%08x raw20460=%08x\n", t & 0x1ff, t, raw460);
+}
+static DEVICE_ATTR_RO(gm107_temp);
+static ssize_t gm107_gpc_n_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct nv_rs_pci *p;
+    u32 coeff = 0, cfg = 0, cfg2 = 0, slow = 0, sel = 0, pwm = 0;
+    (void)attr;
+    mutex_lock(&nv_rs_gm107_clk_lock);
+    p = nv_rs_gm107_clk_lease(dev);
+    if (p) {
+        cfg = nv_rs_gm107_rd(p, 0x137000);
+        coeff = nv_rs_gm107_rd(p, 0x137004);
+        cfg2 = nv_rs_gm107_rd(p, 0x13700c);
+        slow = nv_rs_gm107_rd(p, 0x13701c);
+        sel = nv_rs_gm107_rd(p, 0x137100);
+        pwm = nv_rs_gm107_rd(p, 0x20344);
+    }
+    mutex_unlock(&nv_rs_gm107_clk_lock);
+    if (!p)
+        return -ENODEV;
+    return sysfs_emit(buf, "%u cfg=%08x coeff=%08x cfg2=%08x slowdown=%08x sel=%08x pwm=%08x\n",
+                      (coeff >> 8) & 0xff, cfg, coeff, cfg2, slow, sel, pwm);
+}
+static ssize_t gm107_gpc_n_store(struct device *dev, struct device_attribute *attr,
+                                 const char *buf, size_t count)
+{
+    struct nv_rs_pci *p;
+    u32 n, coeff, i;
+    int error = 0;
+    (void)attr;
+    if (kstrtou32(buf, 0, &n))
+        return -EINVAL;
+    if (n < 20 || n > 47)
+        return -ERANGE;
+    mutex_lock(&nv_rs_gm107_clk_lock);
+    p = nv_rs_gm107_clk_lease(dev);
+    if (!p) {
+        error = -ENODEV;
+        goto out;
+    }
+    coeff = nv_rs_gm107_rd(p, 0x137004);
+    if ((coeff & 0x3f00ff) != 0x10008 || nv_rs_gm107_rd(p, 0x13700c) != 0x0200f4f4 ||
+        nv_rs_gm107_rd(p, 0x13701c) != 0x41001d14 || !(nv_rs_gm107_rd(p, 0x137100) & 1)) {
+        error = -EBUSY;
+        goto out;
+    }
+    if (((coeff >> 8) & 0xff) == n)
+        goto out;
+    nv_rs_pci_write32(p, 0x137014, 0xe6001e80);
+    nv_rs_pci_write32(p, 0x137010, nv_rs_gm107_rd(p, 0x137010));
+    nv_rs_pci_write32(p, 0x137014, 0xe6001e00);
+    nv_rs_pci_write32(p, 0x13701c, 0x41401d14);
+    nv_rs_pci_write32(p, 0x13700c, 0x0200f4f0);
+    nv_rs_pci_write32(p, 0x137004, (coeff & ~0xff00u) | (n << 8));
+    nv_rs_pci_write32(p, 0x13701c, 0xc1401d14);
+    for (i = 0; i < 100000; i++)
+        if (nv_rs_gm107_rd(p, 0x1328a0) & 0x1000000)
+            break;
+    if (i == 100000)
+        error = -ETIMEDOUT;
+    nv_rs_pci_write32(p, 0x13700c, 0x0200f4f4);
+    nv_rs_pci_write32(p, 0x13701c, 0x41401d14);
+    nv_rs_pci_write32(p, 0x13701c, 0x41001d14);
+    dev_info(dev, "gm107 gpcpll N %u -> %u (%s, %u polls)\n", (coeff >> 8) & 0xff, n,
+             error ? "slide timeout" : "ok", i);
+out:
+    mutex_unlock(&nv_rs_gm107_clk_lock);
+    return error ? error : (ssize_t)count;
+}
+static DEVICE_ATTR_RW(gm107_gpc_n);
+
+static void nv_rs_gm107_clk_add(struct pci_dev *pdev, struct nv_rs_pci *lease, u32 boot0)
+{
+    int i;
+    if ((boot0 & 0x1ff00000) != 0x11700000 || !nv_rs_pci_get(lease))
+        return;
+    mutex_lock(&nv_rs_gm107_clk_lock);
+    for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++) {
+        if (!nv_rs_gm107_clk_slots[i].pdev) {
+            nv_rs_gm107_clk_slots[i].pdev = pdev;
+            nv_rs_gm107_clk_slots[i].lease = lease;
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_gm107_clk_lock);
+    if (i == NV_RS_GM107_CLK_SLOTS) {
+        nv_rs_pci_put(lease);
+        return;
+    }
+    if (device_create_file(&pdev->dev, &dev_attr_gm107_temp) ||
+        device_create_file(&pdev->dev, &dev_attr_gm107_gpc_n))
+        dev_warn(&pdev->dev, "gm107 clock/temperature sysfs files not created\n");
+}
+static void nv_rs_gm107_clk_remove(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *lease = NULL;
+    int i;
+    device_remove_file(&pdev->dev, &dev_attr_gm107_gpc_n);
+    device_remove_file(&pdev->dev, &dev_attr_gm107_temp);
+    mutex_lock(&nv_rs_gm107_clk_lock);
+    for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++) {
+        if (nv_rs_gm107_clk_slots[i].pdev == pdev) {
+            lease = nv_rs_gm107_clk_slots[i].lease;
+            nv_rs_gm107_clk_slots[i].pdev = NULL;
+            nv_rs_gm107_clk_slots[i].lease = NULL;
+        }
+    }
+    mutex_unlock(&nv_rs_gm107_clk_lock);
+    if (lease)
+        nv_rs_pci_put(lease);
+}
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
@@ -118,6 +276,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
+    nv_rs_gm107_clk_add(pdev, lease, info.boot0);
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev, "Rust PCI/DMA preparation complete; engine initialization and CUDA unavailable\n");
@@ -133,6 +292,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     if (!owner) return;
     /* No engines/IRQs are active during current preparation. Future runtime
      * must quiesce them before this final driver-reference handoff. */
+    nv_rs_gm107_clk_remove(pdev);
     nv_rs_hwmon_unregister(pdev);
     nv_rs_rmapi_node_gpu_remove(pdev);
     pci_set_drvdata(pdev, NULL);
