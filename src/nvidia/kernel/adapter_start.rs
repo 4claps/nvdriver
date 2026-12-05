@@ -1701,6 +1701,39 @@ fn gm10x_fecs_method(guard: &mut LockedGpuRegisters, method: u32, data: u32) -> 
 /// Tests 6-10 all saw `0x2640` = `0x10021002` ("TSG 2") before our first submit with the
 /// runlists unschedulable-looking; this is what nouveau leaves behind before any runlist work.
 #[inline(never)]
+/// 29bw: retrain the GPU's PCIe link to 8 GT/s. The die comes to us at 2.5 GT/s: stock
+/// raises the link during its init and drops it back to 2.5 GT/s when it unloads (warm-stock),
+/// and every host and die-to-die copy then ran at the Gen1 x8 ceiling (~1.6 GB/s, 29bv).
+/// Sequence copied from the stock GM107 trace (mmio-mmio2.txt l.309542-309551; nouveau
+/// gk104_pcie_set_link_speed uses the same 0x8c040 field): 0x8b8c0 bit 2 set, 0x8c040 speed
+/// field bits 19:18 = 0 (8 GT/s), trigger bit 0, wait for it to clear, 0x8b8c0 bit 2 restored.
+/// Link status before/after: 0x88088 (PCIe Link Status mirror, speed in bits 19:16).
+fn gm107_pcie_link_gen3(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_void) {
+    const NOTE_PCIE_LNKSTA_BEFORE: u32 = 0x4c47_0020;
+    const NOTE_PCIE_LNKSTA_AFTER: u32 = 0x4c47_0021;
+    const NOTE_PCIE_TRIGGER_POLLS: u32 = 0x4c47_0022;
+    let before = guard.read(0x8_8088).unwrap_or(0);
+    unsafe { nv_rs_bringup_note(pci, NOTE_PCIE_LNKSTA_BEFORE, before) };
+    let b8c0 = guard.read(0x8_b8c0).unwrap_or(0);
+    let _ = guard.write(0x8_b8c0, b8c0 | 0x4);
+    let cfg = guard.read(0x8_c040).unwrap_or(0) & !0x000c_0000;
+    let _ = guard.write(0x8_c040, cfg);
+    let _ = guard.write(0x8_c040, cfg | 0x1);
+    // Stock saw bit 0 clear after ~7.4 ms; bound the wait well past that.
+    let mut polls = 0u32;
+    while polls < 200_000 {
+        if guard.read(0x8_c040).unwrap_or(0) & 0x1 == 0 {
+            break;
+        }
+        polls += 1;
+    }
+    let _ = guard.write(0x8_b8c0, b8c0);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_PCIE_TRIGGER_POLLS, polls);
+        nv_rs_bringup_note(pci, NOTE_PCIE_LNKSTA_AFTER, guard.read(0x8_8088).unwrap_or(0));
+    }
+}
+
 fn gm107_mc_reset_and_fifo_init(
     guard: &mut LockedGpuRegisters,
     pci: *mut core::ffi::c_void,
@@ -2183,6 +2216,7 @@ fn boot_maxwell_pascal_pre_gsp(
                         // hwtest 10: nouveau's order — `nvkm_mc_reset` of PFIFO (bit 8) and
                         // GR (bit 12), then `gk104_fifo_init` — before the FECS ctxsw.
                         gm107_mc_reset_and_fifo_init(&mut guard, pci);
+                        gm107_pcie_link_gen3(&mut guard, pci);
                         let result = match boot_gm10x_ctxsw(&mut guard, &pack) {
                             Ok((us, size)) => {
                                 gm10x_image_size = Some(size);
