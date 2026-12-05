@@ -2724,7 +2724,7 @@ impl LiveEngine {
                     None => return Ok((self.gr_ctx_vram, main_sz)),
                 }
             };
-            match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+            match self.golden_ctx_copy(vram, main_sz, runlists) {
                 ScrubCeOutcome::Done => {}
                 ScrubCeOutcome::Unavailable => {
                     self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
@@ -2749,7 +2749,7 @@ impl LiveEngine {
             Some(v) => v,
             None => return Ok((self.gr_ctx_vram, main_sz)),
         };
-        match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
+        match self.golden_ctx_copy(vram, main_sz, runlists) {
             ScrubCeOutcome::Done => {}
             ScrubCeOutcome::Unavailable => {
                 self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
@@ -2764,6 +2764,56 @@ impl LiveEngine {
         });
         self.gm107_chan_ctx_header_fixup(vram);
         Ok((vram, main_sz))
+    }
+
+    /// 29af: physical address of the page behind GOLDEN_CTX_VA in the golden page tables.
+    /// Assumes the golden image is physically contiguous from there (it is one VRAM
+    /// allocation mapped page by page); only the first page is resolved.
+    fn golden_ctx_phys(&mut self) -> Option<u64> {
+        if self.golden_pdb == 0 {
+            return None;
+        }
+        let walk = mmu_v1::walk_va(GOLDEN_CTX_VA, self.maxwell_big_page_shift()).ok()?;
+        let pde_addr = self.golden_pdb + u64::from(walk.pde_index) * 8;
+        let raw_pde = u64::from(self.pramin_read32(pde_addr))
+            | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+        let dec = mmu_v1::decode_pde_multi(raw_pde);
+        if dec.aperture_small != mmu_v1::PdeAperture::VideoMemory || dec.addr_small == 0 {
+            return None;
+        }
+        let pte_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
+        let raw_pte = u64::from(self.pramin_read32(pte_addr))
+            | (u64::from(self.pramin_read32(pte_addr + 4)) << 32);
+        let pte = mmu_v1::decode_pte(raw_pte);
+        if pte.valid && pte.phys_addr != 0 { Some(pte.phys_addr) } else { None }
+    }
+
+    /// 29ae: copy the golden GR image into a per-TSG context. On Maxwell the scrub CE path
+    /// (GV100 class 0xC3B5) can report Done without copying: channel 0 then held a header
+    /// without the image size and FECS rejected it (the 0x600dc0de check at +0xfc), so
+    /// GPCCS never loaded and SET_OBJECT stalled in PBDMA0. Maxwell copies over PRAMIN.
+    fn golden_ctx_copy(
+        &mut self,
+        vram: u64,
+        main_sz: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> ScrubCeOutcome {
+        if self.arch_mode.is_maxwell() {
+            // 29af: the golden image FECS saved lives behind GOLDEN_CTX_VA in the golden
+            // page tables (where the 0x4747_07xx header notes read it), not necessarily at
+            // gr_ctx_vram. Resolve it the same way and copy from there.
+            let golden_phys = self.golden_ctx_phys().unwrap_or(0);
+            self.note_bringup(0x4747_0e8c, self.gr_ctx_vram as u32);
+            self.note_bringup(0x4747_0e8d, golden_phys as u32);
+            self.note_bringup(0x4747_0e8e, (golden_phys >> 32) as u32);
+            let src = if golden_phys != 0 { golden_phys } else { self.gr_ctx_vram };
+            self.pramin_copy(vram, src, main_sz);
+            self.flush_bus();
+            self.note_bringup(0x4747_0e88, self.pramin_read32(vram + 0x4));
+            self.note_bringup(0x4747_0e89, self.pramin_read32(vram + 0xfc));
+            return ScrubCeOutcome::Done;
+        }
+        self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists)
     }
 
     /// hwtest 24 (stock mmiotrace, CUDA channel ctx header after the golden copy): stock
@@ -3564,6 +3614,14 @@ impl LiveEngine {
             let failed = self.replay_stock_golden();
             note(NOTE_GM107_REPLAY, failed.unwrap_or(0xffff_ffff));
             if failed.is_some() {
+                // 29u: which GR unit stopped (exceptions now enabled as stock does).
+                for (i, r) in [0x40_0100u64, 0x40_0108, 0x40_0700, 0x40_0118, 0x40_4000,
+                    0x40_4600, 0x40_8030, 0x40_6018, 0x40_4490, 0x40_7020, 0x40_5840,
+                    0x40_0704, 0x40_0708, 0x40_4004, 0x40_4008, 0x40_400c, 0x40_0200,
+                    0x40_0204, 0x40_0208, 0x40_0710, 0x40_0714, 0x40_0718].iter().enumerate()
+                {
+                    note(0x4747_0e70 + i as u32, self.rd32(*r));
+                }
                 return false;
             }
         } else {
