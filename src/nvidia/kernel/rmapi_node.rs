@@ -905,7 +905,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         } else {
             16 * 1024 * 1024 * 1024
         };
-        let reserved = (total_vram / 8).min(512 * 1024 * 1024);
+        let reserved = crate::rmapi_engine::legacy_engine_reserve(total_vram);
         let user_top = total_vram.saturating_sub(reserved);
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;

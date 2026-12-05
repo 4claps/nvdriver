@@ -156,6 +156,15 @@ pub fn gm107_netlist_ref() -> Option<&'static [u8]> {
     }
 }
 
+/// The top of a legacy (GM10x) die kept from the client heap for the engine's own VRAM: the
+/// window between `total - reserve` and `total - 48 MiB` that `alloc_vram` hands out (instance
+/// blocks, rings, GR contexts, golden image, PMU, page tables). With page-table VRAM given back
+/// (`uvm_tree_free_page`) a 4-die Inkling 2 Mini run peaks near 50 MiB of it, so 256 MiB leaves
+/// ~4x headroom; it was 512 MiB (stock 580.196 keeps 71 MiB).
+pub(crate) fn legacy_engine_reserve(total: u64) -> u64 {
+    (total / 8).min(256 * 1024 * 1024)
+}
+
 /// A block of the engine's VRAM window that was handed back: free when `root` is 0, held
 /// while a bound channel may still walk page directory `root`; `bytes == 0` is an empty slot.
 #[derive(Clone, Copy)]
@@ -3529,7 +3538,7 @@ impl LiveEngine {
         } else {
             16 * 1024 * 1024 * 1024
         };
-        let reserved = (total / 8).min(512 * 1024 * 1024);
+        let reserved = legacy_engine_reserve(total);
         self.vram_floor = total.saturating_sub(reserved);
         self.vram_cursor = total.saturating_sub(48 * 1024 * 1024);
         self.reset_mig_and_pmu_defaults(true);
