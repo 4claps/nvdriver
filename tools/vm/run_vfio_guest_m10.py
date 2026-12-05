@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -364,23 +365,41 @@ def main() -> int:
     # root QEMU survived (hwtest 29cn): record its pid and stop it explicitly.
     qemu_pidfile = f"/tmp/nv-rs-qemu-{os.getpid()}.pid"
     qemu_cmd += ["-pidfile", qemu_pidfile]
-    t0 = time.monotonic()
-    timed_out = False
-    try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
-        out = proc.stdout + proc.stderr
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
+    def stop_qemu() -> None:
         sh(f"sudo -n kill $(sudo -n cat {qemu_pidfile})", check=False)
         for _ in range(60):
             if sh(f"sudo -n kill -0 $(sudo -n cat {qemu_pidfile}) 2>/dev/null", check=False).returncode != 0:
-                break
+                return
             time.sleep(1)
-        else:
-            sh(f"sudo -n kill -9 $(sudo -n cat {qemu_pidfile})", check=False)
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
-        rc = None
+        sh(f"sudo -n kill -9 $(sudo -n cat {qemu_pidfile})", check=False)
+
+    # Stream the console so a guest that reports a hung warm step (stock oops; it often
+    # cannot power itself off) is stopped at once instead of at the full timeout.
+    t0 = time.monotonic()
+    timed_out = False
+    lines: list[str] = []
+    proc = subprocess.Popen(qemu_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace")
+    def reader() -> None:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            lines.append(line)
+            if "NV_RS_VFIO_WARM_HUNG" in line:
+                threading.Thread(target=lambda: (time.sleep(5), stop_qemu()), daemon=True).start()
+    rt = threading.Thread(target=reader, daemon=True)
+    rt.start()
+    try:
+        proc.wait(timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        stop_qemu()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    rt.join(timeout=10)
+    out = "".join(lines)
+    rc = None if timed_out else proc.returncode
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
 
     log_out.write_text(out)
