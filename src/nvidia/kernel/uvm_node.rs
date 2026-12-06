@@ -40,7 +40,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
 }
 
-const MAX_RANGES: usize = 4096;
+const MAX_RANGES: usize = 16384; // 4096 ran out with GM10x peer access on 4 dies: each allocation takes a range on every die
 const MAX_CHANNELS: usize = 1024;
 const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
 const PAGE_4K: u64 = mmu_v2::PAGE_4K;
