@@ -66,7 +66,7 @@ def pass_once(args, state):
     for die in discover(args.sysfs_root):
         d = dev_dir(args.sysfs_root, die)
         st = state.setdefault(die, {"strikes": 0, "waiting": False,
-                                    "gone_logged": False})
+                                    "gone_logged": False, "changed": -1e9})
         try:
             n = read_first_int(os.path.join(d, "gm107_gpc_n"))
         except (OSError, ValueError, IndexError):
@@ -97,6 +97,8 @@ def pass_once(args, state):
             new, reason = args.target_n, "over target"
         elif temp >= args.crit:
             new, reason = args.min_n, "crit"
+        elif time.monotonic() - st["changed"] < args.settle:
+            continue  # the die's temperature lags a clock change: wait for it
         elif temp >= args.hot:
             new, reason = max(args.min_n, n - args.step), "hot"
         elif temp <= args.cool and n < args.target_n:
@@ -107,6 +109,7 @@ def pass_once(args, state):
         if new == n:
             continue
         set_n(args, die, d, n, new, reason, temp, st)
+        st["changed"] = time.monotonic()
 
 
 def main():
@@ -117,7 +120,10 @@ def main():
     ap.add_argument("--crit", type=int, default=87)
     ap.add_argument("--hot", type=int, default=80)
     ap.add_argument("--cool", type=int, default=74)
-    ap.add_argument("--step", type=int, default=2)
+    ap.add_argument("--step", type=int, default=1)
+    ap.add_argument("--settle", type=float, default=8.0, metavar="SECONDS",
+                    help="after a change, wait this long before the next hot/cool step "
+                         "(crit acts at once)")
     ap.add_argument("--target-n", type=int, default=45)
     ap.add_argument("--min-n", type=int, default=30)
     ap.add_argument("--dry-run", action="store_true",
