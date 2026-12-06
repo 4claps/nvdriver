@@ -1,0 +1,12 @@
+[Unit]
+Description=NVIDIA RS Tesla M10 GPC clock governor
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/nvrs_thermald.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

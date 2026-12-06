@@ -1,0 +1,11 @@
+[Unit]
+Description=NVIDIA RS Tesla M10 exporter for node_exporter textfile collector
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/nvrs_smi.py --prom /var/lib/prometheus/node-exporter/nvrs.prom -l 5
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
