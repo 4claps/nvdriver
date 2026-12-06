@@ -75,8 +75,9 @@ def pass_once(args, state):
                 st["gone_logged"] = True
             continue
         st["gone_logged"] = False
-        if n < 20:
-            # Die not in its working clock state yet; driver would EBUSY.
+        if n < args.min_n:
+            # Die not started yet: boot clocks are N 19-21 until its first job raises it
+            # to N 37, and this governor never sets anything below min-n itself.
             if not st["waiting"]:
                 print(f"die {short(die)} waiting for first job", flush=True)
                 st["waiting"] = True

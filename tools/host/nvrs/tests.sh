@@ -87,6 +87,7 @@ therm_case "case3b temp 86 N 45 -> 44 (hot -1)"            "86 x" "45 cfg=1" "44
 therm_case "case3c temp 90 N 45 -> 30 (crit -> min-n)"     "90 x" "45 cfg=1" "30"
 therm_case "case3d temp 80 N 44 -> 44 (hold)"              "80 x" "44 cfg=1" "44"
 therm_case "case3e N 19 -> unchanged (die not started)"    "60 x" "19 cfg=1" "19"
+therm_case "case3e2 N 21 boot clock -> unchanged"          "60 x" "21 cfg=1" "21"
 
 # 3h: settle. Hot for 1.5 s at a 0.1 s interval with --settle 8 -> one step only (45 -> 44);
 #     with --settle 0 it keeps stepping down to min-n.
