@@ -31,6 +31,10 @@ pub const ATTACH_ALL_PROBED: u32 = 0xffff;
 pub const FORCE_P2P_DEFAULT: u32 = 0x11;
 /// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
+/// Opt-in bit in `force_p2p` (`0x1011`): report PCIe P2P on GM10x (Tesla M10) dies, which stock and
+/// the default report as GPU_NOT_SUPPORTED. Only for dies whose switch ports route peer traffic
+/// directly (ACS P2P redirect off) on a host with an identity IOMMU domain.
+pub const FORCE_P2P_GM10X_BIT: u32 = 0x1000;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
