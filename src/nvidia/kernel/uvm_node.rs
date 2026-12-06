@@ -1016,6 +1016,12 @@ impl Backend for KernelUvmBackend {
                 return Ok(map_peer_bar1(tree, base, bus, length, attributes));
             }
         }
+        // Maxwell (GM10x) has neither the GV100 P2P mailbox nor v2 PTEs: ensure_p2p_peer_id would write GV100
+        // register offsets into the die and the v2 peer PTE below is garbage in a v1 table (2026-12-06: a forced
+        // P2P copy then hung die 03's copy engine). Refuse until a Maxwell peer path exists.
+        if is_peer_vram && tree.maxwell {
+            return Ok(status::NOT_SUPPORTED);
+        }
         let peer_id = if is_peer_vram {
             let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
             else {
