@@ -260,7 +260,7 @@ static int nv_rs_gm107_busy_fn(void *arg)
                 nv_rs_gm107_busy[i].copy++;
         }
         mutex_unlock(&nv_rs_gm107_clk_lock);
-        usleep_range(us, us + us / 4);
+        usleep_range_state(us, us + us / 4, TASK_IDLE); /* idle: not D state, no load */
     }
     return 0;
 }
