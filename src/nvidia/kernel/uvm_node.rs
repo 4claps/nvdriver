@@ -602,6 +602,50 @@ fn map_peer_bar1(
     status::OK
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_log_gm10x_peer_map(gpu: u32, va: u64, vram: u64, len: u64, mapped: u64);
+}
+
+/// GM10x peer VRAM through the owner's BAR1 physical window (see `gm10x_peer_bar1`): 4 KiB v1 PTEs,
+/// system-memory aperture, uncached, pitch, at `bar1 + vram`. Pages past the window are left
+/// unmapped (an access there faults): CUDA maps every peer allocation once peer access is on,
+/// and only the first `bar1_size` bytes of the owner's VRAM can be reached.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn map_peer_bar1_v1(
+    tree: &mut SysmemPageTree,
+    base: u64,
+    bar1: u64,
+    bar1_size: u64,
+    vram: u64,
+    length: u64,
+    attributes: &MappingAttributes,
+) -> NvStatus {
+    let (p, _) =
+        mmu_v2::decode_external_attrs(attributes.mapping_type, attributes.caching_type, false);
+    let p = if matches!(p, Protection::ReadWriteAtomic) {
+        Protection::ReadWrite
+    } else {
+        p
+    };
+    let mut cur = 0u64;
+    let mut mapped = 0u64;
+    while cur < length {
+        let v = vram + cur;
+        if v + PAGE_4K <= bar1_size {
+            if !tree.map_page_4k_kind(base + cur, bar1 + v, false, p, false, mmu_v2::PTE_KIND_PITCH) {
+                return status::NO_MEMORY;
+            }
+            mapped += PAGE_4K;
+        }
+        cur += PAGE_4K;
+    }
+    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+    unsafe { nv_rs_log_gm10x_peer_map(tree.gpu_id, base, vram, length, mapped) };
+    status::OK
+}
+
 // hwtest 20: bind-path diagnostics (notes at 0x4747_0800+, see results-19).
 pub(crate) const NOTE_BIND_FFI_RAN: u32 = 0x4747_0800; // FFI bind ran (handle)
 pub(crate) const NOTE_BIND_BACKEND_RAN: u32 = 0x4747_0801; // Backend bind ran (handle)
@@ -1020,7 +1064,18 @@ impl Backend for KernelUvmBackend {
         // register offsets into the die and the v2 peer PTE below is garbage in a v1 table (2026-12-06: a forced
         // P2P copy then hung die 03's copy engine). Refuse until a Maxwell peer path exists.
         if is_peer_vram && tree.maxwell {
-            return Ok(status::NOT_SUPPORTED);
+            let Some((bar1, bar1_size)) = (unsafe { rmapi_node::gm10x_peer_bar1(mem_gpu_id) }) else {
+                return Ok(status::NOT_SUPPORTED);
+            };
+            return Ok(map_peer_bar1_v1(
+                tree,
+                base,
+                bar1,
+                bar1_size,
+                token_or_vram + offset,
+                length,
+                attributes,
+            ));
         }
         let peer_id = if is_peer_vram {
             let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })

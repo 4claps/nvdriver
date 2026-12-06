@@ -279,6 +279,15 @@ impl GpuTable {
             .map(|gpu| gpu.card.reg_address)
             .filter(|&addr| addr != 0)
     }
+    /// PCI BAR1 size of a GPU, if present and non-zero.
+    pub fn bar1_size(&self, gpu_id: u32) -> Option<u64> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .map(|gpu| gpu.card.fb_size)
+            .filter(|&size| size != 0)
+    }
     /// PCI BAR1 physical base address of a GPU, if present and non-zero.
     pub fn bar1_phys(&self, gpu_id: u32) -> Option<u64> {
         self.gpus

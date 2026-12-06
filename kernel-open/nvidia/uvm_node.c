@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
+/* GM10x BAR1 peer mappings (uvm_node.rs map_peer_bar1_v1): one rate-limited line each. */
+#include <linux/printk.h>
+#include <linux/types.h>
+void nv_rs_log_gm10x_peer_map(u32 gpu, u64 va, u64 vram, u64 len, u64 mapped);
+void nv_rs_log_gm10x_peer_map(u32 gpu, u64 va, u64 vram, u64 len, u64 mapped)
+{
+    pr_info_ratelimited("nvidia_rs: gm10x peer map gpu %#x va %#llx vram %#llx len %#llx: %#llx mapped\n",
+                        gpu, va, vram, len, mapped);
+}
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/file.h>

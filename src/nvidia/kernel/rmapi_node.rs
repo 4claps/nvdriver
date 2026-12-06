@@ -275,6 +275,25 @@ pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
     }
 }
 
+/// GM10x peer window: `owner`'s PCI BAR1 base and size, only with the `force_p2p` GM10x opt-in bit.
+/// With no RM loaded (stock unbinds before nvidia_rs takes the die) BAR1 sits in physical mode
+/// (`0x1704` bit 31 clear) and maps VRAM 1:1 from offset 0 (checked 2026-12-06 on all four dies:
+/// 6400/6400 words equal through BAR1 and PRAMIN). A peer reaches VRAM `[0, bar1_size)` there.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gm10x_peer_bar1(owner: u32) -> Option<(u64, u64)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let gpus = &(&*ptr).gpus;
+        if gpus.force_p2p & nv_rs_core::rmapi::client::FORCE_P2P_GM10X_BIT == 0 {
+            return None;
+        }
+        Some((gpus.bar1_phys(owner)?, gpus.bar1_size(owner)?))
+    }
+}
+
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
