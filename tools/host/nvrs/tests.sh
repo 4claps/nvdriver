@@ -77,25 +77,25 @@ therm_case() { # name temp gpc expected [extra args]
   local name="$1" temp="$2" gpc="$3" expected="$4"
   shift 4
   set_die "$D1" "$temp" "$gpc" "samples=1 gr=0 gr_eng=0 copy=0 period_us=2000"
-  set_die "$D2" "76 hold-die" "44 cfg=1" ""   # neutral: 74<76<80 -> hold
+  set_die "$D2" "80 hold-die" "44 cfg=1" ""   # neutral: 78<80<85 -> hold
   python3 nvrs_thermald.py --sysfs-root "$ROOT" --once "$@" >/dev/null 2>&1
   check "$name" "$expected" "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
 }
 
 therm_case "case3a temp 60 N 41 target 45 -> 42 (cool +1)" "60 x" "41 cfg=1" "42"
-therm_case "case3b temp 82 N 45 -> 44 (hot -1)"            "82 x" "45 cfg=1" "44"
+therm_case "case3b temp 86 N 45 -> 44 (hot -1)"            "86 x" "45 cfg=1" "44"
 therm_case "case3c temp 90 N 45 -> 30 (crit -> min-n)"     "90 x" "45 cfg=1" "30"
-therm_case "case3d temp 76 N 44 -> 44 (hold)"              "76 x" "44 cfg=1" "44"
+therm_case "case3d temp 80 N 44 -> 44 (hold)"              "80 x" "44 cfg=1" "44"
 therm_case "case3e N 19 -> unchanged (die not started)"    "60 x" "19 cfg=1" "19"
 
 # 3h: settle. Hot for 1.5 s at a 0.1 s interval with --settle 8 -> one step only (45 -> 44);
 #     with --settle 0 it keeps stepping down to min-n.
-set_die "$D1" "82 x" "45 cfg=1" ""
-set_die "$D2" "76 hold-die" "44 cfg=1" ""
+set_die "$D1" "86 x" "45 cfg=1" ""
+set_die "$D2" "80 hold-die" "44 cfg=1" ""
 python3 nvrs_thermald.py --sysfs-root "$ROOT" --interval 0.1 --settle 8 >/dev/null 2>&1 &
 pid=$!; sleep 1.5; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
 check "case3h hot with settle 8 -> one step (44)" "44" "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
-set_die "$D1" "82 x" "45 cfg=1" ""
+set_die "$D1" "86 x" "45 cfg=1" ""
 python3 nvrs_thermald.py --sysfs-root "$ROOT" --interval 0.1 --settle 0 >/dev/null 2>&1 &
 pid=$!; sleep 2.5; kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
 check "case3i hot with settle 0 -> min-n (30)" "30" "$(first_field "$ROOT/sys/bus/pci/devices/$D1/gm107_gpc_n")"
@@ -103,7 +103,7 @@ check "case3i hot with settle 0 -> min-n (30)" "30" "$(first_field "$ROOT/sys/bu
 # 3f: bad temp ("0 ...") three passes in a row -> fail-safe to min-n.
 #     One process with a short interval; strikes are per-process state.
 set_die "$D1" "0 raw20400=00000000" "45 cfg=1" ""
-set_die "$D2" "76 hold-die" "44 cfg=1" ""
+set_die "$D2" "80 hold-die" "44 cfg=1" ""
 python3 nvrs_thermald.py --sysfs-root "$ROOT" --interval 0.1 >/dev/null 2>&1 &
 pid=$!
 sleep 1.5

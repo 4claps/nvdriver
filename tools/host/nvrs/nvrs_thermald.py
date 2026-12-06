@@ -117,9 +117,9 @@ def main():
     ap.add_argument("--sysfs-root", default="/", metavar="DIR",
                     help="prefix for the sysfs tree (default: real /sys)")
     ap.add_argument("--interval", type=float, default=2.0, metavar="SECONDS")
-    ap.add_argument("--crit", type=int, default=87)
-    ap.add_argument("--hot", type=int, default=80)
-    ap.add_argument("--cool", type=int, default=74)
+    ap.add_argument("--crit", type=int, default=89)
+    ap.add_argument("--hot", type=int, default=85)
+    ap.add_argument("--cool", type=int, default=78)
     ap.add_argument("--step", type=int, default=1)
     ap.add_argument("--settle", type=float, default=8.0, metavar="SECONDS",
                     help="after a change, wait this long before the next hot/cool step "
