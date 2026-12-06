@@ -2,6 +2,7 @@
 /* Opt-in ownership path. A bound PCI device is not a CUDA-ready GPU. */
 #include <linux/pci.h>
 #include <linux/delay.h>
+#include <linux/kthread.h>
 #include <linux/pm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -187,6 +188,111 @@ out:
 }
 static DEVICE_ATTR_RW(gm107_gpc_n);
 
+/* gm107_busy (ro): engine busy samples, for a utilization figure (stock's nvidia-smi number
+ * comes from the PMU's counters, which this driver does not set up). One kthread reads, every
+ * gm107_busy_us (default 2000, minimum 500, 0 = paused; writable at runtime), on each die:
+ *   gr     PGRAPH_STATUS 0x400700 bit 0
+ *   gr_eng PFIFO engine status 0x2640 + 8*id bit 31 (busy; nouveau gk104 engine status), id 0
+ *   copy   the same bit for ids 4..6 (GM107 copy engines), counted if any is busy with a
+ *          context loaded
+ * Reads only. A sample whose GR words are all-ones or 0xbadXXXXX (die gone, PRI error) is
+ * skipped; ids 6 and 7 read 0xbad00200 on GM107 (no such engine) and are never busy.
+ * Measured 2026-12-06 on a 4-die test host: fma -> gr 100%; cudaMemcpy loop -> id 4 0x90013001, copy ~80%.
+ * The output ends with the last raw words: 0x400700, then 0x2640 + 8*id for id 0..7.
+ * Counters are cumulative since the die was added: utilization = delta(x) / delta(samples). */
+static unsigned int gm107_busy_us = 2000;
+module_param(gm107_busy_us, uint, 0644);
+MODULE_PARM_DESC(gm107_busy_us, "GM107 busy sampling period in microseconds, 0 = off");
+static struct {
+    u64 samples, gr, gr_eng, copy;
+    u32 last[9];
+} nv_rs_gm107_busy[NV_RS_GM107_CLK_SLOTS];
+static DEFINE_MUTEX(nv_rs_gm107_busy_task_lock);
+static struct task_struct *nv_rs_gm107_busy_task;
+
+static bool nv_rs_gm107_word_bad(u32 v)
+{
+    return v == U32_MAX || (v & 0xfff00000u) == 0xbad00000u;
+}
+/* Busy bit 31 with a loaded context (ctx status bits 15:13 non-zero). Before a die's first job
+ * engine 6 reads 0x80000000 (busy, no context) and would count as busy forever. */
+static bool nv_rs_gm107_eng_busy(u32 v)
+{
+    return (v & 0x80000000u) && ((v >> 13) & 7);
+}
+static int nv_rs_gm107_busy_fn(void *arg)
+{
+    (void)arg;
+    while (!kthread_should_stop()) {
+        unsigned int us = READ_ONCE(gm107_busy_us);
+        int i;
+        if (!us) {
+            msleep_interruptible(200);
+            continue;
+        }
+        if (us < 500)
+            us = 500;
+        mutex_lock(&nv_rs_gm107_clk_lock);
+        for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++) {
+            struct nv_rs_pci *p = nv_rs_gm107_clk_slots[i].lease;
+            u32 g, e[8];
+            bool cbusy = false;
+            int k;
+            if (!nv_rs_gm107_clk_slots[i].pdev || !p)
+                continue;
+            g = nv_rs_gm107_rd(p, 0x400700);
+            for (k = 0; k < 8; k++)
+                e[k] = nv_rs_gm107_rd(p, 0x2640 + 8 * k);
+            if (nv_rs_gm107_word_bad(g) || nv_rs_gm107_word_bad(e[0]))
+                continue;
+            for (k = 4; k < 7; k++)
+                if (!nv_rs_gm107_word_bad(e[k]) && nv_rs_gm107_eng_busy(e[k]))
+                    cbusy = true;
+            nv_rs_gm107_busy[i].samples++;
+            nv_rs_gm107_busy[i].last[0] = g;
+            for (k = 0; k < 8; k++)
+                nv_rs_gm107_busy[i].last[1 + k] = e[k];
+            if (g & 1)
+                nv_rs_gm107_busy[i].gr++;
+            if (e[0] & 0x80000000u)
+                nv_rs_gm107_busy[i].gr_eng++;
+            if (cbusy)
+                nv_rs_gm107_busy[i].copy++;
+        }
+        mutex_unlock(&nv_rs_gm107_clk_lock);
+        usleep_range(us, us + us / 4);
+    }
+    return 0;
+}
+static ssize_t gm107_busy_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    u64 n = 0, g = 0, e = 0, c = 0;
+    u32 l[9] = {0};
+    int i, k;
+    bool found = false;
+    (void)attr;
+    mutex_lock(&nv_rs_gm107_clk_lock);
+    for (i = 0; i < NV_RS_GM107_CLK_SLOTS; i++) {
+        if (nv_rs_gm107_clk_slots[i].pdev == to_pci_dev(dev)) {
+            n = nv_rs_gm107_busy[i].samples;
+            g = nv_rs_gm107_busy[i].gr;
+            e = nv_rs_gm107_busy[i].gr_eng;
+            c = nv_rs_gm107_busy[i].copy;
+            for (k = 0; k < 9; k++)
+                l[k] = nv_rs_gm107_busy[i].last[k];
+            found = true;
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_gm107_clk_lock);
+    if (!found)
+        return -ENODEV;
+    return sysfs_emit(buf, "samples=%llu gr=%llu gr_eng=%llu copy=%llu period_us=%u raw400700=%08x raw2640=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
+                      n, g, e, c, gm107_busy_us, l[0], l[1], l[2], l[3], l[4], l[5], l[6],
+                      l[7], l[8]);
+}
+static DEVICE_ATTR_RO(gm107_busy);
+
 static void nv_rs_gm107_clk_add(struct pci_dev *pdev, struct nv_rs_pci *lease, u32 boot0)
 {
     int i;
@@ -197,6 +303,10 @@ static void nv_rs_gm107_clk_add(struct pci_dev *pdev, struct nv_rs_pci *lease, u
         if (!nv_rs_gm107_clk_slots[i].pdev) {
             nv_rs_gm107_clk_slots[i].pdev = pdev;
             nv_rs_gm107_clk_slots[i].lease = lease;
+            nv_rs_gm107_busy[i].samples = 0;
+            nv_rs_gm107_busy[i].gr = 0;
+            nv_rs_gm107_busy[i].gr_eng = 0;
+            nv_rs_gm107_busy[i].copy = 0;
             break;
         }
     }
@@ -206,13 +316,27 @@ static void nv_rs_gm107_clk_add(struct pci_dev *pdev, struct nv_rs_pci *lease, u
         return;
     }
     if (device_create_file(&pdev->dev, &dev_attr_gm107_temp) ||
-        device_create_file(&pdev->dev, &dev_attr_gm107_gpc_n))
+        device_create_file(&pdev->dev, &dev_attr_gm107_gpc_n) ||
+        device_create_file(&pdev->dev, &dev_attr_gm107_busy))
         dev_warn(&pdev->dev, "gm107 clock/temperature sysfs files not created\n");
+    {
+        mutex_lock(&nv_rs_gm107_busy_task_lock);
+        if (!nv_rs_gm107_busy_task) {
+            struct task_struct *t = kthread_run(nv_rs_gm107_busy_fn, NULL, "nvrs_gm107_busy");
+            if (IS_ERR(t))
+                dev_warn(&pdev->dev, "gm107 busy sampler not started\n");
+            else
+                nv_rs_gm107_busy_task = t;
+        }
+        mutex_unlock(&nv_rs_gm107_busy_task_lock);
+    }
 }
 static void nv_rs_gm107_clk_remove(struct pci_dev *pdev)
 {
     struct nv_rs_pci *lease = NULL;
     int i;
+    bool any = false;
+    device_remove_file(&pdev->dev, &dev_attr_gm107_busy);
     device_remove_file(&pdev->dev, &dev_attr_gm107_gpc_n);
     device_remove_file(&pdev->dev, &dev_attr_gm107_temp);
     mutex_lock(&nv_rs_gm107_clk_lock);
@@ -222,10 +346,21 @@ static void nv_rs_gm107_clk_remove(struct pci_dev *pdev)
             nv_rs_gm107_clk_slots[i].pdev = NULL;
             nv_rs_gm107_clk_slots[i].lease = NULL;
         }
+        if (nv_rs_gm107_clk_slots[i].pdev)
+            any = true;
     }
     mutex_unlock(&nv_rs_gm107_clk_lock);
     if (lease)
         nv_rs_pci_put(lease);
+    if (!any) {
+        /* kthread_stop outside nv_rs_gm107_clk_lock: the sampler takes that lock. */
+        mutex_lock(&nv_rs_gm107_busy_task_lock);
+        if (nv_rs_gm107_busy_task) {
+            kthread_stop(nv_rs_gm107_busy_task);
+            nv_rs_gm107_busy_task = NULL;
+        }
+        mutex_unlock(&nv_rs_gm107_busy_task_lock);
+    }
 }
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
