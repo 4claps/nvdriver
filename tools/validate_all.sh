@@ -35,6 +35,17 @@ step() {
         return 1
     fi
 }
+skip77_step() {
+    local n=$1 c
+    shift
+    "$@" >"$LOGS/$n.log" 2>&1
+    c=$?
+    case $c in
+        0) echo "PASS $n" ;;
+        77) echo "SKIP $n (see $LOGS/$n.log)" ;;
+        *) echo "FAIL $n (see $LOGS/$n.log)"; rc=1 ;;
+    esac
+}
 optional_step() {
     local n=$1
     shift
@@ -60,17 +71,32 @@ step dev_health_module_state python3 tests/offline/test_dev_health_module_state.
 step generation_integration env NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
 step test_uninstall_unbind_order python3 tests/offline/test_uninstall_unbind_order.py
 step board_reference python3 tests/offline/test_board_reference.py
+step hda_audio_probe python3 tests/offline/test_hda_audio_probe.py
 step gsp_firmware_store python3 tests/offline/test_gsp_firmware_store.py
 step startup_provenance python3 tests/offline/test_startup_provenance.py
 step test_bind_dev_nodes python3 tests/offline/test_dev_loop_and_fw_extractor.py TestBindDevNodesArguments
 step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/gsp_image.rs
+step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py
+step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
+skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL
+step gpu_load_gate python3 tests/vm/test_gpu_load_gate.py
 step test_selected_device_aliases python3 tests/offline/test_dev_loop_and_fw_extractor.py TestSelectedDeviceAliases
 step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
+step test_capture_verdict_tools python3 tests/offline/test_capture_hello_and_verdict_tools.py
+step desktop_output_route python3 tests/vm/test_desktop_output_route.py
+step connector_edid python3 tests/vm/test_connector_edid.py
+step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
+step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
+step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
+step desktop_crc python3 tests/vm/test_desktop_crc.py
+step desktop_gl_probe_gate python3 tests/offline/test_verify_desktop_gl_probe.py
+step desktop_acceptance_script python3 tests/offline/test_verify_desktop_acceptance.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 optional_step test_native_compute sh tools/test_native_compute.sh
 step test_kernel_unit sh tools/test_kernel_unit.sh
+step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
@@ -84,6 +110,7 @@ step qualification_cargo python3 tests/offline/test_qualification_cargo.py
 step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
+step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
@@ -106,8 +133,16 @@ else
     step guest_iommu python3 tools/vm/run_guest.py --iommu
 fi
 step result_gate python3 tests/vm/test_result_gate.py
+step run_guest_report python3 tests/vm/test_run_guest_report.py
+step git_isolation python3 tests/offline/test_git_isolation.py
+step guest_poweroff_marker python3 tests/offline/test_guest_poweroff_marker.py
 # A fresh tree needs the compat32 probe before the live control test can run.
-if [ "$SKIP_LIVE" = "1" ]; then
+# Never load the module after an earlier validation step failed: the repeated
+# checks in this invocation are authoritative even when a prior offline run
+# passed.
+if [ "$rc" -ne 0 ]; then
+    skip_step live "an earlier validation step failed"
+elif [ "$SKIP_LIVE" = "1" ]; then
     skip_step live "--offline / NV_RS_SKIP_LIVE=1"
 elif [ ! -x target/compat32-rust-driver ] && ! step compat32_build python3 tools/build_compat32_probe.py \
         --node /dev/nvidia-rsctl --out target/compat32-rust-driver; then

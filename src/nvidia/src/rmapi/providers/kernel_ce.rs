@@ -302,6 +302,49 @@ impl CeMapping {
     pub const fn grce_shared(&self, lce: usize) -> bool {
         lce < GRCE_COUNT && (self.grce[lce] & GRCE_SHARED) != 0
     }
+
+    /// Returns the bitmask of physical copy engines (PCE `0..9`) backing logical copy engine
+    /// `lce`, following GRCE sharing when `lce < GRCE_COUNT` and `GRCE_SHARED` is set.
+    pub fn pce_mask_for_lce(&self, lce: usize) -> u32 {
+        if lce >= LCE_COUNT {
+            return 0;
+        }
+        let target = if self.grce_shared(lce) {
+            (self.grce[lce] & 0xf) as usize
+        } else {
+            lce
+        };
+        if target >= LCE_COUNT {
+            return 0;
+        }
+        let mut mask = 0u32;
+        let mut pce = 0usize;
+        while pce < PCE_COUNT {
+            if (self.pce2lce[pce] & 0xf) as usize == target {
+                mask |= 1u32 << pce;
+            }
+            pce += 1;
+        }
+        mask
+    }
+
+    /// Returns `true` when `lce` shares its physical PCE(s) with another LCE via `GRCE_CONFIG`.
+    pub fn is_lce_shared(&self, lce: usize) -> bool {
+        if lce >= LCE_COUNT {
+            return false;
+        }
+        if self.grce_shared(lce) {
+            return true;
+        }
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            if g != lce && self.grce_shared(g) && (self.grce[g] & 0xf) as usize == lce {
+                return true;
+            }
+            g += 1;
+        }
+        false
+    }
 }
 
 /// The class database after KernelCE StateLoad.

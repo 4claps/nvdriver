@@ -1,0 +1,38 @@
+The 470 driver's class discovery
+
+module: /tmp/opencode/kepler-470/nvidia.ko
+  size:   42732736
+
+=== the discovery loop ===
+  loop: _nv023521rm @ 0x4a150, 207 bytes
+  the global class table is at +0x890, 8 bytes per entry
+  the loop runs to index 0x20 (32 slots); that value is also the not-found sentinel
+  the device's capability mask is at +0xcf4
+  the selected class index is stored at +0xd04
+  the not-found error code is 0xe3bb2f1
+
+=== the per-chip data initialiser ===
+  _nv035230rm @ 0x6d0f90, 1507 bytes
+  writes the 8-byte constant 0x101010101010101 (eight bytes of 0x01)
+  at +0xd04, the same field the loop writes
+
+=== the helper that ties the index to the class table ===
+  helper: _nv023587rm @ 0x48e60, 170 bytes
+  reads the selected index from +0xd04
+  accepts index <= 0x1f
+  selects the class table at +0x890 with an eight-byte stride
+
+=== the branch Kepler's scheduler bodies take ===
+  fifoChannelSetInterleaveLevel_GK104 and
+  fifoCommitEngineContext_GK104 read a field at +0xd04 of their
+  first argument -- the device object -- and compare it with
+  0x20 before acting.
+
+  The object identity is now established.  _nv023587rm is
+  called by the commit path with that device argument; it reads
+  the same +0xd04 field and uses it as the index into the same
+  global class table at +0x890.  The discovery loop writes that
+  field on the device object it selected.  The comparison with
+  0x20 is therefore the not-found sentinel test, not an
+  architecture comparison and not an accidental offset match.
+

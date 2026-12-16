@@ -1,0 +1,49 @@
+{
+  "schema": "nvdriver.maxwell_mmu_v1_regression_fixture.v1",
+  "provenance": {
+    "kind": "pinned-regression",
+    "base_commit": "ac1dd0bbb00263890f507cda1f340e8ddedc342b",
+    "source_of_truth": "src/nvidia/src/uvm/mmu_v1.rs (exact Maxwell MMU v1 encoders)",
+    "upstream_references": [
+      "nvidia-uvm/uvm_maxwell_mmu.c (NVIDIA 580.178.04)",
+      "hwref/maxwell/gm107/dev_mmu.h (NVIDIA 580.178.04)"
+    ],
+    "note": "Not a C-compiled oracle: 580.178.04 UVM source was unavailable on the generating host. Values pin the in-tree exact implementation to prevent accidental regression."
+  },
+  "geometry": {
+    "page_4k": 4096,
+    "page_64k": 65536,
+    "page_128k": 131072,
+    "num_va_bits": 40,
+    "index_bits": [
+      {"big_128k": false, "depth": 0, "page_size": 0, "bits": 14, "meaning": "GM20x 64k-big PDE"},
+      {"big_128k": true,  "depth": 0, "page_size": 0, "bits": 13, "meaning": "GM10x 128k-big PDE"},
+      {"big_128k": false, "depth": 1, "page_size": 4096, "bits": 14, "meaning": "GM20x 4k PTE"},
+      {"big_128k": false, "depth": 1, "page_size": 65536, "bits": 10, "meaning": "GM20x 64k PTE"},
+      {"big_128k": true,  "depth": 1, "page_size": 4096, "bits": 15, "meaning": "GM10x 4k PTE"},
+      {"big_128k": true,  "depth": 1, "page_size": 131072, "bits": 10, "meaning": "GM10x 128k PTE"}
+    ]
+  },
+  "pde_cases": [
+    {"name":"big_vid_small_sys","big":{"phys":"0x000000007ffe0000","is_video":true},"small":{"phys":"0x0000000100001000","is_video":false},"expected":"0x0100001e007ffe01"},
+    {"name":"big_sys_small_vid","big":{"phys":"0x0000000100002000","is_video":false},"small":{"phys":"0x0000000000abc000","is_video":true},"expected":"0x0000abcd01000022"},
+    {"name":"big_only_vid","big":{"phys":"0x0000000012345000","is_video":true},"small":null,"expected":"0x0000000800123451"},
+    {"name":"small_only_sys","big":null,"small":{"phys":"0x0000000234567000","is_video":false},"expected":"0x0234567600000000"},
+    {"name":"empty","big":null,"small":null,"expected":"0x0000000000000000"}
+  ],
+  "pte_cases": [
+    {"name":"sys_coh_rw_atomic_uncached","aperture":"SystemCoherent","peer_id":0,"phys":"0x0000000123456000","prot":"ReadWriteAtomic","cached":false,"expected":"0x0000000501234561"},
+    {"name":"vid_ro_cached","aperture":"Video","peer_id":0,"phys":"0x000000007fdf0000","prot":"ReadOnly","cached":true,"expected":"0x80000000007fdf05"},
+    {"name":"peer3_rw_cached","aperture":"Peer","peer_id":3,"phys":"0x0000000080001000","prot":"ReadWrite","cached":true,"expected":"0x0000000260800011"},
+    {"name":"vid_rw_uncached","aperture":"Video","peer_id":0,"phys":"0x00000000abcde000","prot":"ReadWrite","cached":false,"expected":"0x0000000100abcde1"},
+    {"name":"sys_coh_ro_cached","aperture":"SystemCoherent","peer_id":0,"phys":"0x0000000200000000","prot":"ReadOnly","cached":true,"expected":"0x8000000402000005"},
+    {"name":"peer0_rw_atomic_uncached","aperture":"Peer","peer_id":0,"phys":"0x0000000010000000","prot":"ReadWriteAtomic","cached":false,"expected":"0x0000000300100001"}
+  ],
+  "special_cases": {
+    "sked_reflected_pte": "0x00000ca000000001",
+    "unmapped_pte_4k": "0x0000000000000000",
+    "unmapped_pte_64k": "0x0000000000000002",
+    "unmapped_pte_128k": "0x0000000000000002",
+    "poisoned_pte": "0x800000011bad0007"
+  }
+}

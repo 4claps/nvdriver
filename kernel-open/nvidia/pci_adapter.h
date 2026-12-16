@@ -13,6 +13,8 @@ struct nv_rs_pci;
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);
 /* Linux resource index of GPU BAR0 (0), BAR1 (1) or BAR3 (2); see pci_adapter.c. */
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar);
+/* enable_resizable_bar: whether probe resizes BAR1 (false in builds without the ReBAR path). */
+bool nv_rs_pci_resizable_bar_enabled(void);
 bool nv_rs_pci_get(struct nv_rs_pci *pci);
 void nv_rs_pci_put(struct nv_rs_pci *pci);
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci);
@@ -20,7 +22,9 @@ void *nv_rs_pci_pdev(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci);
 /* Internal mapping metadata only. Caller retains the PCI lease throughout use;
- * mapped is this driver's kernel mapping, never a userspace-visible address. */
+ * mapped is this driver's kernel mapping, never a userspace-visible address.
+ * Refuses missing mappings or current geometry that differs from the geometry
+ * retained at mapping creation. Error paths leave the outputs unchanged. */
 int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes);
 /* Caller quiesces engines/IRQs first; leases retain OS resources until drained. */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);

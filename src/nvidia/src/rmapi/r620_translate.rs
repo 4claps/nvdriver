@@ -32,8 +32,11 @@ pub const CMD_GPU_GET_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_GET_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_QUERY_ECC_STATUS: u32 = 0x2080_012f;
 pub const CMD_GPU_GET_SKYLINE_INFO: u32 = 0x2080_019f;
+pub const CMD_GPU_GET_FABRIC_PROBE_INFO: u32 = 0x2080_01a3;
 pub const CMD_GR_GET_GLOBAL_SM_ORDER: u32 = 0x2080_121b;
+pub const CMD_FB_GET_REMAPPED_BANKS: u32 = 0x2080_1361;
 pub const CMD_NVLINK_GET_STATUS: u32 = 0x2080_3002;
+pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
 pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
@@ -128,10 +131,20 @@ const PWR_POLICY_ENTRY_620: usize = 260;
 const PWR_POLICY_REL_COUNT_580: usize = 32;
 const PWR_POLICY_REL_ENTRY_SIZE: usize = 36;
 
+/// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS`: 56 B in 580, 320 B in 615/620/621.
+pub const SIZE_580_GPU_FABRIC_PROBE_INFO: usize = 56;
+pub const SIZE_620_GPU_FABRIC_PROBE_INFO: usize = 320;
+/// `NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS`: 16 B (`NOT_SUPPORTED`) in 580, 8,208 B in 620.
+pub const SIZE_620_FB_REMAPPED_BANKS: usize = 8_208;
+/// `NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS` (`ctrl2080nvlink.h:3239-3249` vs `2754-2765`):
+/// identical first 39 bytes (`ibGuid`..`lanesPerLink`/`linksPerSpigot`), +1 trailing `NvU8 flags`.
+pub const SIZE_580_NVLINK_PLATFORM_INFO: usize = 39;
+pub const SIZE_620_NVLINK_PLATFORM_INFO: usize = 40;
+
 /// Returns `true` when an R595/R620 userspace caller passes an oversized control
 /// parameter block that has no R580 translation and would otherwise fail with `0x1f`.
-pub fn is_unsupported_r620_control_on_580(_cmd: u32, _caller_size: usize) -> bool {
-    false
+pub fn is_unsupported_r620_control_on_580(cmd: u32, caller_size: usize) -> bool {
+    cmd == CMD_FB_GET_REMAPPED_BANKS && caller_size == SIZE_620_FB_REMAPPED_BANKS
 }
 
 pub const SIZE_580_NVLINK_STATUS: usize = 13_344;
@@ -282,6 +295,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_GR_GET_GLOBAL_SM_ORDER, SIZE_620_GLOBAL_SM_ORDER) => Some(SIZE_580_GLOBAL_SM_ORDER),
         (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS | SIZE_595_NVLINK_STATUS) => {
             Some(SIZE_580_NVLINK_STATUS)
+        }
+        (CMD_NVLINK_GET_PLATFORM_INFO, SIZE_620_NVLINK_PLATFORM_INFO) => {
+            Some(SIZE_580_NVLINK_PLATFORM_INFO)
         }
         (CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO) => Some(SIZE_580_FAN_COOLER_INFO),
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
@@ -435,6 +451,13 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // Output-only control.
             Ok(())
         }
+        CMD_NVLINK_GET_PLATFORM_INFO
+            if r620_in.len() == SIZE_620_NVLINK_PLATFORM_INFO
+                && v580_out.len() == SIZE_580_NVLINK_PLATFORM_INFO =>
+        {
+            copy(v580_out, &r620_in[..SIZE_580_NVLINK_PLATFORM_INFO]);
+            Ok(())
+        }
         CMD_BINARY_API_108
             if r620_in.len() == SIZE_620_BINAPI_108 && v580_out.len() == SIZE_580_BINAPI_108 =>
         {
@@ -478,6 +501,15 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                     [DP_GET_CAPS_DSC_OFF_620..DP_GET_CAPS_DSC_OFF_620 + DP_GET_CAPS_DSC_BYTES],
                 &v580_in[DP_GET_CAPS_DSC_OFF_580..DP_GET_CAPS_DSC_OFF_580 + DP_GET_CAPS_DSC_BYTES],
             );
+            Ok(())
+        }
+        CMD_NVLINK_GET_PLATFORM_INFO
+            if v580_in.len() == SIZE_580_NVLINK_PLATFORM_INFO
+                && r620_out.len() == SIZE_620_NVLINK_PLATFORM_INFO =>
+        {
+            copy(&mut r620_out[..SIZE_580_NVLINK_PLATFORM_INFO], v580_in);
+            // Trailing `flags` byte (+39) was added in R620; clear it.
+            zero(&mut r620_out[SIZE_580_NVLINK_PLATFORM_INFO..SIZE_620_NVLINK_PLATFORM_INFO]);
             Ok(())
         }
         CMD_GPU_GET_NAME_STRING
@@ -730,12 +762,15 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         CMD_BINARY_API_108
             if v580_in.len() == SIZE_580_BINAPI_108 && r620_out.len() == SIZE_620_BINAPI_108 =>
         {
-            if !all_zero(v580_in) {
+            if !all_zero(&v580_in[4..]) {
                 // Non-empty license table layout in R620 is not open-header verified; refuse
                 // cleanly rather than corrupting unknown fields.
                 return Err(status::NOT_SUPPORTED.0);
             }
+            // Preserve the 4-byte leading header (bIsVgpu on Open-IOV/vGPU guests) while
+            // keeping the empty licensable-feature table zeroed.
             zero(r620_out);
+            copy(&mut r620_out[..4], &v580_in[..4]);
             Ok(())
         }
         _ => Err(status::INVALID_ARGUMENT.0),
@@ -1431,6 +1466,24 @@ mod tests {
     }
 
     #[test]
+    fn binapi_108_preserves_vgpu_header_with_zero_license_table() {
+        let mut r620 = vec![0xffu8; SIZE_620_BINAPI_108];
+        let mut v580 = vec![0u8; SIZE_580_BINAPI_108];
+        // Leading 4-byte vGPU/GRID header (bIsVgpu = 1) with an empty license table.
+        wr32(&mut v580, 0, 1);
+        decode_single_reply(CMD_BINARY_API_108, &v580, &mut r620).unwrap();
+        assert_eq!(idx::u32(&r620, 0), 1);
+        assert!(r620[4..].iter().all(|&b| b == 0));
+
+        // Any non-zero byte past the 4-byte header is still refused cleanly.
+        v580[4] = 1;
+        assert_eq!(
+            decode_single_reply(CMD_BINARY_API_108, &v580, &mut r620),
+            Err(status::NOT_SUPPORTED.0)
+        );
+    }
+
+    #[test]
     fn gpu_info_v2_splits_73_entries_and_answers_r620_only_indices() {
         let mut r620 = vec![0u8; SIZE_620_GPU_GET_INFO_V2];
         wr32(&mut r620, 0, 73);
@@ -1694,5 +1747,39 @@ mod tests {
         assert_eq!(rd32(&r620, 0xd3f0), 1);
         assert_eq!(rd32(&r620, 0xd410), 0x7abf);
         assert_eq!(rd32(&r620, 0xd430), 0x301f);
+    }
+
+    #[test]
+    fn nvlink_platform_info_and_remapped_banks_r620_compat() {
+        // 0x2080_3083: 40 B (620) <-> 39 B (580), identical prefix + trailing zeroed `flags`.
+        assert_eq!(
+            target_580_size(CMD_NVLINK_GET_PLATFORM_INFO, SIZE_620_NVLINK_PLATFORM_INFO),
+            Some(SIZE_580_NVLINK_PLATFORM_INFO)
+        );
+        assert_eq!(
+            target_580_size(CMD_NVLINK_GET_PLATFORM_INFO, SIZE_580_NVLINK_PLATFORM_INFO),
+            None
+        );
+        let mut r620_req = vec![0u8; SIZE_620_NVLINK_PLATFORM_INFO];
+        r620_req[39] = 0x5a;
+        let mut v580 = vec![0u8; SIZE_580_NVLINK_PLATFORM_INFO];
+        encode_single_req(CMD_NVLINK_GET_PLATFORM_INFO, &r620_req, &mut v580).unwrap();
+        for (i, b) in v580.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        let mut r620_out = vec![0xffu8; SIZE_620_NVLINK_PLATFORM_INFO];
+        decode_single_reply(CMD_NVLINK_GET_PLATFORM_INFO, &v580, &mut r620_out).unwrap();
+        assert_eq!(&r620_out[..39], &v580[..39]);
+        assert_eq!(r620_out[39], 0);
+
+        // 0x2080_1361 (8,208 B) is reported unsupported (0x56) rather than invalid argument on 580.
+        assert!(is_unsupported_r620_control_on_580(
+            CMD_FB_GET_REMAPPED_BANKS,
+            SIZE_620_FB_REMAPPED_BANKS
+        ));
+        assert!(!is_unsupported_r620_control_on_580(
+            CMD_FB_GET_REMAPPED_BANKS,
+            16
+        ));
     }
 }

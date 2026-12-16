@@ -17,6 +17,12 @@ struct Model {
     checks: Vec<u32>,
     replies: Vec<Reply>,
     passes: u32,
+    /// When set, the next injected reply uses this sequence instead of the
+    /// last posted command's (a late reply for a cancelled request).
+    reply_sequence: Option<u8>,
+    /// Unread elements an injected reply leaves behind it in the message
+    /// queue (zeroed, so unit 0).
+    trailing: u32,
 }
 
 impl Model {
@@ -28,6 +34,8 @@ impl Model {
             checks: Vec::new(),
             replies: Vec::new(),
             passes: 0,
+            reply_sequence: None,
+            trailing: 0,
         }
     }
 
@@ -146,14 +154,18 @@ impl Io for Model {
         };
         let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
         let start = (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize;
-        let sequence = self.surface[start + 0xb];
+        let sequence = self
+            .reply_sequence
+            .take()
+            .unwrap_or(self.surface[start + 0xb]);
         self.surface[start + 0x18] = 0;
         self.surface[start + 0x19] = reply.4;
         self.surface[start + 0x24] = 0x77;
         let message = (MSGQ_OFFSET + reply.1 * MESSAGE_ELEMENT) as usize;
         self.surface[message..message + MESSAGE_ELEMENT as usize]
             .copy_from_slice(&reply_message(sequence, reply));
-        self.registers.insert(MSGQ_HEAD, (reply.1 + 1) % ELEMENTS);
+        self.registers
+            .insert(MSGQ_HEAD, (reply.1 + 1 + self.trailing) % ELEMENTS);
         Ok(true)
     }
 
@@ -671,12 +683,15 @@ fn a_failed_wait_leaves_no_pending_request() {
     assert!(!transport.last_execute_published());
 }
 
-/// Fails either the queue-head read or the doorbell write before any store occurs
-/// (matching `Io::write32`'s pre-store error contract).
+/// Fails one step of the post before any queue-head store occurs: the
+/// queue-head read, the command element copy, the bus flush or the doorbell
+/// write (matching `Io::write32`'s pre-store error contract).
 struct FailDoorbell {
     inner: Model,
     fail_head_read: bool,
     fail_head_write: bool,
+    fail_surface_write: bool,
+    fail_bus_flush: bool,
 }
 impl Io for FailDoorbell {
     type Timeout = ();
@@ -696,9 +711,15 @@ impl Io for FailDoorbell {
         self.inner.surface_read(offset, out)
     }
     fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        if self.fail_surface_write {
+            return Err(NvStatus(0x40));
+        }
         self.inner.surface_write(offset, bytes)
     }
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        if self.fail_bus_flush {
+            return Err(NvStatus(0x40));
+        }
         self.inner.bus_flush()
     }
     fn timeout_start(&mut self) -> Result<(), NvStatus> {
@@ -728,6 +749,8 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         inner: model,
         fail_head_read: true,
         fail_head_write: false,
+        fail_surface_write: false,
+        fail_bus_flush: false,
     };
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
@@ -742,6 +765,8 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         inner: model2,
         fail_head_read: false,
         fail_head_write: true,
+        fail_surface_write: false,
+        fail_bus_flush: false,
     };
     let mut request2 = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
@@ -749,4 +774,413 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         Err(NvStatus(0x40))
     );
     assert!(!transport2.last_execute_published());
+}
+
+fn command_free(transport: &Transport) -> u32 {
+    transport
+        .memory
+        .as_ref()
+        .map(CommandMemory::largest_free_bytes)
+        .unwrap_or(0)
+}
+
+fn hshub_update() -> [u8; 0x20] {
+    let mut rpc = [0u8; 0x20];
+    rpc[1] = UNIT_INIT;
+    rpc[2] = 0x09;
+    rpc
+}
+
+fn inject_reply(model: &mut Model, sequence: u8, number: u16) {
+    let tail = model.registers[&MSGQ_TAIL];
+    let at = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
+    model.surface[at..at + MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&reply_message(sequence, (1, tail, number, 0, 0, 0, 4)));
+    model.registers.insert(MSGQ_HEAD, (tail + 1) % ELEMENTS);
+}
+
+fn timed_out_transport() -> (Model, Transport, u32) {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.checks = vec![0x65];
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+    assert_eq!(transport.pending, None);
+    (model, transport, before)
+}
+
+/// `_nv052441rm` at 0xa06e6a: a 0x65 reply wait cancels the sequence
+/// (`_nv028625rm`) and returns 0x65 without marking the transport failed.
+#[test]
+fn a_reply_timeout_cancels_the_sequence_and_keeps_command_memory() {
+    let (_model, transport, before) = timed_out_transport();
+    assert!(!transport.has_failed());
+    assert!(command_free(&transport) < before);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+}
+
+/// `_nv052433rm` at 0xa07689: a reply whose sequence is phase 3 runs
+/// `_nv028653rm` then `_nv028656rm` and does not copy into the caller's
+/// buffer (the waiter already returned).
+#[test]
+fn a_late_reply_after_timeout_releases_memory_without_copying() {
+    let (mut model, mut transport, before) = timed_out_transport();
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.cancelled_offset(1), None);
+}
+
+/// `_nv052461rm` after a timeout: the next post is a new sequence, not
+/// `INVALID_STATE`. The HSHUB update (`unit=0x0f, func=9`) is the caller
+/// that #428 saw refused.
+#[test]
+fn hshub_rpc_after_a_timeout_is_not_refused() {
+    let (mut model, mut transport, _) = timed_out_transport();
+    model.passes = 0;
+    model.replies = vec![(2, 1, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert!(!transport.has_failed());
+}
+
+/// A late reply that arrives while a later RPC is waiting must retire the
+/// cancelled slot and leave the new request pending until its own reply.
+#[test]
+fn a_late_reply_during_a_later_wait_does_not_complete_the_new_request() {
+    let (mut model, mut transport, before) = timed_out_transport();
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4), (2, 2, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    rpc[4] = 0xaa;
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert_eq!(command_free(&transport), before);
+    assert_ne!(rpc[4], 0xaa);
+}
+
+/// `_nv028648rm` searches from last+1 and skips a non-free slot, so a wrap
+/// back onto a cancelled sequence does not reuse it.
+#[test]
+fn sequence_allocation_skips_a_cancelled_slot() {
+    let (mut model, mut transport, _) = timed_out_transport();
+    transport.last_sequence = 0;
+    model.passes = 0;
+    model.replies = vec![(2, 1, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.element(1)[0xb], 2);
+}
+
+/// A reply byte of 64 or more is not a sequence id. It must be refused as an
+/// unknown sequence, not overflow the cancelled-mask shift (overflow checks are
+/// on in the kernel build).
+#[test]
+fn a_reply_with_an_out_of_range_sequence_is_refused_without_overflow() {
+    for sequence in [SEQUENCES, 0x7f, 0xff] {
+        let (mut model, mut transport, _) = timed_out_transport();
+        inject_reply(&mut model, sequence, 1);
+        let mut scratch = [0u8; 0x18];
+        assert_eq!(
+            transport.receive(&mut model, &mut scratch),
+            Err(NOT_SUPPORTED),
+            "sequence {sequence:#x}"
+        );
+        assert_eq!(transport.cancelled_offset(1), Some(0x100));
+    }
+}
+
+/// Stock keeps one slot per sequence id, so every cancelled request's command
+/// memory comes back with its late reply however many are outstanding. Nine
+/// two-block requests fill a 0x240-byte region; after all nine time out and
+/// are answered late the whole region is free again and a request that needs
+/// nearly all of it is published.
+#[test]
+fn every_outstanding_cancellation_releases_its_command_memory() {
+    let mut model = Model::new(0);
+    let mut transport = Transport::default();
+    let fields = BTreeMap::from([("size".to_string(), 0x240)]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    let before = command_free(&transport);
+    assert_eq!(before, 0x240);
+
+    for _ in 1..=9u8 {
+        model.checks = vec![0x65];
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+    }
+    assert_eq!(command_free(&transport), 0);
+    assert_eq!(transport.cancelled_mask, 0x3fe);
+
+    for sequence in 1..=9u8 {
+        inject_reply(&mut model, sequence, u16::from(sequence));
+        let mut scratch = [0xaau8; 0x18];
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+        assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    }
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+
+    model.passes = 0;
+    model.replies = vec![(1, 10, 10, 0, 0, 0, 4)];
+    let mut large = [0u8; 0x200];
+    large[1] = UNIT_INIT;
+    large[2] = 0x09;
+    assert_eq!(transport.execute(&mut model, &mut large), Ok(NvStatus::OK));
+    assert_eq!(command_free(&transport), before);
+}
+
+/// The bound is the 64 sequence ids, not a table size: with every id cancelled
+/// each one still has its offset, the next request is refused before the
+/// doorbell for want of a sequence, and the late replies free the whole heap.
+#[test]
+fn all_sixty_four_sequences_can_be_cancelled_and_released() {
+    let mut model = Model::new(0);
+    let mut transport = Transport::default();
+    let fields = BTreeMap::from([("size".to_string(), 0x1000)]);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&fields));
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    model.registers.insert(MSGQ_HEAD, 1);
+    let before = command_free(&transport);
+    assert_eq!(before, 0x1000);
+
+    // `_nv028648rm` hands out 1..=63 and then 0.
+    let order = || (1..SEQUENCES).chain([0]);
+    for (nth, sequence) in order().enumerate() {
+        model.checks = vec![0x65];
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(transport.execute(&mut model, &mut request), Ok(TIMEOUT));
+        assert_eq!(
+            transport.cancelled_offset(sequence),
+            Some(0x100 + 0x40 * nth as u16),
+            "sequence {sequence}"
+        );
+    }
+    assert_eq!(transport.cancelled_mask, u64::MAX);
+    assert_eq!(command_free(&transport), 0);
+
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(NO_MEMORY));
+    assert!(!transport.last_execute_published());
+
+    for (nth, sequence) in order().enumerate() {
+        inject_reply(&mut model, sequence, nth as u16 + 1);
+        let mut scratch = [0xaau8; 0x18];
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    }
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// A provider failure inside the wait is an `Err` exit after the doorbell: the
+/// PMU may still own the command, so the sequence is cancelled like a 0x65
+/// wait (id reserved, command memory kept) and its late reply retires it.
+#[test]
+fn a_failed_wait_cancels_the_published_sequence() {
+    let (model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut broken = Broken(model);
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut broken, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.last_execute_published());
+    assert_eq!(transport.pending, None);
+    assert!(!transport.has_failed());
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+    assert!(command_free(&transport) < before);
+
+    let mut model = broken.0;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// A message refusal inside the wait (here a reply for an unknown sequence)
+/// is the same exit. The refused request stays cancelled, so its late reply
+/// during the next RPC is retired instead of failing that RPC too.
+#[test]
+fn a_refused_message_during_the_wait_cancels_the_published_sequence() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.reply_sequence = Some(5);
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(transport.pending, None);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(1, 2, 2, 0, 0, 0, 4), (2, 3, 3, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    rpc[4] = 0xaa;
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert_eq!(model.element(1)[0xb], 2);
+    assert_ne!(rpc[4], 0xaa);
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// The request's own reply was taken (memory released, slot retired) and a
+/// later message of the same pass was refused: nothing is left to cancel.
+#[test]
+fn a_refusal_after_the_reply_cancels_nothing() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.trailing = 1;
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NOT_SUPPORTED)
+    );
+    assert_eq!(transport.pending, None);
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// Every exit of the post before the queue-head store, in order: the head
+/// read, a head index outside the queue, the command element copy, the bus
+/// flush, and a doorbell write the provider refused before the store.
+const UNPUBLISHED_EXITS: [fn(&mut FailDoorbell); 5] = [
+    |io| io.fail_head_read = true,
+    |io| {
+        io.inner.registers.insert(LPQ_HEAD, ELEMENTS);
+    },
+    |io| io.fail_surface_write = true,
+    |io| io.fail_bus_flush = true,
+    |io| io.fail_head_write = true,
+];
+
+/// Runs one HSHUB update through each unpublished exit and returns the model.
+/// None of them may leave command memory reserved or a sequence cancelled.
+fn fail_before_the_doorbell(model: Model, transport: &mut Transport) -> Model {
+    let free = command_free(transport);
+    let cancelled = transport.cancelled_mask;
+    let mut io = FailDoorbell {
+        inner: model,
+        fail_head_read: false,
+        fail_head_write: false,
+        fail_surface_write: false,
+        fail_bus_flush: false,
+    };
+    for (exit, arrange) in UNPUBLISHED_EXITS.iter().enumerate() {
+        let head = io.inner.registers[&LPQ_HEAD];
+        arrange(&mut io);
+        let mut rpc = hshub_update();
+        assert_eq!(
+            transport.execute(&mut io, &mut rpc),
+            Err(NvStatus(0x40)),
+            "exit {exit}"
+        );
+        assert!(!transport.last_execute_published(), "exit {exit}");
+        assert_eq!(transport.pending, None, "exit {exit}");
+        assert_eq!(transport.cancelled_mask, cancelled, "exit {exit}");
+        assert_eq!(command_free(transport), free, "exit {exit}");
+        io.inner.registers.insert(LPQ_HEAD, head);
+        io.fail_head_read = false;
+        io.fail_head_write = false;
+        io.fail_surface_write = false;
+        io.fail_bus_flush = false;
+    }
+    io.inner
+}
+
+/// One request whose command memory is exactly `heap_bytes`, replied to on
+/// the first pass.
+fn execute_taking(model: &mut Model, transport: &mut Transport, heap_bytes: u32) -> NvStatus {
+    let mut rpc = hshub_update();
+    let scratch = heap_bytes as usize - rpc.len() - 0x17;
+    let tail = model.registers[&MSGQ_TAIL];
+    model.passes = 0;
+    model.replies = vec![(1, tail, 1, 0, 0, 0, 4)];
+    transport
+        .execute_with_scratch(model, Queue::Low, &mut rpc, scratch)
+        .unwrap()
+}
+
+/// A request that fails before the queue-head store was never visible to
+/// the PMU and has no pending or cancelled record, so no reply can return
+/// its command memory: the post gives it back. The next caller gets the
+/// whole heap without a teardown.
+#[test]
+fn a_request_that_fails_before_the_doorbell_returns_its_command_memory() {
+    let (model, mut transport) = ready();
+    let before = command_free(&transport);
+    assert_eq!(before, 0x200);
+    let mut model = fail_before_the_doorbell(model, &mut transport);
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(
+        execute_taking(&mut model, &mut transport, before),
+        NvStatus::OK
+    );
+    assert_eq!(command_free(&transport), before);
+}
+
+/// The same exits for a successor admitted after a timeout, which the
+/// transport used to refuse before it allocated. The cancelled request keeps
+/// its own reservation; the failed successors keep none, so the rest of the
+/// heap stays usable and the late reply restores all of it.
+#[test]
+fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
+    let (model, mut transport, before) = timed_out_transport();
+    let held = command_free(&transport);
+    assert_eq!((before, held), (0x200, 0x1c0));
+    let mut model = fail_before_the_doorbell(model, &mut transport);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+    assert_eq!(command_free(&transport), held);
+    assert_eq!(
+        execute_taking(&mut model, &mut transport, held),
+        NvStatus::OK
+    );
+    assert_eq!(command_free(&transport), held);
+
+    inject_reply(&mut model, 1, 2);
+    let mut scratch = [0xaau8; 0x18];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.cancelled_mask, 0);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// After the queue-head store the PMU may own the command memory: a failure
+/// from there on releases nothing, and a request for the whole heap is
+/// refused until the reply arrives.
+#[test]
+fn a_failure_after_the_doorbell_keeps_the_command_memory() {
+    let (model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut broken = Broken(model);
+    let mut rpc = hshub_update();
+    assert_eq!(
+        transport.execute(&mut broken, &mut rpc),
+        Err(NvStatus(0x999))
+    );
+    assert!(transport.last_execute_published());
+    assert_eq!(command_free(&transport), before - 0x40);
+    assert_eq!(transport.cancelled_offset(1), Some(0x100));
+
+    let mut model = broken.0;
+    let mut whole = hshub_update();
+    let scratch = before as usize - whole.len() - 0x17;
+    assert_eq!(
+        transport.execute_with_scratch(&mut model, Queue::Low, &mut whole, scratch),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(!transport.last_execute_published());
+    assert_eq!(command_free(&transport), before - 0x40);
 }

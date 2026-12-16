@@ -37,6 +37,23 @@ int main(void){
  CHECK(nv_rs_pci_bar0_info(lease,NULL,&physical,&extent)==-EINVAL);
  CHECK(nv_rs_pci_bar0_info(NULL,&mapped,&physical,&extent)==-EINVAL);
  p.disconnected=true;CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-ENODEV);p.disconnected=false;
+ /* Fresh Linux geometry must not be paired with an older CPU BAR0 mapping. */
+ mapped=11;physical=22;extent=33;
+ p.start+=0x100000;
+ CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);
+ CHECK(mapped==11&&physical==22&&extent==33);
+ p.start-=0x100000;
+ p.length-=4096;
+ CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);
+ CHECK(mapped==11&&physical==22&&extent==33);
+ p.length+=4096;
+ void *saved_bar0=lease->bar0;lease->bar0=NULL;
+ CHECK(nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent)==-EIO);
+ CHECK(mapped==11&&physical==22&&extent==33);
+ lease->bar0=saved_bar0;
+ CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
+ CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);
+ CHECK(mmio_reads==0&&mmio_writes==0&&p.references==2&&p.mappings==1);
  /* Lookup never acquires resources or changes another driver's device. */
  struct pci_dev target=initial();target.driver=&other;target.domain=0x12345;target.bus=255;target.slot=31;target.function=7;lookup_device=&target;
  bool present=true;unsigned int queries=lookup_calls;

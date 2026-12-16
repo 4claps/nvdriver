@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ROUTE = ROOT / "src/nvidia/kernel/gsp_route.rs"
 GA10X = ROOT / "src/nvidia/kernel/ga10x.rs"
 MEMORY = ROOT / "src/nvidia/src/rmapi/memory.rs"
+PROFILE = ROOT / "src/nvidia/src/gpu/gsp_resource_profile.rs"
 
 
 def fn_body(src, name):
@@ -50,6 +51,13 @@ class Gb20xPteKinds(unittest.TestCase):
             self.assertNotEqual(filtered, -1, f"{name}: kind not filtered for GB20x")
             self.assertLess(resolved, filtered, name)
 
+    def test_system_backing_resolves_from_its_own_kind(self):
+        arm = self.map_dma.split("nv_rs_core::rmapi::memory::Backing::System", 1)[1]
+        m = re.search(r"resolve_mapping_pte_attrs\((.*?)\)", arm, re.S)
+        assert m is not None, "System arm does not resolve its kind"
+        args = [a.strip() for a in m.group(1).split(",") if a.strip()]
+        self.assertEqual(args[5], "pte_kind", "backing kind of a system memory map")
+
     def test_filter_is_gmk_only_on_gb20x(self):
         helper = fn_body(self.route, "gpu_pte_kind")
         self.assertIn("g.gmk_only_kinds()", helper)
@@ -57,7 +65,18 @@ class Gb20xPteKinds(unittest.TestCase):
         ga10x = GA10X.read_text()
         m = re.search(r"pub fn gmk_only_kinds\(&self\) -> bool \{(.*?)\n    \}", ga10x, re.S)
         assert m is not None, "gmk_only_kinds() not found"
-        self.assertIn("ArchFamily::Blackwell2", m.group(1))
+        self.assertIn("MemoryKinds::for_existing_boot(self.boot_id()) == MemoryKinds::GenericOnly", m.group(1))
+        profile = PROFILE.read_text()
+        pm = re.search(
+            r"impl MemoryKinds \{.*?pub const fn for_existing_boot\(boot: BootId\) -> Self \{(.*?)\n    \}",
+            profile,
+            re.S,
+        )
+        assert pm is not None, "MemoryKinds::for_existing_boot() not found"
+        self.assertRegex(
+            pm.group(1),
+            r"if\s+matches!\(\s*boot\.arch_family\(\),\s*Some\(ArchFamily::Blackwell2\)\s*\)\s*\{\s*Self::GenericOnly\s*\}\s*else\s*\{\s*Self::Existing\s*\}",
+        )
 
     def test_kind_table(self):
         mem = MEMORY.read_text()

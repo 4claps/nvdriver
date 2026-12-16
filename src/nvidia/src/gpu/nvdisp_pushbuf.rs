@@ -360,6 +360,16 @@ pub const HEAD_SET_PIXEL_CLOCK_FREQ_MAX_HI: u32 = 0x0c4;
 pub const HEAD_SET_CURSOR_SURFACE_ADDR_HI: u32 = 0x170;
 /// Blackwell C9+ cursor 64-bit address lower 32 bits + flags (`EvoSetCursorImageC9`).
 pub const HEAD_SET_CURSOR_SURFACE_ADDR_LO: u32 = 0x178;
+/// Turing+ (`C57D`–`CC7D`) per-head Display Stream Compression control (`EvoSetDscParamsC5`/`C9`).
+pub const HEAD_SET_DSC_CONTROL: u32 = 0x2d4;
+/// Turing+ (`C57D`–`CC7D`) per-head DSC PPS packet control (`EvoSetDscParamsC5`/`C9`).
+pub const HEAD_SET_DSC_PPS_CONTROL: u32 = 0x2d8;
+/// Turing+ (`C57D`–`CC7D`) per-head DSC PPS SDP header (`0x007f_1000` for DP 1.4a).
+pub const HEAD_SET_DSC_PPS_HEAD: u32 = 0x2dc;
+/// Turing+ (`C57D`–`CC7D`) per-head DSC PPS payload base (`32` consecutive LE dwords `0x2e0..=0x35c`).
+pub const HEAD_SET_DSC_PPS_DATA0: u32 = 0x2e0;
+/// Maximum encoded byte length of [`CoreEncoder::set_head_dsc_enable`] (`35` `push_one` = `280` B).
+pub const MAX_HEAD_DSC_ENABLE_BYTES: u32 = 35 * 2 * 4;
 
 /// `HEAD_SET_OUTPUT_SCALER` 2-tap bypass value (`TAPS_2` horizontal + `TAPS_2` vertical, `EvoSetOutputScalerC3`).
 pub const OUTPUT_SCALER_TAPS_2: u32 = 0x0000_0011;
@@ -690,6 +700,53 @@ impl CoreEncoder {
         }
         pb.push_one(base + HEAD_SET_CONTROL_CURSOR, ctrl)
     }
+
+    /// Encodes Turing+ (`C57D`–`CC7D`) Core channel per-head DSC enable methods matching
+    /// `EvoSetDscParamsC5` (`nvkms-evo3.c:7312-7398`) and `EvoSetDscParamsC9` (`nvkms-evo4.c:1450-1535`):
+    /// `HEAD_SET_DSC_CONTROL`, `HEAD_SET_DSC_PPS_CONTROL`, 32 × `HEAD_SET_DSC_PPS_DATA0 + i*4`,
+    /// and `HEAD_SET_DSC_PPS_HEAD`. No-op on pre-Turing (`C37D`) where DSC methods do not exist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_head_dsc_enable(
+        pb: &mut PushBuf<'_>,
+        family: ArchFamily,
+        head: u32,
+        dsc_ctrl_val: u32,
+        pps_ctrl_val: u32,
+        pps_head_val: u32,
+        pps_dwords: &[u32; 32],
+    ) -> Result<(), PushBufError> {
+        if !is_c5_plus(family) {
+            return Ok(());
+        }
+        let base = head_base(is_blackwell_disp(family), head);
+        pb.push_one(base + HEAD_SET_DSC_CONTROL, dsc_ctrl_val)?;
+        pb.push_one(base + HEAD_SET_DSC_PPS_CONTROL, pps_ctrl_val)?;
+        let mut i = 0usize;
+        while i < 32 {
+            pb.push_one(
+                base + HEAD_SET_DSC_PPS_DATA0 + (i as u32) * 4,
+                pps_dwords[i],
+            )?;
+            i += 1;
+        }
+        pb.push_one(base + HEAD_SET_DSC_PPS_HEAD, pps_head_val)
+    }
+
+    /// Encodes Turing+ (`C57D`–`CC7D`) Core channel per-head DSC disable methods matching
+    /// `EvoSetDscParamsC5`/`C9` (`HEAD_SET_DSC_CONTROL = 0`, `HEAD_SET_DSC_PPS_CONTROL = 0`).
+    /// No-op on pre-Turing (`C37D`).
+    pub fn set_head_dsc_disable(
+        pb: &mut PushBuf<'_>,
+        family: ArchFamily,
+        head: u32,
+    ) -> Result<(), PushBufError> {
+        if !is_c5_plus(family) {
+            return Ok(());
+        }
+        let base = head_base(is_blackwell_disp(family), head);
+        pb.push_one(base + HEAD_SET_DSC_CONTROL, 0)?;
+        pb.push_one(base + HEAD_SET_DSC_PPS_CONTROL, 0)
+    }
 }
 
 /// High-level Core channel modeset encoder.
@@ -807,8 +864,28 @@ pub const WIN_SET_OFFSET_ISO_0: u32 = 0x0260;
 pub const WIN_SET_CROPPED_SIZE_IN: u32 = 0x0298;
 /// Window scaled output size (`NVC37E_SET_SIZE_OUT`: `((h & 0x7fff) << 16) | (w & 0x7fff)`).
 pub const WIN_SET_SIZE_OUT: u32 = 0x02a4;
-/// Window flip/present control (`NVC37E_SET_CONTROL`).
+/// Window flip/present control (`NVC37E_SET_PRESENT_CONTROL` / `NVC67E`/`NVC97E`).
 pub const WIN_SET_CONTROL: u32 = 0x0308;
+/// `NVC37E_SET_PRESENT_CONTROL_MIN_PRESENT_INTERVAL` (`bits [3:0]`).
+pub const WIN_PRESENT_CTRL_MIN_INTERVAL_MASK: u32 = 0x0f;
+/// `NVC37E_SET_PRESENT_CONTROL_BEGIN_MODE` (`bits [6:4]`).
+pub const WIN_PRESENT_CTRL_BEGIN_MODE_SHIFT: u32 = 4;
+/// `NVC37E_SET_PRESENT_CONTROL_BEGIN_MODE_NON_TEARING` (`0x0`).
+pub const WIN_PRESENT_CTRL_BEGIN_MODE_NON_TEARING: u32 = 0x0;
+/// `NVC37E_SET_PRESENT_CONTROL_BEGIN_MODE_IMMEDIATE` (`0x1`, tearing flip).
+pub const WIN_PRESENT_CTRL_BEGIN_MODE_IMMEDIATE: u32 = 0x1;
+
+/// Encodes `NVC37E_SET_PRESENT_CONTROL` (`0x0308`, identical across `C37E`–`CA7E`):
+/// - `tearing == true`: `BEGIN_MODE_IMMEDIATE` (`1 << 4`) with `MIN_PRESENT_INTERVAL = 0`
+/// - `tearing == false`: `BEGIN_MODE_NON_TEARING` (`0 << 4`) with `MIN_PRESENT_INTERVAL = min_present_interval & 0xf`
+pub const fn pack_win_present_control(tearing: bool, min_present_interval: u8) -> u32 {
+    if tearing {
+        WIN_PRESENT_CTRL_BEGIN_MODE_IMMEDIATE << WIN_PRESENT_CTRL_BEGIN_MODE_SHIFT
+    } else {
+        (WIN_PRESENT_CTRL_BEGIN_MODE_NON_TEARING << WIN_PRESENT_CTRL_BEGIN_MODE_SHIFT)
+            | ((min_present_interval as u32) & WIN_PRESENT_CTRL_MIN_INTERVAL_MASK)
+    }
+}
 /// Blackwell C9+ plane 0 ISO 64-bit address upper 32 bits (`NVC97E_SET_SURFACE_ADDRESS_HI_ISO(0)`).
 pub const WIN_SET_SURFACE_ADDR_HI_ISO_0: u32 = 0x0658;
 /// Blackwell C9+ plane 0 ISO 64-bit address lower 32 bits + flags (`NVC97E_SET_SURFACE_ADDRESS_LO_ISO(0)`).
@@ -1727,5 +1804,96 @@ mod tests {
         let max_hi_hdr = inc_method_hdr(0x28c4, 1);
         let max_hi_pos = w.iter().position(|&v| v == max_hi_hdr).unwrap();
         assert_eq!(w[max_hi_pos + 1], 1);
+    }
+
+    #[test]
+    fn core_dsc_enable_and_disable_encoding_ada_blackwell_volta() {
+        let mut pps = [0u32; 32];
+        for (i, slot) in pps.iter_mut().enumerate() {
+            *slot = 0x1000_0000u32 | (i as u32);
+        }
+
+        // Ada (C77D, head 1 -> base 0x2400): 35 push_one methods = 70 dwords = 280 bytes.
+        let mut buf = [0u32; 80];
+        let mut pb = PushBuf::new(&mut buf);
+        CoreEncoder::set_head_dsc_enable(
+            &mut pb,
+            ArchFamily::Ada,
+            1,
+            0x0000_0231,
+            0x0000_007d,
+            0x007f_1000,
+            &pps,
+        )
+        .unwrap();
+        assert_eq!(pb.byte_offset(), MAX_HEAD_DSC_ENABLE_BYTES);
+        let w = pb.written();
+        assert_eq!(w[0], inc_method_hdr(0x26d4, 1));
+        assert_eq!(w[1], 0x0000_0231);
+        assert_eq!(w[2], inc_method_hdr(0x26d8, 1));
+        assert_eq!(w[3], 0x0000_007d);
+        assert_eq!(w[4], inc_method_hdr(0x26e0, 1));
+        assert_eq!(w[5], 0x1000_0000);
+        assert_eq!(w[66], inc_method_hdr(0x275c, 1));
+        assert_eq!(w[67], 0x1000_001f);
+        assert_eq!(w[68], inc_method_hdr(0x26dc, 1));
+        assert_eq!(w[69], 0x007f_1000);
+
+        // Disable on Ada head 1: HEAD_SET_DSC_CONTROL=0, HEAD_SET_DSC_PPS_CONTROL=0.
+        let mut dis_buf = [0u32; 8];
+        let mut dis_pb = PushBuf::new(&mut dis_buf);
+        CoreEncoder::set_head_dsc_disable(&mut dis_pb, ArchFamily::Ada, 1).unwrap();
+        assert_eq!(
+            dis_pb.written(),
+            &[inc_method_hdr(0x26d4, 1), 0, inc_method_hdr(0x26d8, 1), 0,]
+        );
+
+        // Blackwell (C97D+, head 1 -> base 0x2800): PPS_CONTROL = 0xfb.
+        let mut bw_buf = [0u32; 80];
+        let mut bw_pb = PushBuf::new(&mut bw_buf);
+        CoreEncoder::set_head_dsc_enable(
+            &mut bw_pb,
+            ArchFamily::Blackwell2,
+            1,
+            0x0000_0231,
+            0x0000_00fb,
+            0x007f_1000,
+            &pps,
+        )
+        .unwrap();
+        let bw = bw_pb.written();
+        assert_eq!(bw[0], inc_method_hdr(0x2ad4, 1));
+        assert_eq!(bw[2], inc_method_hdr(0x2ad8, 1));
+        assert_eq!(bw[3], 0x0000_00fb);
+        assert_eq!(bw[68], inc_method_hdr(0x2adc, 1));
+
+        // Volta (C37D): DSC methods do not exist -> strict no-op.
+        let mut v_buf = [0u32; 8];
+        let mut v_pb = PushBuf::new(&mut v_buf);
+        CoreEncoder::set_head_dsc_enable(
+            &mut v_pb,
+            ArchFamily::Volta,
+            0,
+            0x0000_00b1,
+            0x0000_007d,
+            0x007f_1000,
+            &pps,
+        )
+        .unwrap();
+        CoreEncoder::set_head_dsc_disable(&mut v_pb, ArchFamily::Volta, 0).unwrap();
+        assert!(v_pb.written().is_empty());
+    }
+
+    #[test]
+    fn pack_win_present_control_matches_c37e_c97e_layout() {
+        // Non-tearing vsync flip: BEGIN_MODE=NON_TEARING (0), MIN_PRESENT_INTERVAL=1.
+        assert_eq!(pack_win_present_control(false, 1), 0x0000_0001);
+        // Non-tearing with interval 0 (collapsed flip): 0.
+        assert_eq!(pack_win_present_control(false, 0), 0x0000_0000);
+        // Non-tearing masks interval to 4 bits (3:0).
+        assert_eq!(pack_win_present_control(false, 0x1f), 0x0000_000f);
+        // Tearing / async flip: BEGIN_MODE=IMMEDIATE (1 << 4), MIN_PRESENT_INTERVAL=0.
+        assert_eq!(pack_win_present_control(true, 1), 0x0000_0010);
+        assert_eq!(pack_win_present_control(true, 0), 0x0000_0010);
     }
 }

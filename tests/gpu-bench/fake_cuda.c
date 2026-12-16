@@ -9,6 +9,7 @@ enum {
 static unsigned counters[COUNTER_COUNT];
 static int fault;
 static int host_copy_synchronized;
+static unsigned d2d_calls, h2d_calls, d2h_calls;
 static uint64_t device_reset_pending;
 static void *device_live[2];
 static void *host_live;
@@ -30,6 +31,7 @@ void fake_reset(int selected_fault)
     host_live = NULL;
     memset(counters, 0, sizeof counters);
     host_copy_synchronized = 0;
+    d2d_calls = h2d_calls = d2h_calls = 0;
     device_reset_pending = 0;
     fault = selected_fault;
 }
@@ -131,7 +133,8 @@ int cuMemFreeHost(void *address)
 int cuMemsetD32_v2(uint64_t address, uint32_t value, size_t count)
 {
     if ((fault == 10 && host_live) || (fault == 11 && counters[DEVICE] == 1)
-        || (fault == 12 && counters[DEVICE] == 2)) {
+        || (fault == 12 && counters[DEVICE] == 2)
+        || (fault == 22 && counters[DEVICE] == 2 && d2d_calls == 3)) {
         device_reset_pending = address;
         return 0;
     }
@@ -162,25 +165,44 @@ int cuCtxSynchronize(void)
 
 int cuMemcpyDtoD_v2(uint64_t dst, uint64_t src, size_t size)
 {
-    if (fault != 3)
+    d2d_calls++;
+    if (fault != 3 && !(fault == 13 && d2d_calls > 3)) {
         memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, size);
+        if (fault == 16)
+            ((unsigned char *)(uintptr_t)dst)[size / 2] ^= 1;
+    }
     return 0;
 }
 
 int cuMemcpyHtoD_v2(uint64_t dst, const void *src, size_t size)
 {
-    if (host_live && src == host_live)
+    if (host_live && src == host_live) {
         host_copy_synchronized = 0;
+        h2d_calls++;
+        if (fault == 14 && h2d_calls > 2)
+            return 0;
+    }
     memcpy((void *)(uintptr_t)dst, src, size);
+    if (fault == 17)
+        ((unsigned char *)(uintptr_t)dst)[size / 2] ^= 1;
     return 0;
 }
 
 int cuMemcpyDtoH_v2(void *dst, uint64_t src, size_t size)
 {
-    if (host_live && dst == host_live)
+    if (host_live && dst == host_live) {
         host_copy_synchronized = 0;
-    if (fault != 6)
+        d2h_calls++;
+        if (fault == 15 && d2h_calls > 2)
+            return 0;
+    } else if (fault == 21) {
+        return 0;
+    }
+    if (fault != 6) {
         memcpy(dst, (const void *)(uintptr_t)src, size);
+        if (fault == 18 && host_live && dst == host_live)
+            ((unsigned char *)dst)[size / 2] ^= 1;
+    }
     return 0;
 }
 
@@ -225,11 +247,15 @@ int cuMemcpyHtoDAsync_v2(uint64_t dst, const void *src, size_t size, void *strea
     counters[H2D_QUEUED]++;
     if (fault == 4 && counters[H2D_QUEUED] == 2)
         return 2;
+    if (fault == 19 && counters[H2D_QUEUED] > 2)
+        return 0;
     return enqueue(stream, (void *)(uintptr_t)dst, src, size);
 }
 
 int cuMemcpyDtoHAsync_v2(void *dst, uint64_t src, size_t size, void *stream)
 {
     counters[D2H_QUEUED]++;
+    if (fault == 20 && counters[D2H_QUEUED] > 2)
+        return 0;
     return enqueue(stream, dst, (const void *)(uintptr_t)src, size);
 }

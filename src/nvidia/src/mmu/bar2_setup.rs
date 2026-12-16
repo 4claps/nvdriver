@@ -898,6 +898,10 @@ impl Plan {
     pub fn entry_offset(&self, va: u64) -> Result<u32, Error> {
         Ok(self.level_offset(self.entry(va)?))
     }
+    /// VRAM physical address of the leaf PTE for `va`, usable via PRAMIN even after BAR2 CPU unmap.
+    pub fn entry_vram_phys(&self, va: u64) -> Result<u64, Error> {
+        self.entry(va)
+    }
 }
 pub fn page_entry(page: u64) -> Result<u64, Error> {
     mapped_entry(page)

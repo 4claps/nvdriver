@@ -263,7 +263,11 @@ def main():
     ck("stream_sync", cuda.cuStreamSynchronize(stream))
     ms = ctypes.c_float()
     ck("elapsed", cuda.cuEventElapsedTime(ctypes.byref(ms), ev0, ev1))
-    for i in (0, 1, 1234, n - 1):
+    if not math.isfinite(ms.value) or ms.value < 0:
+        raise RuntimeError(f"invalid vec_add event elapsed time: {ms.value} ms")
+    # The entire result is already on the host. A damaged interior tile must
+    # fail the smoke run even when the first and last words are intact.
+    for i in range(n):
         want = float(i % 97) + float((i * 3) % 89)
         if not math.isfinite(h_c[i]) or h_c[i] != want:
             raise RuntimeError(f"vec_add mismatch at {i}: got {h_c[i]} want {want}")

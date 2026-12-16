@@ -180,5 +180,6 @@ Each Stage 1 attempt stopped at a different point. Every fix is in a PR from the
     blocks the later `insmod` of the stock modules;
   - the entry is chosen in the GRUB menu (no `grub-reboot`, because `/boot` is on f2fs).
 - Without an enrolled MOK key, `reload_stage1.sh` needs `NV_RS_ALLOW_UNSIGNED=1`. This is accepted only on a kernel
-  without `module.sig_enforce`, lockdown or Secure Boot.
+  without `module.sig_enforce`, lockdown or Secure Boot, and only when no nvidia_rs GRUB entry passes either of them
+  to the kernel (its linux line is read as GRUB evaluates it; a line with a GRUB variable is refused).
 - Monitor detection in the 615 DDX takes about 9 s.

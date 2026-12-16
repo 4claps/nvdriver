@@ -54,9 +54,10 @@ pub struct DisplayFuse {
 }
 
 impl DisplayFuse {
-    /// `_nv028946rm`: the display engines are present when the fuse field is 0.
+    /// `_nv028946rm`: the display engines are present when the fuse field is 0
+    /// and is not a PCIe bus-loss / PRI fault word (`0xffff_ffff` / `0xbad0_0000..=0xbadf_ffff`).
     pub const fn display_present(&self) -> bool {
-        self.fuse & 1 == 0
+        !crate::gpu::bar0_poll::is_pri_fault_word(self.fuse) && (self.fuse & 1 == 0)
     }
 }
 
@@ -97,14 +98,14 @@ impl Stage {
 /// `ENGINE_KERNEL_DISPLAY`, so headless and mining cards (`display_present == false`) continue to
 /// expose 3D render classes for PRIME offload (#172).
 pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
-    use crate::gpu::chip_arch::{primary_classes, ArchFamily};
+    use crate::gpu::chip_arch::{primary_classes_for_chip, ArchFamily};
     if (arch[0] & 0xf) != 0 {
         return Some(class);
     }
     let Some(family) = ArchFamily::from_boot42_arch(arch[0] >> 4) else {
         return Some(class);
     };
-    let classes = primary_classes(family, arch[1]);
+    let classes = primary_classes_for_chip(family, arch[0] >> 4, arch[1]);
     match class {
         0xc36f => Some(classes.channel as u32),
         0xc3c0 => Some(classes.compute as u32),
@@ -309,6 +310,11 @@ mod tests {
     fn map_class_for_arch_matches_chip_profile_across_all_splits() {
         use crate::gpu::chip_arch::profile_for;
         let cases = [
+            (0x0e, 4), // GK104 (Kepler A)
+            (0x0e, 6), // GK106 (Kepler A)
+            (0x0f, 0), // GK110 (Kepler B)
+            (0x10, 6), // GK208B (Kepler B graphics/compute, A channel)
+            (0x10, 8), // GK208 (Kepler B graphics/compute, A channel)
             (0x11, 7), // GM107 (Maxwell1)
             (0x12, 4), // GM204 (Maxwell2)
             (0x13, 0), // GP100
@@ -349,6 +355,11 @@ mod tests {
         assert_eq!(map_class_for_arch([0x1a0, 0, 0], 0xc3c0), Some(0xcdc0));
         assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3c0), Some(0xcec0));
         assert_eq!(map_class_for_arch([0x1b0, 2, 0], 0xc3b5), Some(0xcab5));
+        assert_eq!(map_class_for_arch([0x0f0, 0, 0], 0xc397), Some(0xa197));
+        assert_eq!(map_class_for_arch([0x100, 6, 0], 0xc3c0), Some(0xa1c0));
+        assert_eq!(map_class_for_arch([0x100, 6, 0], 0xc397), Some(0xa197));
+        assert_eq!(map_class_for_arch([0x100, 8, 0], 0xc3c0), Some(0xa1c0));
+        assert_eq!(map_class_for_arch([0x100, 8, 0], 0xc36f), Some(0xa06f));
     }
 
     #[test]

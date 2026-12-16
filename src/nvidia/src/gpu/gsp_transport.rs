@@ -902,7 +902,11 @@ pub fn prepare_gsp_boot(
                 init_wpr_meta_gh100(&inp)
             }
         }
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal | ArchFamily::Volta => {
+        ArchFamily::Kepler
+        | ArchFamily::Maxwell1
+        | ArchFamily::Maxwell2
+        | ArchFamily::Pascal
+        | ArchFamily::Volta => {
             return Err(NvStatus::NOT_SUPPORTED);
         }
     };

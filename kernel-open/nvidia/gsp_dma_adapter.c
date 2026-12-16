@@ -5,6 +5,7 @@
 #include <linux/mm.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/vmalloc.h>
 #include <asm/barrier.h>
 #include "gsp_dma_adapter.h"
@@ -42,31 +43,18 @@ void nv_rs_gsp_radix3_free(void *handle)
 		return;
 	if (r->lvl0_cpu)
 		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE, r->lvl0_cpu, r->lvl0_dma);
-	if (r->lvl1_cpu && r->lvl1_dmas) {
-		for (i = 0; i < r->num_lvl1; ++i) {
-			if (r->lvl1_cpu[i])
-				dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
-						  r->lvl1_cpu[i],
-						  r->lvl1_dmas[i]);
-		}
-	}
-	if (r->lvl2_cpu && r->lvl2_dmas) {
-		for (i = 0; i < r->num_lvl2; ++i) {
-			if (r->lvl2_cpu[i])
-				dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
-						  r->lvl2_cpu[i],
-						  r->lvl2_dmas[i]);
-		}
-	}
-	if (r->data_pages && r->data_dmas) {
-		for (i = 0; i < r->num_data; ++i) {
-			if (r->data_dmas[i] != DMA_MAPPING_ERROR &&
-			    r->data_pages[i])
-				dma_unmap_page(r->dev, r->data_dmas[i],
-					       PAGE_SIZE, DMA_TO_DEVICE);
-			if (r->data_pages[i])
-				__free_page(r->data_pages[i]);
-		}
+	/* Each count covers only the contiguous prefix of successful
+	 * allocations (and mappings for data pages). No unused entries
+	 * need inspecting, even after a failure on a large image. */
+	for (i = 0; i < r->num_lvl1; ++i)
+		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
+				  r->lvl1_cpu[i], r->lvl1_dmas[i]);
+	for (i = 0; i < r->num_lvl2; ++i)
+		dma_free_coherent(r->dev, NV_GSP_PAGE_SIZE,
+				  r->lvl2_cpu[i], r->lvl2_dmas[i]);
+	for (i = 0; i < r->num_data; ++i) {
+		dma_unmap_page(r->dev, r->data_dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+		__free_page(r->data_pages[i]);
 	}
 	kvfree(r->lvl1_cpu);
 	kvfree(r->lvl1_dmas);
@@ -79,13 +67,30 @@ void nv_rs_gsp_radix3_free(void *handle)
 	kfree(r);
 }
 
+/*
+ * Drop the PCI lease of a radix3 image whose device can no longer be reset or
+ * waited for. The pages, their DMA mappings and the table pages stay: firmware
+ * may still read them, so this is a deliberate leak, like
+ * nv_rs_dma_context_abandon_pci(). The caller verifies PCIe DMA quiescence
+ * before calling; a handle that already lost its lease is left alone.
+ */
+void nv_rs_gsp_radix3_abandon_pci(void *handle)
+{
+	struct nv_rs_gsp_radix3 *r = handle;
+
+	if (!r)
+		return;
+	if (r->pci) {
+		nv_rs_pci_put(r->pci);
+		r->pci = NULL;
+	}
+}
+
 int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			   size_t fw_len, u64 *out_lvl0_dma, void **out_handle)
 {
 	struct nv_rs_gsp_radix3 *r;
 	size_t num_gsp_pages, num_host_pages, last, num_lvl1, num_lvl2, i;
-	size_t last_off, last_hp, last_page_off;
-	u64 last_gsp_dma;
 
 	BUILD_BUG_ON(PAGE_SIZE < NV_GSP_PAGE_SIZE ||
 		     (PAGE_SIZE & (NV_GSP_PAGE_SIZE - 1)));
@@ -120,9 +125,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 	}
 	r->pci = pci;
 	r->dev = nv_rs_pci_device(pci);
-	r->num_data = num_host_pages;
-	r->num_lvl2 = num_lvl2;
-	r->num_lvl1 = num_lvl1;
 
 	r->data_pages = kvcalloc(num_host_pages, sizeof(*r->data_pages), GFP_KERNEL);
 	r->data_dmas = kvcalloc(num_host_pages, sizeof(*r->data_dmas), GFP_KERNEL);
@@ -135,24 +137,22 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		nv_rs_gsp_radix3_free(r);
 		return -ENOMEM;
 	}
-	for (i = 0; i < num_host_pages; ++i)
-		r->data_dmas[i] = DMA_MAPPING_ERROR;
 
 	for (i = 0; i < num_host_pages; ++i) {
 		size_t off = i << PAGE_SHIFT;
 		size_t chunk = min_t(size_t, PAGE_SIZE, fw_len - off);
-		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		/* Full pages are overwritten before mapping; only the last
+		 * partial page needs allocation-time zero padding. */
+		struct page *pg = alloc_page(GFP_KERNEL |
+					     (chunk < PAGE_SIZE ? __GFP_ZERO : 0));
 		dma_addr_t dma;
-		u8 *dst_page;
-		size_t j;
-
 		if (!pg) {
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
-		dst_page = (u8 *)page_address(pg);
-		for (j = 0; j < chunk; ++j)
-			WRITE_ONCE(dst_page[j], fw_bytes[off + j]);
+		/* Private normal memory until dma_map_page publishes it. The
+		 * zeroed allocation also preserves padding on the final page. */
+		memcpy(page_address(pg), fw_bytes + off, chunk);
 		dma = dma_map_page(r->dev, pg, 0, PAGE_SIZE, DMA_TO_DEVICE);
 		if (dma_mapping_error(r->dev, dma)) {
 			__free_page(pg);
@@ -161,6 +161,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		}
 		r->data_pages[i] = pg;
 		r->data_dmas[i] = dma;
+		++r->num_data;
 	}
 
 	for (i = 0; i < num_lvl2; ++i) {
@@ -174,6 +175,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
+		++r->num_lvl2;
 		pt = r->lvl2_cpu[i];
 		for (j = 0; j < 512 && base + j < num_gsp_pages; ++j) {
 			size_t gsp_off = (base + j) << NV_GSP_PAGE_SHIFT;
@@ -195,6 +197,7 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 			nv_rs_gsp_radix3_free(r);
 			return -ENOMEM;
 		}
+		++r->num_lvl1;
 		pt = r->lvl1_cpu[i];
 		for (j = 0; j < 512 && base + j < num_lvl2; ++j)
 			pt[j] = (u64)r->lvl2_dmas[base + j];
@@ -210,12 +213,6 @@ int nv_rs_gsp_radix3_alloc(struct nv_rs_pci *pci, const u8 *fw_bytes,
 		((u64 *)r->lvl0_cpu)[i] = (u64)r->lvl1_dmas[i];
 
 	dma_wmb();
-	last_off = (num_gsp_pages - 1) << NV_GSP_PAGE_SHIFT;
-	last_hp = last_off >> PAGE_SHIFT;
-	last_page_off = last_off & (PAGE_SIZE - 1);
-	last_gsp_dma = (u64)r->data_dmas[last_hp] + (u64)last_page_off;
-	nv_rs_gsp_log(pci, 125, (u32)((u64)r->data_dmas[0] >> 32), (u32)r->data_dmas[0]);
-	nv_rs_gsp_log(pci, 126, (u32)(last_gsp_dma >> 32), (u32)last_gsp_dma);
 	*out_lvl0_dma = (u64)r->lvl0_dma;
 	*out_handle = r;
 	return 0;
@@ -242,6 +239,24 @@ void nv_rs_gsp_queue_free(void *handle)
 	if (q->pci)
 		nv_rs_pci_put(q->pci);
 	kfree(q);
+}
+
+/*
+ * Drop the PCI lease of a GSP shared queue whose device could not be confirmed
+ * quiesced. Like nv_rs_gsp_radix3_abandon_pci(), the coherent DMA pages remain
+ * mapped and allocated (deliberate leak) so firmware cannot fault or corrupt
+ * reused host memory. The caller must verify PCIe DMA quiescence first.
+ */
+void nv_rs_gsp_queue_abandon_pci(void *handle)
+{
+	struct nv_rs_gsp_queue *q = handle;
+
+	if (!q)
+		return;
+	if (q->pci) {
+		nv_rs_pci_put(q->pci);
+		q->pci = NULL;
+	}
 }
 
 int nv_rs_gsp_queue_alloc(struct nv_rs_pci *pci, u32 cmdq_bytes,

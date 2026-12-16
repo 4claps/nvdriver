@@ -1099,6 +1099,146 @@ pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
     Some((min_mw, rated_mw, max_mw))
 }
 
+/// SKU-specific GV100 V/F, clock, and voltage envelope parsed directly from the card's own
+/// VBIOS `BIT 'P'` tables (`VPSTATE` `0x38`, `PSTATE` `0x00`, `VOLT_DEVICE` `0x6c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100VbiosVfProfile {
+    /// Factory boost GPC clock in MHz from VBIOS `VPSTATE` (`boost` / `ratedTdp` entry).
+    pub boost_gpc_mhz: u32,
+    /// Base GPC clock in MHz from VBIOS `VPSTATE` (`base` entry) or P0 nominal.
+    pub base_gpc_mhz: u32,
+    /// Minimum P-state GPC clock floor in MHz from VBIOS `PSTATE` (e.g. `135 MHz` P8 floor).
+    pub min_gpc_mhz: u32,
+    /// Factory boost GPC NAFLL NDIV (`boost_gpc_mhz * 2 / 15`), clamped to
+    /// `[MIN_SAFE_GPC_NDIV, MAX_SAFE_GPC_NDIV]` (`74..=204`, `555..=1530 MHz`).
+    pub boost_gpc_ndiv: u16,
+    /// Safe LOGIC rail floor in uV, clamped `>= pmu_volt::MIN_SAFE_VOLT_UV` (`650 mV`).
+    pub volt_min_uv: u32,
+    /// Safe LOGIC rail ceiling in uV, clamped `<= pmu_volt::MAX_SAFE_VOLT_UV` (`1,050 mV`).
+    pub volt_max_uv: u32,
+}
+
+/// Extracts [`Gv100VbiosVfProfile`] from a GV100 VBIOS `BIT 'P'` token (`VPSTATE` `0x38`,
+/// `PSTATE` `0x00`, `VOLT_DEVICE` `0x6c`) with strict compile-time safety clamping so every
+/// V100 SKU (SXM2 16/32 GB = 1530 MHz, PCIe 16/32 GB = 1380 MHz, Titan V = 1455 MHz,
+/// Quadro GV100 = 1530 MHz safe cap) selects its own VBIOS V/F target automatically.
+pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
+    let mut boost_gpc_mhz = 0u32;
+    let mut base_gpc_mhz = 0u32;
+    if let Some(t) = vb.table(0x38) {
+        let (hs, es, n, ss, sn) = (
+            usize::from(vb.b(t + 1)?),
+            usize::from(vb.b(t + 2)?),
+            usize::from(vb.b(t + 3)?),
+            usize::from(vb.b(t + 4)?),
+            usize::from(vb.b(t + 5)?),
+        );
+        if hs >= 10 && ss >= 4 && (1..=32).contains(&sn) {
+            let stride = es.checked_add(ss.checked_mul(sn)?)?;
+            let read_vp_gpc = |idx: u8| -> Option<u32> {
+                let i = usize::from(idx);
+                if i >= n {
+                    return None;
+                }
+                let rec = t.checked_add(hs)?.checked_add(i.checked_mul(stride)?)?;
+                let sub = vb.u32(rec.checked_add(es)?)?;
+                let mhz = sub & 0xfff;
+                (300..=2_500).contains(&mhz).then_some(mhz)
+            };
+            let rated_idx = vb.b(t + 6)?;
+            let boost_idx = vb.b(t + 7)?;
+            let base_idx = vb.b(t + 8)?;
+            boost_gpc_mhz = read_vp_gpc(boost_idx)
+                .or_else(|| read_vp_gpc(rated_idx))
+                .unwrap_or(0);
+            base_gpc_mhz = read_vp_gpc(base_idx).unwrap_or(0);
+        }
+    }
+
+    let mut min_gpc_mhz = u32::MAX;
+    let mut max_pstate_gpc_mhz = 0u32;
+    if let Some(t) = vb.table(0x00) {
+        let (hs, bs, n, ss, sn) = (
+            usize::from(vb.b(t + 1)?),
+            usize::from(vb.b(t + 2)?),
+            usize::from(vb.b(t + 3)?),
+            usize::from(vb.b(t + 4)?),
+            usize::from(vb.b(t + 5)?),
+        );
+        if bs >= 3 && ss >= 6 && sn >= 1 && n <= 32 {
+            let stride = bs.checked_add(ss.checked_mul(sn)?)?;
+            let mut i = 0usize;
+            while i < n {
+                let rec = t.checked_add(hs)?.checked_add(i.checked_mul(stride)?)?;
+                if vb.b(rec)? != 0xff {
+                    let sb = rec.checked_add(bs)?;
+                    let nom = u32::from(vb.u16(sb)?);
+                    let mm = vb.u32(sb + 2)?;
+                    let lo = mm & 0x3fff;
+                    let hi = (mm >> 14) & 0x3fff;
+                    if lo >= 100 && lo < min_gpc_mhz {
+                        min_gpc_mhz = lo;
+                    }
+                    if (300..=2_500).contains(&hi) && hi > max_pstate_gpc_mhz {
+                        max_pstate_gpc_mhz = hi;
+                    }
+                    if base_gpc_mhz == 0 && (300..=2_500).contains(&nom) {
+                        base_gpc_mhz = nom;
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+
+    if boost_gpc_mhz == 0 {
+        boost_gpc_mhz = max_pstate_gpc_mhz;
+    }
+    if boost_gpc_mhz < 555 {
+        return None;
+    }
+    if base_gpc_mhz == 0 {
+        base_gpc_mhz = boost_gpc_mhz.min(1_290);
+    }
+    if min_gpc_mhz == u32::MAX {
+        min_gpc_mhz = 135;
+    }
+
+    let mut volt_min_uv = crate::gpu::pmu_volt::MIN_SAFE_VOLT_UV;
+    let mut volt_max_uv = crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV;
+    if let Some(volt) = vb.table(0x6c) {
+        if let (Some(hs), Some(es), Some(n)) = (vb.b(volt + 1), vb.b(volt + 2), vb.b(volt + 3)) {
+            if usize::from(es) >= 16 && n >= 1 {
+                let e0 = volt + usize::from(hs);
+                if let (Some(vmin), Some(vmax)) = (vb.u32(e0 + 8), vb.u32(e0 + 12)) {
+                    if vmin > 0 && vmax > vmin {
+                        volt_min_uv = crate::gpu::pmu_volt::clamp_safe_volt_uv(vmin);
+                        volt_max_uv = crate::gpu::pmu_volt::clamp_safe_volt_uv(vmax);
+                        if volt_max_uv < volt_min_uv {
+                            volt_max_uv = crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_ndiv = ((boost_gpc_mhz.saturating_mul(2)).saturating_add(7)) / 15;
+    let boost_gpc_ndiv = raw_ndiv.clamp(
+        u32::from(crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV),
+        u32::from(crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV),
+    ) as u16;
+
+    Some(Gv100VbiosVfProfile {
+        boost_gpc_mhz,
+        base_gpc_mhz,
+        min_gpc_mhz,
+        boost_gpc_ndiv,
+        volt_min_uv,
+        volt_max_uv,
+    })
+}
+
 fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x2c)?;
     let (hs, es, n) = (

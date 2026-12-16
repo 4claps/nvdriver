@@ -11,7 +11,7 @@
 #        mkdir -p target/p4/procdriver-files
 #        cp /proc/driver/nvidia/version /proc/driver/nvidia/registry target/p4/procdriver-files/
 #   3. Run inside the VFIO guest:
-#        python3 tools/vm/run_vfio_guest.py --bdf <PCI_BDF> --driver rust --cmd /repo/tests/p4/run_guest.sh
+#        sudo python3 tools/vm/run_vfio_guest.py --bdf <PCI_BDF> --driver rust --cmd /repo/tests/p4/run_guest.sh
 for f in /repo/target/p4/procdriver-files/*; do
     [ -e "$f" ] || continue
     cp -f "$f" /tmp/proc_driver/nvidia/ 2>/dev/null || true

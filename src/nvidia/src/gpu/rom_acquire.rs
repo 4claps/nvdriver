@@ -951,6 +951,11 @@ mod tests {
             }
             assert_eq!(io.trace.len() / 4, c.trace_count);
             assert_eq!(digest(&io.trace), c.trace_digest);
+            // Stock decodes a CPU image with the same function: same base or status.
+            let image = super::super::rom_descriptors::lookup_base(false, &mut |offset, _| {
+                super::super::rom_validate::dword(&io.data, offset)
+            });
+            assert_eq!(image, Ok(result));
         }
     }
     #[test]

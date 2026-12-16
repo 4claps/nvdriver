@@ -19,6 +19,7 @@ pub mod cache;
 pub mod channel;
 pub mod channel_image;
 pub mod client;
+pub mod control_access;
 mod control_lookup;
 pub mod control_table;
 mod ctrl_common;
@@ -83,5 +84,7 @@ mod memory_tests;
 mod oracle_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod scrub_glue_tests;
 #[cfg(test)]
 mod server_tests;

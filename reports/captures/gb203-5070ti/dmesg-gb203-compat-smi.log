@@ -1,0 +1,247 @@
+[ 1563.311302] nvidia_rs: 0000:05:00.0: skipping BAR1 ReBAR expansion on SR-IOV PF/target device to preserve VF BAR1/BAR3 bridge windows
+[ 1563.311306] nvidia_rs 0000:05:00.0: nvidia_rs: SR-IOV VF BARs already assigned; keeping firmware BAR1 size
+[ 1563.311543] nvidia_rs 0000:05:00.0: Rust PCI/DMA preparation complete; runtime engines armed for first open
+[ 1563.311581] nvidia_rs: /dev/nvidia-rsctl protocol 2 (runtime_engines=1)
+[ 1563.358892] ------------[ cut here ]------------
+[ 1563.358894] proc_dir_entry 'driver/nvidia' already registered
+[ 1563.358895] WARNING: fs/proc/generic.c:402 at proc_register+0x180/0x220, CPU#11: modprobe/100028
+[ 1563.358899] Modules linked in: nvidia(OE+) nvidia_rs(OE) udp_diag ib_core tcp_diag inet_diag snd_seq_dummy snd_hrtimer rfkill nf_conntrack_netbios_ns nf_conntrack_broadcast nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_fib nft_reject_inet nf_reject_ipv4 nf_reject_ipv6 nft_reject nft_ct nft_chain_nat nf_nat nf_conntrack nf_defrag_ipv6 nf_defrag_ipv4 nf_tables qrtr vfat fat amd_atl intel_rapl_msr intel_rapl_common snd_hda_codec_alc882 snd_hda_codec_realtek_lib kvm_amd snd_hda_codec_nvhdmi snd_hda_codec_generic snd_hda_codec_hdmi kvm irqbypass snd_hda_intel gigabyte_wmi wmi_bmof rapl snd_hda_codec pcspkr k10temp uvcvideo snd_hda_core i2c_piix4 snd_usb_audio r8169 snd_intel_dspcfg i2c_smbus videobuf2_vmalloc snd_usbmidi_lib snd_intel_sdw_acpi uvc snd_ump snd_hwdep realtek videobuf2_memops mdio_devres snd_rawmidi videobuf2_v4l2 libphy snd_seq snd_seq_device mdio_bus videobuf2_common snd_pcm videodev snd_timer snd soundcore cdc_acm joydev mc mousedev gpio_amdpt gpio_generic mac_hid dm_mod loop nfnetlink zram 842_decompress
+[ 1563.358924]  842_compress lz4hc_compress lz4_compress ttm ghash_clmulni_intel aesni_intel video sp5100_tco ccp wmi crypto_user
+[ 1563.358927] Unloaded tainted modules: nvidia(OE):2 nvidia_uvm(OE):1 nvidia_modeset(OE):1 nvidia_drm(OE):1 nvidia_rs(OE):6 [last unloaded: nvidia(OE)]
+[ 1563.358932] CPU: 11 UID: 0 PID: 100028 Comm: modprobe Tainted: G           OE       7.0.5-200.nobara.fc43.x86_64 #1 PREEMPT(lazy)  b1ff937be315a88a8e239a88b257062d0921efdc
+[ 1563.358934] Tainted: [O]=OOT_MODULE, [E]=UNSIGNED_MODULE
+[ 1563.358935] Hardware name: Gigabyte Technology Co., Ltd. B550 AORUS ELITE V2/B550 AORUS ELITE V2, BIOS F13 07/08/2021
+[ 1563.358936] RIP: 0010:proc_register+0x18a/0x220
+[ 1563.358937] Code: 00 04 48 83 78 28 00 0f 84 ef fe ff ff 80 8d a2 00 00 00 08 e9 e3 fe ff ff 48 8d 3d 00 2d 3d 02 49 8b b5 98 00 00 00 4c 89 f2 <67> 48 0f b9 3a 48 c7 c7 30 90 95 97 e8 45 72 dc 00 8b 45 54 48 c7
+[ 1563.358938] RSP: 0018:ffffcdc8c10ffbc8 EFLAGS: 00010246
+[ 1563.358939] RAX: 0000000000000000 RBX: ffff8db25a7e9d00 RCX: 0000000000000006
+[ 1563.358940] RDX: ffff8db25c670d64 RSI: ffff8db2403017e4 RDI: ffffffff96d20df0
+[ 1563.358940] RBP: ffff8db25c670cc0 R08: 0000000000000061 R09: ffff8db240914a00
+[ 1563.358941] R10: 0000000000000000 R11: 0000000000000228 R12: 0000000000000006
+[ 1563.358942] R13: ffff8db240301740 R14: ffff8db25c670d64 R15: 0000000000000006
+[ 1563.358942] FS:  00007f3bad2d1780(0000) GS:ffff8db9c78f6000(0000) knlGS:0000000000000000
+[ 1563.358943] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[ 1563.358944] CR2: 00007f25fc9c4108 CR3: 000000032ba20000 CR4: 0000000000f50ef0
+[ 1563.358944] PKRU: 55555554
+[ 1563.358945] Call Trace:
+[ 1563.358946]  <TASK>
+[ 1563.358948]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1563.359020]  nv_procfs_init+0x69/0x260 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1563.359100]  nvidia_init_module+0x36/0x700 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1563.359172]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1563.359243]  do_one_initcall+0x5d/0x330
+[ 1563.359247]  do_init_module+0x62/0x250
+[ 1563.359249]  ? init_module_from_file+0xd8/0x140
+[ 1563.359251]  init_module_from_file+0xd8/0x140
+[ 1563.359252]  idempotent_init_module+0x114/0x310
+[ 1563.359253]  __x64_sys_finit_module+0x71/0xe0
+[ 1563.359255]  do_syscall_64+0x119/0x15e0
+[ 1563.359257]  ? __ct_user_enter+0x27/0xd0
+[ 1563.359259]  ? do_syscall_64+0x252/0x15e0
+[ 1563.359260]  ? irqentry_exit+0x18b/0x690
+[ 1563.359261]  ? exc_page_fault+0x82/0x1b0
+[ 1563.359262]  entry_SYSCALL_64_after_hwframe+0x76/0x7e
+[ 1563.359264] RIP: 0033:0x7f3bacb0030d
+[ 1563.359274] Code: ff c3 66 2e 0f 1f 84 00 00 00 00 00 90 f3 0f 1e fa 48 89 f8 48 89 f7 48 89 d6 48 89 ca 4d 89 c2 4d 89 c8 4c 8b 4c 24 08 0f 05 <48> 3d 01 f0 ff ff 73 01 c3 48 8b 0d c3 5a 0f 00 f7 d8 64 89 01 48
+[ 1563.359275] RSP: 002b:00007fff90d69908 EFLAGS: 00000246 ORIG_RAX: 0000000000000139
+[ 1563.359276] RAX: ffffffffffffffda RBX: 0000559e2794bba0 RCX: 00007f3bacb0030d
+[ 1563.359277] RDX: 0000000000000004 RSI: 0000559e2794bd90 RDI: 0000000000000003
+[ 1563.359277] RBP: 00007fff90d699a0 R08: 0000000000000000 R09: 00007fff90d69970
+[ 1563.359278] R10: 0000000000000000 R11: 0000000000000246 R12: 0000559e2794bd90
+[ 1563.359278] R13: 0000000000040000 R14: 0000559e2794bcc0 R15: 000000000000006a
+[ 1563.359279]  </TASK>
+[ 1563.359280] ---[ end trace 0000000000000000 ]---
+[ 1563.359281] NVRM: failed to initialize procfs.
+[ 1565.331015] nvidia_rs 0000:05:00.0: bringup note 47530002 00000009
+[ 1565.331018] nvidia_rs 0000:05:00.0: bringup note 47530001 00000001
+[ 1565.331076] nvidia_rs 0000:05:00.0: streaming DMA mask raised to 47 bits (DMA leases and the coherent mask stay at 32)
+[ 1565.331090] nvidia_rs 0000:05:00.0: ga10x: GSP-RM release (580.196.07 = 1, else 580.178.04) 0 0 0 0
+[ 1565.331097] nvidia_rs 0000:05:00.0: ga10x: PMC_BOOT_0, GFW boot, WPR2 hi, GSP debug fuse 1b3000a1 0 0 0
+[ 1565.331116] nvidia_rs 0000:05:00.0: ga10x: sysmem flush buffer programmed (dma, hi, lo) a7605000 0 a76050 0
+[ 1565.386340] nvidia_rs 0000:05:00.0: ga10x: gsp_ga10x.bin: .fwimage bytes, pages, runs, signature bytes 4783000 4783 24 1000
+[ 1565.386546] nvidia_rs 0000:05:00.0: ga10x: LibOS args, queues (dma, PTEs, entries) a7603000 bb700000 81 3f
+[ 1565.386556] nvidia_rs 0000:05:00.0: ga10x: sysinfo (hypervisor, passthru, fhb vid:did, up_aspm_dis) 4 0 10221480 0
+[ 1565.386563] nvidia_rs 0000:05:00.0: ga10x: ACPI sysinfo: primary=1 dod=ffff(n=0) jt=ffff(caps=0) opt=ffff(caps=0)
+[ 1565.386576] nvidia_rs 0000:05:00.0: ga10x: WPR2: start, heap, ELF, FRTS 3ee600000 3ee700000 3f6720000 3faee0000
+[ 1566.085411] nvidia_rs 0000:05:00.0: ga10x: boot msg (function, length, w0, w1) 100c 18 f3d72200 10
+[ 1566.085570] nvidia_rs 0000:05:00.0: ga10x: boot msg (function, length, w0, w1) 100c 20 f3d72200 18
+[ 1566.672622] nvidia_rs 0000:05:00.0: ga10x: GSP-RM up: ms after booter-load, result 506 0 0 0
+[ 1566.672697] nvidia_rs 0000:05:00.0: ga10x: static info: FB length, heap base, limit, BAR1 root 3faf00000 0 3e5f1ffff 3ebf84000
+[ 1566.672700] nvidia_rs 0000:05:00.0: ga10x: static info: internal client, device, subdevice, engineCaps[0] c2000005 abcd0080 abcd2080 30086202
+[ 1566.672711] nvidia_rs 0000:05:00.0: ga10x: heap split: user video memory to, kernel-side from, to, stock CPU-RM heap size (GMCAPI release) 3c6bfffff 3c6c00000 3e5e00000 0
+[ 1566.673132] nvidia_rs 0000:05:00.0: ga10x: BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1) 6a102b1a 51de0ba1 0 0
+[ 1566.673134] nvidia_rs 0000:05:00.0: ga10x: BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root) 10000000 3c6c00000 3c6c03000 3ebf84000
+[ 1566.676029] nvidia_rs 0000:05:00.0: ga10x: GR0 context buffers: main, PM, patch, FECS event 359000 16d00 9000 10000
+[ 1566.944487] nvidia_rs 0000:05:00.0: ga10x: GR0 global buffers: bundle CB, pagepool, attribute CB, RTV CB 3000 20000 3258000 80000
+[ 1566.944958] nvidia_rs 0000:05:00.0: ga10x: runlists: GR0, CE2, NVDEC0, NVENC0 0 0 9 ffffffffffffffff
+[ 1566.945842] nvidia_rs 0000:05:00.0: ga10x: display instmem: pa, size, rc 3ca000000 10000 0 0
+[ 1566.948264] nvidia_rs 0000:05:00.0: ga10x: CE class DB (stubbed CE mask, status, error), engineCaps[0] 2 0 0 30086202
+[ 1566.948265] nvidia_rs 0000:05:00.0: ga10x: runlists COPY0, COPY1, COPY4; copy engines not exposed (mask) 0 1 d 2
+[ 1566.948370] nvidia_rs 0000:05:00.0: ga10x: events: GR0, CE2, CE3 non-stall vectors, leaf registers 0 ffffffff ffffffff 3
+[ 1566.948370] nvidia_rs 0000:05:00.0: ga10x: events: GSP, DISP_LOW stall vectors 9b b2 0 0
+[ 1566.949015] nvidia_rs 0000:05:00.0: ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 shadow) b3727000 0 1f4 1
+[ 1570.060493] ------------[ cut here ]------------
+[ 1570.060496] proc_dir_entry 'driver/nvidia' already registered
+[ 1570.060497] WARNING: fs/proc/generic.c:402 at proc_register+0x180/0x220, CPU#14: modprobe/100069
+[ 1570.060502] Modules linked in: nvidia(OE+) nvidia_rs(OE) udp_diag ib_core tcp_diag inet_diag snd_seq_dummy snd_hrtimer rfkill nf_conntrack_netbios_ns nf_conntrack_broadcast nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_fib nft_reject_inet nf_reject_ipv4 nf_reject_ipv6 nft_reject nft_ct nft_chain_nat nf_nat nf_conntrack nf_defrag_ipv6 nf_defrag_ipv4 nf_tables qrtr vfat fat amd_atl intel_rapl_msr intel_rapl_common snd_hda_codec_alc882 snd_hda_codec_realtek_lib kvm_amd snd_hda_codec_nvhdmi snd_hda_codec_generic snd_hda_codec_hdmi kvm irqbypass snd_hda_intel gigabyte_wmi wmi_bmof rapl snd_hda_codec pcspkr k10temp uvcvideo snd_hda_core i2c_piix4 snd_usb_audio r8169 snd_intel_dspcfg i2c_smbus videobuf2_vmalloc snd_usbmidi_lib snd_intel_sdw_acpi uvc snd_ump snd_hwdep realtek videobuf2_memops mdio_devres snd_rawmidi videobuf2_v4l2 libphy snd_seq snd_seq_device mdio_bus videobuf2_common snd_pcm videodev snd_timer snd soundcore cdc_acm joydev mc mousedev gpio_amdpt gpio_generic mac_hid dm_mod loop nfnetlink zram 842_decompress
+[ 1570.060526]  842_compress lz4hc_compress lz4_compress ttm ghash_clmulni_intel aesni_intel video sp5100_tco ccp wmi crypto_user
+[ 1570.060530] Unloaded tainted modules: nvidia(OE):3 nvidia_uvm(OE):1 nvidia_modeset(OE):1 nvidia_drm(OE):1 nvidia_rs(OE):6 [last unloaded: nvidia(OE)]
+[ 1570.060535] CPU: 14 UID: 0 PID: 100069 Comm: modprobe Tainted: G        W  OE       7.0.5-200.nobara.fc43.x86_64 #1 PREEMPT(lazy)  b1ff937be315a88a8e239a88b257062d0921efdc
+[ 1570.060538] Tainted: [W]=WARN, [O]=OOT_MODULE, [E]=UNSIGNED_MODULE
+[ 1570.060538] Hardware name: Gigabyte Technology Co., Ltd. B550 AORUS ELITE V2/B550 AORUS ELITE V2, BIOS F13 07/08/2021
+[ 1570.060539] RIP: 0010:proc_register+0x18a/0x220
+[ 1570.060541] Code: 00 04 48 83 78 28 00 0f 84 ef fe ff ff 80 8d a2 00 00 00 08 e9 e3 fe ff ff 48 8d 3d 00 2d 3d 02 49 8b b5 98 00 00 00 4c 89 f2 <67> 48 0f b9 3a 48 c7 c7 30 90 95 97 e8 45 72 dc 00 8b 45 54 48 c7
+[ 1570.060542] RSP: 0018:ffffcdc8c21fba48 EFLAGS: 00010246
+[ 1570.060543] RAX: 0000000000000000 RBX: ffff8db25a7e9d00 RCX: 0000000000000006
+[ 1570.060544] RDX: ffff8db364066824 RSI: ffff8db2403017e4 RDI: ffffffff96d20df0
+[ 1570.060544] RBP: ffff8db364066780 R08: 0000000000000061 R09: ffff8db24942e080
+[ 1570.060545] R10: 0000000000000000 R11: 0000000000000228 R12: 0000000000000006
+[ 1570.060545] R13: ffff8db240301740 R14: ffff8db364066824 R15: 0000000000000006
+[ 1570.060546] FS:  00007f75e7fcf780(0000) GS:ffff8db9c79b6000(0000) knlGS:0000000000000000
+[ 1570.060547] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[ 1570.060547] CR2: 000055cf9b1993e0 CR3: 000000018586d000 CR4: 0000000000f50ef0
+[ 1570.060548] PKRU: 55555554
+[ 1570.060549] Call Trace:
+[ 1570.060550]  <TASK>
+[ 1570.060551]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.060627]  nv_procfs_init+0x69/0x260 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.060707]  nvidia_init_module+0x36/0x700 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.060779]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.060850]  do_one_initcall+0x5d/0x330
+[ 1570.060853]  do_init_module+0x62/0x250
+[ 1570.060856]  ? init_module_from_file+0xd8/0x140
+[ 1570.060857]  init_module_from_file+0xd8/0x140
+[ 1570.060858]  idempotent_init_module+0x114/0x310
+[ 1570.060860]  __x64_sys_finit_module+0x71/0xe0
+[ 1570.060861]  do_syscall_64+0x119/0x15e0
+[ 1570.060864]  ? __x64_sys_pread64+0x9c/0xd0
+[ 1570.060866]  ? __ct_user_enter+0x27/0xd0
+[ 1570.060867]  ? do_syscall_64+0x252/0x15e0
+[ 1570.060869]  ? count_memcg_events+0xd7/0x190
+[ 1570.060871]  ? handle_mm_fault+0x1da/0x2e0
+[ 1570.060873]  ? do_user_addr_fault+0x21c/0x8f0
+[ 1570.060875]  ? __ct_user_enter+0x27/0xd0
+[ 1570.060876]  ? irqentry_exit+0x18b/0x690
+[ 1570.060877]  ? exc_page_fault+0x82/0x1b0
+[ 1570.060878]  entry_SYSCALL_64_after_hwframe+0x76/0x7e
+[ 1570.060880] RIP: 0033:0x7f75e790030d
+[ 1570.060892] Code: ff c3 66 2e 0f 1f 84 00 00 00 00 00 90 f3 0f 1e fa 48 89 f8 48 89 f7 48 89 d6 48 89 ca 4d 89 c2 4d 89 c8 4c 8b 4c 24 08 0f 05 <48> 3d 01 f0 ff ff 73 01 c3 48 8b 0d c3 5a 0f 00 f7 d8 64 89 01 48
+[ 1570.060892] RSP: 002b:00007ffeff654a08 EFLAGS: 00000246 ORIG_RAX: 0000000000000139
+[ 1570.060894] RAX: ffffffffffffffda RBX: 000055fd67ec4ba0 RCX: 00007f75e790030d
+[ 1570.060894] RDX: 0000000000000004 RSI: 000055fd67ec4d90 RDI: 0000000000000003
+[ 1570.060895] RBP: 00007ffeff654aa0 R08: 0000000000000000 R09: 00007ffeff654a70
+[ 1570.060895] R10: 0000000000000000 R11: 0000000000000246 R12: 000055fd67ec4d90
+[ 1570.060896] R13: 0000000000040000 R14: 000055fd67ec4cc0 R15: 000000000000006a
+[ 1570.060897]  </TASK>
+[ 1570.060897] ---[ end trace 0000000000000000 ]---
+[ 1570.060899] NVRM: failed to initialize procfs.
+[ 1570.180054] ------------[ cut here ]------------
+[ 1570.180056] proc_dir_entry 'driver/nvidia' already registered
+[ 1570.180057] WARNING: fs/proc/generic.c:402 at proc_register+0x180/0x220, CPU#14: modprobe/100071
+[ 1570.180061] Modules linked in: nvidia(OE+) nvidia_rs(OE) udp_diag ib_core tcp_diag inet_diag snd_seq_dummy snd_hrtimer rfkill nf_conntrack_netbios_ns nf_conntrack_broadcast nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_fib nft_reject_inet nf_reject_ipv4 nf_reject_ipv6 nft_reject nft_ct nft_chain_nat nf_nat nf_conntrack nf_defrag_ipv6 nf_defrag_ipv4 nf_tables qrtr vfat fat amd_atl intel_rapl_msr intel_rapl_common snd_hda_codec_alc882 snd_hda_codec_realtek_lib kvm_amd snd_hda_codec_nvhdmi snd_hda_codec_generic snd_hda_codec_hdmi kvm irqbypass snd_hda_intel gigabyte_wmi wmi_bmof rapl snd_hda_codec pcspkr k10temp uvcvideo snd_hda_core i2c_piix4 snd_usb_audio r8169 snd_intel_dspcfg i2c_smbus videobuf2_vmalloc snd_usbmidi_lib snd_intel_sdw_acpi uvc snd_ump snd_hwdep realtek videobuf2_memops mdio_devres snd_rawmidi videobuf2_v4l2 libphy snd_seq snd_seq_device mdio_bus videobuf2_common snd_pcm videodev snd_timer snd soundcore cdc_acm joydev mc mousedev gpio_amdpt gpio_generic mac_hid dm_mod loop nfnetlink zram 842_decompress
+[ 1570.180085]  842_compress lz4hc_compress lz4_compress ttm ghash_clmulni_intel aesni_intel video sp5100_tco ccp wmi crypto_user
+[ 1570.180089] Unloaded tainted modules: nvidia(OE):4 nvidia_uvm(OE):1 nvidia_modeset(OE):1 nvidia_drm(OE):1 nvidia_rs(OE):6 [last unloaded: nvidia(OE)]
+[ 1570.180093] CPU: 14 UID: 0 PID: 100071 Comm: modprobe Tainted: G        W  OE       7.0.5-200.nobara.fc43.x86_64 #1 PREEMPT(lazy)  b1ff937be315a88a8e239a88b257062d0921efdc
+[ 1570.180096] Tainted: [W]=WARN, [O]=OOT_MODULE, [E]=UNSIGNED_MODULE
+[ 1570.180096] Hardware name: Gigabyte Technology Co., Ltd. B550 AORUS ELITE V2/B550 AORUS ELITE V2, BIOS F13 07/08/2021
+[ 1570.180097] RIP: 0010:proc_register+0x18a/0x220
+[ 1570.180099] Code: 00 04 48 83 78 28 00 0f 84 ef fe ff ff 80 8d a2 00 00 00 08 e9 e3 fe ff ff 48 8d 3d 00 2d 3d 02 49 8b b5 98 00 00 00 4c 89 f2 <67> 48 0f b9 3a 48 c7 c7 30 90 95 97 e8 45 72 dc 00 8b 45 54 48 c7
+[ 1570.180100] RSP: 0018:ffffcdc8c10ffb18 EFLAGS: 00010246
+[ 1570.180101] RAX: 0000000000000000 RBX: ffff8db25a7e9d00 RCX: 0000000000000006
+[ 1570.180101] RDX: ffff8db364066824 RSI: ffff8db2403017e4 RDI: ffffffff96d20df0
+[ 1570.180102] RBP: ffff8db364066780 R08: 0000000000000061 R09: ffff8db24942e080
+[ 1570.180103] R10: 0000000000000000 R11: 0000000000000228 R12: 0000000000000006
+[ 1570.180103] R13: ffff8db240301740 R14: ffff8db364066824 R15: 0000000000000006
+[ 1570.180104] FS:  00007f5ea8884780(0000) GS:ffff8db9c79b6000(0000) knlGS:0000000000000000
+[ 1570.180105] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[ 1570.180105] CR2: 00007faf3171efd0 CR3: 000000015a3fa000 CR4: 0000000000f50ef0
+[ 1570.180106] PKRU: 55555554
+[ 1570.180106] Call Trace:
+[ 1570.180108]  <TASK>
+[ 1570.180109]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.180181]  nv_procfs_init+0x69/0x260 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.180260]  nvidia_init_module+0x36/0x700 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.180332]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.180402]  do_one_initcall+0x5d/0x330
+[ 1570.180406]  do_init_module+0x62/0x250
+[ 1570.180408]  ? init_module_from_file+0xd8/0x140
+[ 1570.180409]  init_module_from_file+0xd8/0x140
+[ 1570.180411]  idempotent_init_module+0x114/0x310
+[ 1570.180412]  __x64_sys_finit_module+0x71/0xe0
+[ 1570.180413]  do_syscall_64+0x119/0x15e0
+[ 1570.180416]  ? count_memcg_events+0xd7/0x190
+[ 1570.180418]  ? handle_mm_fault+0x1da/0x2e0
+[ 1570.180421]  ? do_user_addr_fault+0x21c/0x8f0
+[ 1570.180423]  ? __ct_user_enter+0x27/0xd0
+[ 1570.180424]  ? irqentry_exit+0x18b/0x690
+[ 1570.180425]  ? exc_page_fault+0x82/0x1b0
+[ 1570.180426]  entry_SYSCALL_64_after_hwframe+0x76/0x7e
+[ 1570.180428] RIP: 0033:0x7f5ea810030d
+[ 1570.180441] Code: ff c3 66 2e 0f 1f 84 00 00 00 00 00 90 f3 0f 1e fa 48 89 f8 48 89 f7 48 89 d6 48 89 ca 4d 89 c2 4d 89 c8 4c 8b 4c 24 08 0f 05 <48> 3d 01 f0 ff ff 73 01 c3 48 8b 0d c3 5a 0f 00 f7 d8 64 89 01 48
+[ 1570.180441] RSP: 002b:00007fff6e2fb638 EFLAGS: 00000246 ORIG_RAX: 0000000000000139
+[ 1570.180442] RAX: ffffffffffffffda RBX: 0000562b43e35ba0 RCX: 00007f5ea810030d
+[ 1570.180443] RDX: 0000000000000004 RSI: 0000562b43e35d90 RDI: 0000000000000003
+[ 1570.180443] RBP: 00007fff6e2fb6d0 R08: 0000000000000000 R09: 00007fff6e2fb6a0
+[ 1570.180444] R10: 0000000000000000 R11: 0000000000000246 R12: 0000562b43e35d90
+[ 1570.180444] R13: 0000000000040000 R14: 0000562b43e35cc0 R15: 000000000000006a
+[ 1570.180445]  </TASK>
+[ 1570.180446] ---[ end trace 0000000000000000 ]---
+[ 1570.180447] NVRM: failed to initialize procfs.
+[ 1570.298836] ------------[ cut here ]------------
+[ 1570.298838] proc_dir_entry 'driver/nvidia' already registered
+[ 1570.298839] WARNING: fs/proc/generic.c:402 at proc_register+0x180/0x220, CPU#11: modprobe/100073
+[ 1570.298843] Modules linked in: nvidia(OE+) nvidia_rs(OE) udp_diag ib_core tcp_diag inet_diag snd_seq_dummy snd_hrtimer rfkill nf_conntrack_netbios_ns nf_conntrack_broadcast nft_fib_inet nft_fib_ipv4 nft_fib_ipv6 nft_fib nft_reject_inet nf_reject_ipv4 nf_reject_ipv6 nft_reject nft_ct nft_chain_nat nf_nat nf_conntrack nf_defrag_ipv6 nf_defrag_ipv4 nf_tables qrtr vfat fat amd_atl intel_rapl_msr intel_rapl_common snd_hda_codec_alc882 snd_hda_codec_realtek_lib kvm_amd snd_hda_codec_nvhdmi snd_hda_codec_generic snd_hda_codec_hdmi kvm irqbypass snd_hda_intel gigabyte_wmi wmi_bmof rapl snd_hda_codec pcspkr k10temp uvcvideo snd_hda_core i2c_piix4 snd_usb_audio r8169 snd_intel_dspcfg i2c_smbus videobuf2_vmalloc snd_usbmidi_lib snd_intel_sdw_acpi uvc snd_ump snd_hwdep realtek videobuf2_memops mdio_devres snd_rawmidi videobuf2_v4l2 libphy snd_seq snd_seq_device mdio_bus videobuf2_common snd_pcm videodev snd_timer snd soundcore cdc_acm joydev mc mousedev gpio_amdpt gpio_generic mac_hid dm_mod loop nfnetlink zram 842_decompress
+[ 1570.298868]  842_compress lz4hc_compress lz4_compress ttm ghash_clmulni_intel aesni_intel video sp5100_tco ccp wmi crypto_user
+[ 1570.298871] Unloaded tainted modules: nvidia(OE):5 nvidia_uvm(OE):1 nvidia_modeset(OE):1 nvidia_drm(OE):1 nvidia_rs(OE):6 [last unloaded: nvidia(OE)]
+[ 1570.298875] CPU: 11 UID: 0 PID: 100073 Comm: modprobe Tainted: G        W  OE       7.0.5-200.nobara.fc43.x86_64 #1 PREEMPT(lazy)  b1ff937be315a88a8e239a88b257062d0921efdc
+[ 1570.298878] Tainted: [W]=WARN, [O]=OOT_MODULE, [E]=UNSIGNED_MODULE
+[ 1570.298879] Hardware name: Gigabyte Technology Co., Ltd. B550 AORUS ELITE V2/B550 AORUS ELITE V2, BIOS F13 07/08/2021
+[ 1570.298880] RIP: 0010:proc_register+0x18a/0x220
+[ 1570.298881] Code: 00 04 48 83 78 28 00 0f 84 ef fe ff ff 80 8d a2 00 00 00 08 e9 e3 fe ff ff 48 8d 3d 00 2d 3d 02 49 8b b5 98 00 00 00 4c 89 f2 <67> 48 0f b9 3a 48 c7 c7 30 90 95 97 e8 45 72 dc 00 8b 45 54 48 c7
+[ 1570.298882] RSP: 0018:ffffcdc8c21fb9d8 EFLAGS: 00010246
+[ 1570.298883] RAX: 0000000000000000 RBX: ffff8db25a7e9d00 RCX: 0000000000000006
+[ 1570.298884] RDX: ffff8db254ad98a4 RSI: ffff8db2403017e4 RDI: ffffffff96d20df0
+[ 1570.298884] RBP: ffff8db254ad9800 R08: 0000000000000061 R09: ffff8db24942e080
+[ 1570.298885] R10: 0000000000000000 R11: 0000000000000228 R12: 0000000000000006
+[ 1570.298885] R13: ffff8db240301740 R14: ffff8db254ad98a4 R15: 0000000000000006
+[ 1570.298886] FS:  00007f60f71dd780(0000) GS:ffff8db9c78f6000(0000) knlGS:0000000000000000
+[ 1570.298887] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+[ 1570.298887] CR2: 00007faf31742cf0 CR3: 0000000247473000 CR4: 0000000000f50ef0
+[ 1570.298888] PKRU: 55555554
+[ 1570.298889] Call Trace:
+[ 1570.298890]  <TASK>
+[ 1570.298891]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.298964]  nv_procfs_init+0x69/0x260 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.299043]  nvidia_init_module+0x36/0x700 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.299114]  ? __pfx_nvidia_init_module+0x10/0x10 [nvidia 753b50a53cf6ccf5a5708bb885d6ee2dad41a17c]
+[ 1570.299185]  do_one_initcall+0x5d/0x330
+[ 1570.299189]  do_init_module+0x62/0x250
+[ 1570.299191]  ? init_module_from_file+0xd8/0x140
+[ 1570.299192]  init_module_from_file+0xd8/0x140
+[ 1570.299194]  idempotent_init_module+0x114/0x310
+[ 1570.299195]  __x64_sys_finit_module+0x71/0xe0
+[ 1570.299196]  do_syscall_64+0x119/0x15e0
+[ 1570.299199]  ? vfs_read+0x165/0x4b0
+[ 1570.299201]  ? vfs_read+0x165/0x4b0
+[ 1570.299202]  ? __x64_sys_pread64+0x9c/0xd0
+[ 1570.299203]  ? __ct_user_enter+0x27/0xd0
+[ 1570.299204]  ? do_syscall_64+0x252/0x15e0
+[ 1570.299206]  ? alloc_fd+0x12e/0x190
+[ 1570.299208]  ? __x64_sys_openat+0xe9/0x230
+[ 1570.299210]  ? __ct_user_enter+0x27/0xd0
+[ 1570.299211]  ? do_syscall_64+0x252/0x15e0
+[ 1570.299212]  ? __ct_user_enter+0x27/0xd0
+[ 1570.299213]  ? irqentry_exit+0x18b/0x690
+[ 1570.299213]  ? exc_page_fault+0x82/0x1b0
+[ 1570.299215]  entry_SYSCALL_64_after_hwframe+0x76/0x7e
+[ 1570.299216] RIP: 0033:0x7f60f6b0030d
+[ 1570.299228] Code: ff c3 66 2e 0f 1f 84 00 00 00 00 00 90 f3 0f 1e fa 48 89 f8 48 89 f7 48 89 d6 48 89 ca 4d 89 c2 4d 89 c8 4c 8b 4c 24 08 0f 05 <48> 3d 01 f0 ff ff 73 01 c3 48 8b 0d c3 5a 0f 00 f7 d8 64 89 01 48
+[ 1570.299228] RSP: 002b:00007ffcf7a38fb8 EFLAGS: 00000246 ORIG_RAX: 0000000000000139
+[ 1570.299229] RAX: ffffffffffffffda RBX: 0000562ed52dfba0 RCX: 00007f60f6b0030d
+[ 1570.299230] RDX: 0000000000000004 RSI: 0000562ed52dfd90 RDI: 0000000000000003
+[ 1570.299230] RBP: 00007ffcf7a39050 R08: 0000000000000000 R09: 00007ffcf7a39020
+[ 1570.299231] R10: 0000000000000000 R11: 0000000000000246 R12: 0000562ed52dfd90
+[ 1570.299232] R13: 0000000000040000 R14: 0000562ed52dfcc0 R15: 000000000000006a
+[ 1570.299233]  </TASK>
+[ 1570.299233] ---[ end trace 0000000000000000 ]---
+[ 1570.299234] NVRM: failed to initialize procfs.

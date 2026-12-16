@@ -20,6 +20,15 @@ pub const OP_SOFT_DISABLE: u32 = 0xe;
 /// Watchdog flags bit 1: disabled.
 pub const FLAG_DISABLED: u32 = 2;
 
+/// Host-side `KernelWatchdog` controls (`0x2080_2205`, `0x2080_2209..=0x2080_220c`, `0x2080_2210`):
+/// handled 100% by CPU-RM `ControlNode`, never forwarded to GSP-RM or `gsp_bringup`.
+pub const fn is_host_watchdog_control(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        0x2080_2205 | 0x2080_2209 | 0x2080_220a | 0x2080_220b | 0x2080_220c | 0x2080_2210
+    )
+}
+
 /// KernelRc +0x220, +0x224, +0x228 and +0x148.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Watchdog {

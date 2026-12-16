@@ -1,0 +1,15 @@
+{
+ "source": "captures/gfx580/eglinfo.1.jsonl (stock 580.178.04, AD106M 10de:2860, asus-tuf)",
+ "source_sha256": "db470c409a08291268a139a9b1cde640c1da0cbbf2042177496cc3af49eeab3e",
+ "note": "[O] seq 182: NV_ESC_RM_CONTROL (0x20800170, NV2080_CTRL_GPU_GET_ENGINES_V2) pout = engineCount + engineList[]; trimmed after the last listed engine; ioctl handles and user pointers removed (cmd kept)",
+ "records": {
+  "182": {
+   "seq": 182,
+   "dev": "/dev/nvidiactl",
+   "request": "0xc020462a",
+   "rc": 0,
+   "cmd": "0x20800170",
+   "pout": "0a00000001000000090000000a0000000b0000000c000000130000001b000000220000002600000033000000"
+  }
+ }
+}

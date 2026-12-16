@@ -1,0 +1,71 @@
+source: /lib/firmware/nvidia/gk20a (NVIDIA 470.256.02 target host, provided by the linux-firmware package)
+
+Kepler's per-chip falcon and PMU images, in the standard
+linux-firmware placement.  They are provided by the `linux-firmware`
+distribution package, not by NVIDIA's 470 packages; see
+evidence/Kepler470FirmwareSource.txt.  The firmware is proprietary and
+is not committed; this is the inventory only.
+
+fecs_data.bin.zst
+  role:       FECS falcon data
+  compressed: 411 bytes
+  sha256:     d9902fd55003a03126eb827291a64ae9c26fbcc84097089f608fc04ae4e34ca6
+  decompressed: 1920 bytes
+  sha256:       a1a383cf91b5893328d99fff7b5a6dbf2d55763c002824d0990d611503276c5e
+  first bytes:  4a 61 6e 20 31 37 20 32 30 31 34 00 31 35 3a 32
+
+fecs_inst.bin.zst
+  role:       FECS falcon instructions
+  compressed: 8064 bytes
+  sha256:     94509a85226fdaaa569116e038c1baa030ea8bf38b37f6fbcec124a306fd25a4
+  decompressed: 15356 bytes
+  sha256:       5f75f4cf6f806e280678a6a1abdb511cf91064ed31a018b15d0c9ef104328f8f
+  first bytes:  d0 00 10 00 00 fe 04 00 bd a4 7e 2f 3a 00 f8 02
+
+gpccs_data.bin.zst
+  role:       GPCCS falcon data
+  compressed: 468 bytes
+  sha256:     d4083f26251bc229fbed1598a5b94bbefd5668994282f3fb315fd3f4ba7cee7c
+  decompressed: 1800 bytes
+  sha256:       2b38205c1b188454028cdf5dbb0d4dd08e53cc47fa40e93223fb86f99c3d4918
+  first bytes:  4a 61 6e 20 31 37 20 32 30 31 34 00 31 35 3a 32
+
+gpccs_inst.bin.zst
+  role:       GPCCS falcon instructions
+  compressed: 4267 bytes
+  sha256:     b2966bab5f9fc12c200eb7a19303961c7915c94162457532aa5d33c2cc3a8ed8
+  decompressed: 8171 bytes
+  sha256:       69e88f65d33c34db0f5b0f6b9edd3e2d666be8a9a7fc059751d7a7d1a9ccff56
+  first bytes:  d0 00 08 00 00 fe 04 00 bd a4 7e d9 1e 00 f8 02
+
+sw_bundle_init.bin.zst
+  role:       PMU bundle init
+  compressed: 1515 bytes
+  sha256:     2f93c48d3c265041817f6c8075c229c69e5001b4a91eb971b87535b7ca0ae96b
+  decompressed: 6696 bytes
+  sha256:       0403f73727b523bbbfe9cda9349ebfccfa8089e2975e3092c0263227565d055f
+  first bytes:  00 10 00 00 04 00 00 00 39 00 00 00 00 00 00 00
+
+sw_ctx.bin.zst
+  role:       PMU context image
+  compressed: 995 bytes
+  sha256:     684e74919245035ac1c885a7fdb1b34c0842a48dfc99ffe382c79f70175500f9
+  decompressed: 4464 bytes
+  sha256:       7c8fc16631fe2ecde8aa5e09e1c9d4fcd78628a771f0520c592469d9690798a9
+  first bytes:  04 02 40 00 00 00 00 00 00 00 00 00 08 02 40 00
+
+sw_method_init.bin.zst
+  role:       PMU software-method init table
+  compressed: 2232 bytes
+  sha256:     585e1e452a14faaaf92c09a03862d69bf385c0d953518d199948b15af3405a3b
+  decompressed: 10304 bytes
+  sha256:       f7d2f2e92055c56a0a6b582de727562eb43d512ebf2d95d4ac374676dacd3259
+  first bytes:  97 a2 00 02 00 00 00 00 97 a2 10 02 00 00 00 00
+
+sw_nonctx.bin.zst
+  role:       PMU non-context image
+  compressed: 525 bytes
+  sha256:     e9c2f9759b4b5dad1f50418b5c9686efa8069e0a7a9fd0f553c2b17969bc68d7
+  decompressed: 1360 bytes
+  sha256:       8d190e7c8ddbd3e756ad6ef6014b86d65070b9930eaa8de8249d154d1b893f40
+  first bytes:  80 00 40 00 c2 83 90 00 88 00 40 00 e7 bf 01 00

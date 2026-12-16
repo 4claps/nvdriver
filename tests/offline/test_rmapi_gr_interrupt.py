@@ -15,6 +15,21 @@ ENGINE = ROOT / "src/nvidia/kernel/rmapi_engine.rs"
 HARNESS = r"""
 use std::collections::VecDeque;
 
+// The engine shares its checked PCI reader with other engines. Keep its
+// unit-test hooks inactive so all operations reach the scripted PCI stub.
+use Pci as c_void;
+type NvStatus = u32;
+mod status {
+    pub const INVALID_STATE: u32 = 1;
+}
+mod tests {
+    use super::{NvStatus, Pci};
+    pub fn mock_pci_read32(_: *mut Pci, _: u64) -> Option<Result<u32, NvStatus>> { None }
+    pub fn mock_pci_write32(_: *mut Pci, _: u64, _: u32) -> Option<Result<(), NvStatus>> { None }
+}
+
+/* PCI_READER */
+
 struct Pci {
     status: VecDeque<Option<u32>>,
     accesses: Vec<(char, u64, u32)>,
@@ -43,6 +58,42 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
 struct LiveEngine {
     active: bool,
     pci: *mut Pci,
+    gpu_id: u32,
+    runtime_gen: u64,
+}
+
+#[derive(Default)]
+struct PgraphExceptionSummary {
+    exception: u32,
+    gpc_detail: u32,
+    warp_esr: u32,
+}
+
+impl PgraphExceptionSummary {
+    fn fatal_xid_code(&self) -> Option<u32> { None }
+    fn faulting_inst_ptr(&self) -> Option<u64> { None }
+}
+
+unsafe fn nv_rs_rmapi_pgraph_rc_reserve_slot(_: u32, _: bool) -> u64 { 1 }
+unsafe fn nv_rs_rmapi_pgraph_rc_release_slots(_: u32, _: u64, _: u32) {}
+
+unsafe fn nv_rs_rmapi_schedule_pgraph_rc_fault(
+    _: u32,
+    _: u64,
+    _: u64,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u32,
+    _: u64,
+) {}
+
+fn clear_pgraph_exceptions_into(
+    _: &mut LiveEngine,
+    _: bool,
+    _: &mut PgraphExceptionSummary,
+) -> Result<(), NvStatus> {
+    panic!("fixture has no PGRAPH exception interrupt");
 }
 
 impl LiveEngine {
@@ -55,7 +106,7 @@ impl LiveEngine {
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci }.service_interrupts();
+    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
     pci.accesses
 }
 
@@ -88,15 +139,23 @@ fn valid_interrupts_keep_the_ack_and_fifo_enable() {
 
 class GrInterruptServiceTests(unittest.TestCase):
     def test_mmio_accesses(self):
+        engine = ENGINE.read_text()
+        live = engine.split("impl LiveEngine {", 1)[1].split("\n}", 1)[0]
         methods = re.findall(
-            r"^    (?:pub )?fn (?:rd32|wr32|read_pci_checked|read_pri_register|"
+            r"^    (?:pub )?fn (?:rd32|wr32|pci_read32_checked|read_pci_checked|read_pri_register|"
             r"service_interrupts)\(.*?^    \}",
-            ENGINE.read_text(), re.MULTILINE | re.DOTALL,
+            live, re.MULTILINE | re.DOTALL,
         )
+        reader = re.search(
+            r"^pub\(crate\) fn pci_read32_checked\(.*?^\}",
+            engine, re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(reader)
+        harness = HARNESS.replace("/* PCI_READER */", reader.group())
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "gr_interrupt.rs"
             runner = Path(directory) / "gr_interrupt"
-            source.write_text(HARNESS.replace("/* ENGINE_METHODS */", "\n".join(methods)))
+            source.write_text(harness.replace("/* ENGINE_METHODS */", "\n".join(methods)))
             subprocess.run(
                 ["rustc", "--edition=2024", "--test", source, "-o", runner],
                 cwd=ROOT, check=True,

@@ -39,6 +39,11 @@ struct nv_rs_rmapi_gpu_desc {
  * node /dev/nvidia-rs-rmapi-gpu<minor> per listed GPU. They speak the escape protocol of the
  * original's nodes as far as the implementation notes say; they do not use the original's
  * names or major number. Process context only. */
+/* nv->primary_vga (nv-pci.c): the GPU's ROM resource is the shadowed boot VGA ROM (IORESOURCE_ROM_SHADOW). */
+bool nv_rs_rmapi_primary_vga(struct pci_dev *pdev);
+/* nv_get_screen_info's fbSize: the size of a firmware framebuffer console mapped on this GPU, 0 without one. */
+u64 nv_rs_rmapi_console_size(struct pci_dev *pdev);
+
 int nv_rs_rmapi_node_init(void);
 void nv_rs_rmapi_node_exit(void);
 void nv_rs_rmapi_stop_backing_reclaim(void);
@@ -73,11 +78,20 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
 void nv_rs_rmapi_file_post(u64 owner);
+bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_engine_events_later(void);
+u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry);
+void nv_rs_rmapi_pgraph_rc_release_slots(u32 gpu_id, u64 reservation_epoch, u32 slots);
+void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id);
+void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr,
+                                          u32 xid_code, u32 ex_mask, u32 detail, u32 warp_esr,
+                                          u64 reservation_epoch);
+void nv_rs_rmapi_purge_pgraph_rc_gpu(u32 gpu_id);
+void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(u32 gpu_id, u64 inst_ptr);
 #else
 static inline void nv_rs_rmapi_engine_events_later(void) {}
 #endif
@@ -85,8 +99,13 @@ void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transition
                                         u64 idle_secs, u32 power_cap_mw);
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
+void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
+void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
+u32 nv_rs_rmapi_os_ns_pid(u32 pid);
+u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
+void nv_rs_rmapi_os_release_cap(u64 token);
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id);
 #endif

@@ -154,8 +154,6 @@ pub struct VersionStore {
     override_buf: [AtomicU8; 64],
     override_len: AtomicUsize,
     auto_mode: AtomicBool,
-    /// An auto-mode `0xd2` negotiation has set the reported version at least once.
-    auto_negotiated: AtomicBool,
     strict_check: AtomicBool,
 }
 
@@ -175,7 +173,6 @@ impl VersionStore {
             override_buf: [const { AtomicU8::new(0) }; 64],
             override_len: AtomicUsize::new(0),
             auto_mode: AtomicBool::new(false),
-            auto_negotiated: AtomicBool::new(false),
             strict_check: AtomicBool::new(false),
         }
     }
@@ -276,9 +273,7 @@ impl VersionStore {
     /// one and no auto-mode negotiation has run). The configured version is left alone because it also selects GSP-RM firmware.
     /// Returns whether the reported version changed.
     pub fn prefer_pre_gsp_auto_default(&self) -> bool {
-        // A negotiation that happened to pick the configured version is indistinguishable
-        // from the default by value, so it is tracked separately.
-        if !self.is_auto_mode() || self.auto_negotiated.load(Ordering::Acquire) {
+        if !self.is_auto_mode() {
             return false;
         }
         let mut cur = [0u8; 64];
@@ -313,10 +308,9 @@ impl VersionStore {
             return;
         }
         // Keep the configured firmware preference untouched so later adapter starts do not
-        // inherit another card's fallback; only update the unnegotiated reported version.
-        if !self.auto_negotiated.load(Ordering::Acquire) {
-            self.set_override(version);
-        }
+        // inherit another card's fallback; the reported default tracks the booted
+        // release. A client's negotiation is per-file (#1581) and never freezes this.
+        self.set_override(version);
     }
 
     pub fn set_auto_mode(&self, auto: bool) {
@@ -435,10 +429,11 @@ impl VersionStore {
                 if !record_negotiated(neg_slice) {
                     return -12; // ENOMEM
                 }
-                if self.is_auto_mode() {
-                    self.set_override(neg_slice);
-                    self.auto_negotiated.store(true, Ordering::Release);
-                }
+                // Per-file only (#1581): the negotiation above is recorded for
+                // this file; it must not change the version every later
+                // process sees. The global override stays the boot-time
+                // default (sync_auto_booted / pre-GSP preference), as stock
+                // keeps its compiled-in version string stateless here.
                 if nv_rs_abi::Wire::encode(&request, bytes).is_err() {
                     return -22;
                 }
@@ -762,6 +757,17 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
+    /// and neither peer sits behind a translating IOMMU).
+    fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+        (self.force_p2p() & FORCE_P2P_DEFAULT) != 0
+    }
+    /// Whether `gpu_a` and `gpu_b` have active NVLink links in both directions.
+    fn has_reciprocal_nvlink(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        gpu_a != gpu_b
+            && self.nvlink_link_mask(gpu_a, gpu_b) != 0
+            && self.nvlink_link_mask(gpu_b, gpu_a) != 0
+    }
     /// 6-bit mask of active NVLink links from `local_gpu` to `remote_gpu` (0 if PCIe-only).
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
@@ -1006,12 +1012,19 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         }
     } else {
         let mut all_nvlink = true;
+        let mut all_p2p_allowed = true;
         for a in 0..raw_count {
             let id_a = get(params, 4 * a);
             for b in 0..raw_count {
                 let id_b = get(params, 4 * b);
-                if id_a != id_b && system.nvlink_link_mask(id_a, id_b) == 0 {
-                    all_nvlink = false;
+                if id_a != id_b {
+                    let nvl = system.has_reciprocal_nvlink(id_a, id_b);
+                    if !nvl {
+                        all_nvlink = false;
+                        if !system.pcie_p2p_allowed(id_a, id_b) {
+                            all_p2p_allowed = false;
+                        }
+                    }
                 }
             }
         }
@@ -1025,7 +1038,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for (i, &b) in NVLINK_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
-        } else {
+        } else if all_p2p_allowed {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
@@ -1041,6 +1054,13 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for (i, &b) in PEER_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
+        } else {
+            // PCIe P2P disabled (`force_p2p=0`) or blocked by a translating IOMMU where
+            // raw physical BAR0/BAR1 peer DMA would fault: report P2P unsupported so CUDA
+            // cleanly falls back to host-staged transfers.
+            put(params, 0x84, 0);
+            const NO_P2P_STATUS: [u8; 12] = [5; 12];
+            crate::le::idx::copy(&mut params[0x90..0x9c], &NO_P2P_STATUS);
         }
     }
     // 0x12b (`NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`, 8348 bytes): fill busPeerIds (+0x9c)
@@ -1054,7 +1074,10 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 let id_a = get(params, 4 * a);
                 for b in 0..raw_count {
                     let id_b = get(params, 4 * b);
-                    if id_a != id_b {
+                    if id_a != id_b
+                        && (system.has_reciprocal_nvlink(id_a, id_b)
+                            || system.pcie_p2p_allowed(id_a, id_b))
+                    {
                         put(params, 0x9c + 4 * (a * MAX_GPUS + b), 0);
                     }
                 }
@@ -1297,7 +1320,11 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             if id_a == id_b {
                 put(params, 72 + 4 * idx, 0x67);
             } else {
-                let nvl_mask = system.nvlink_link_mask(id_a, id_b);
+                let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
+                    system.nvlink_link_mask(id_a, id_b)
+                } else {
+                    0
+                };
                 if nvl_mask != 0 {
                     // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b).
                     // Dual-V100 NV6 (6 links to 1 peer, #165): LCE 4 has 5 PCEs (`0x10`).
@@ -1310,7 +1337,7 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     put(params, 72 + 4 * idx, 0x1b);
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else {
+                } else if system.pcie_p2p_allowed(id_a, id_b) {
                     let peer_caps = 0x47
                         | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
                             P2P_CAPS_ATOMICS_SUPPORTED
@@ -1929,6 +1956,79 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn p2p_caps_respect_force_p2p_zero_and_translating_iommu() {
+        struct TwoGpusNoPcie {
+            nvlink: bool,
+        }
+        impl SystemView for TwoGpusNoPcie {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                let ids = [0x0100, 0x0200];
+                ids.get(index).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: index as u32,
+                    device_instance: index as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn force_p2p(&self) -> u32 {
+                0
+            }
+            fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
+                if self.nvlink && local_gpu != remote_gpu {
+                    0x3
+                } else {
+                    0
+                }
+            }
+        }
+        // Without NVLink and with force_p2p=0 (or translating IOMMU), PCIe P2P reports 0 caps
+        // and INVALID_ID peer slots.
+        let mut buf = [0u8; 8348];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(
+            p2p_get_caps_v2(&TwoGpusNoPcie { nvlink: false }, &mut buf),
+            status::OK
+        );
+        assert_eq!(get(&buf, 0x84), 0);
+        assert_eq!(buf[0x90], 5);
+        assert_eq!(get(&buf, 0x9c + 4), INVALID_ID);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(
+            p2p_caps_matrix(&TwoGpusNoPcie { nvlink: false }, &mut mat),
+            status::OK
+        );
+        assert_eq!(get(&mat, 72), 0x67); // self
+        assert_eq!(get(&mat, 72 + 4), 0); // peer disabled
+        assert_eq!(get(&mat, 72 + 4 * 8), 0); // peer disabled
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // self
+
+        // Active NVLink peers are still advertised even when PCIe P2P is disabled.
+        assert_eq!(
+            p2p_get_caps_v2(&TwoGpusNoPcie { nvlink: true }, &mut buf),
+            status::OK
+        );
+        assert_eq!(get(&buf, 0x84), 0x1b);
+        assert_eq!(get(&buf, 0x9c + 4), 0);
+    }
+
+    #[test]
     fn short_param_buffers_return_invalid_param_struct() {
         let mut short = [0u8; 3];
         let mut writes = UserWrites::default();
@@ -2084,7 +2184,46 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pre_gsp_auto_default_reports_580_until_negotiated() {
+    fn auto_negotiation_stays_per_file() {
+        use nv_rs_abi::{RmApiVersion, Wire};
+        // #1581: one client's 0xd2 negotiation must not change the version
+        // later, unnegotiated processes see (libcuda never sends 0xd2).
+        let store = VersionStore::new();
+        store.set_auto_mode(true);
+        store.set_override(b"580.196.07");
+        let mut buf = make_version_ioctl(0, b"620.73.04");
+        let mut recorded = [0u8; 64];
+        let mut recorded_len = 0usize;
+        assert_eq!(
+            store.perform_version_check(&mut buf, None, |neg| {
+                recorded[..neg.len()].copy_from_slice(neg);
+                recorded_len = neg.len();
+                true
+            }),
+            0
+        );
+        assert_eq!(&recorded[..recorded_len], b"620.73.04");
+        // Global reported version unchanged for the next process.
+        let mut out = [0u8; 64];
+        let len = store.copy_version(&mut out);
+        assert_eq!(&out[..len], b"580.196.07");
+        // The negotiating file still reads its own negotiated version...
+        let mut qbuf = make_version_ioctl(u32::from(b'2'), b"");
+        assert_eq!(
+            store.perform_version_check(&mut qbuf, Some(b"620.73.04"), |_| true),
+            0
+        );
+        let qdec = RmApiVersion::decode(&qbuf).unwrap();
+        assert_eq!(read_cstr(&qdec.version_string), b"620.73.04");
+        // ...while an unnegotiated file reads the boot-time default.
+        let mut qbuf = make_version_ioctl(u32::from(b'2'), b"");
+        assert_eq!(store.perform_version_check(&mut qbuf, None, |_| true), 0);
+        let qdec = RmApiVersion::decode(&qbuf).unwrap();
+        assert_eq!(read_cstr(&qdec.version_string), b"580.196.07");
+    }
+
+    #[test]
+    fn pre_gsp_auto_default_reports_580_until_boot_sync() {
         let read = |store: &VersionStore| {
             let mut out = [0u8; 64];
             let len = store.copy_version(&mut out);
@@ -2104,7 +2243,8 @@ pub(crate) mod tests {
         assert_eq!(read(&store), b"580.178.04");
         assert_eq!(configured(&store), b"620.73.04");
         assert!(!store.prefer_pre_gsp_auto_default());
-        // auto, a client negotiated exactly the configured version: left alone.
+        // auto, a client negotiated exactly the configured version: the negotiation
+        // is per-file, so the global default still switches pre-GSP.
         {
             let store = VersionStore::new();
             store.set_auto_mode(true);
@@ -2112,8 +2252,8 @@ pub(crate) mod tests {
             store.set_override(b"620.73.04");
             let mut buf = make_version_ioctl(0, b"620.73.04");
             assert_eq!(store.perform_version_check(&mut buf, None, |_| true), 0);
-            assert!(!store.prefer_pre_gsp_auto_default());
-            assert_eq!(read(&store), b"620.73.04");
+            assert!(store.prefer_pre_gsp_auto_default());
+            assert_eq!(read(&store), b"580.178.04");
         }
         // auto, a client already negotiated something else: left alone.
         let store = VersionStore::new();
@@ -2186,7 +2326,7 @@ pub(crate) mod tests {
             assert_eq!(rc, -22);
             let dec = RmApiVersion::decode(&buf).unwrap();
             assert_eq!(dec.reply, 1);
-            assert_eq!(read_cstr(&dec.version_string), b"550.54.14");
+            assert_eq!(read_cstr(&dec.version_string), b"620.73.04");
         }
 
         let strict_store = VersionStore::new();
@@ -2305,8 +2445,10 @@ pub(crate) mod tests {
 
         let mut req = make_version_ioctl(0, b"580.196.07");
         assert_eq!(store.perform_version_check(&mut req, None, |_| true), 0);
+        // #1581: the negotiation is per-file; the global reported version
+        // stays the preset override for later, unnegotiated processes.
         let n = store.copy_version(&mut buf);
-        assert_eq!(&buf[..n], b"580.196.07");
+        assert_eq!(&buf[..n], b"620.73.04");
         let n = store.copy_configured(&mut buf);
         assert_eq!(&buf[..n], b"620.73.04");
 
@@ -2425,13 +2567,14 @@ pub(crate) mod tests {
         let cn = store.copy_configured(&mut buf);
         assert_eq!(&buf[..cn], b"580.178.04");
 
-        // Once a client negotiates a version via 0xd2, syncing the booted release preserves
-        // both the negotiated reported version and the configured firmware preference.
+        // A client's negotiation is per-file (#1581) and does not freeze the boot
+        // sync: syncing the booted release still updates the reported default,
+        // and the configured firmware preference is untouched either way.
         let mut req = make_version_ioctl(0, b"580.180.01");
         assert_eq!(store.perform_version_check(&mut req, None, |_| true), 0);
         store.sync_auto_booted(b"580.178.04");
         let n2 = store.copy_version(&mut buf);
-        assert_eq!(&buf[..n2], b"580.180.01");
+        assert_eq!(&buf[..n2], b"580.178.04");
         let cn2 = store.copy_configured(&mut buf);
         assert_eq!(&buf[..cn2], b"580.178.04");
     }

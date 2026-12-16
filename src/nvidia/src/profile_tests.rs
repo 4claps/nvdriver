@@ -46,6 +46,8 @@ fn every_profile_is_consistent() {
         assert!(l.queue.element_size_min <= l.queue.element_size_max);
         assert!(!p.class_db.is_empty());
         assert!(p.uvm.routes.iter().all(|r| r.status + 4 <= r.size));
+        assert!(p.major() >= 615, "{}", p.version);
+        assert_eq!(p.open_items, 0, "{}", p.version);
     }
 }
 

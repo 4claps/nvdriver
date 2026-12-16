@@ -1,0 +1,253 @@
+What the 470's Kepler scheduler bodies touch
+
+module: /tmp/opencode/kepler-470/nvidia.ko
+  size:   42732736
+
+  The 470 reaches the device's registers through a generic
+  dispatcher that takes the register offset as an argument.  Kepler's
+  setter bodies do not use that path: they manipulate software state
+  and compare a selected-class-table index.  The later context commit
+  is a separate path; its resolved owners and exact GRAPHICS binding
+  are recorded by tools/commit_path.py and
+  evidence/Kepler470CommitPath.txt.
+
+  What this establishes, and what it does not:
+
+  * It establishes which state the setter bodies touch and which
+    selected-class-table index they check.
+  * It does not establish the context-binding sequence by itself.  The
+    indirect callee decomposition in commit_path.py does that.
+
+=== _nv020248rm @ 0x3f8c60, 1122 bytes ===
+  state accessed, by base register and displacement:
+    r13     +0x120      x1
+    r13     +0x124      x1
+    r13     +0x148      x1
+    r13     +0x1a0      x1
+    r14     +0xd04      x1
+    r14     +0xe38      x1
+    r15     +0xa0       x2
+    r15     +0xab3      x2
+    r15     +0xe38      x1
+    r15     +0x21b0     x2
+    rax     +0x0        x1
+    rax     +0x8        x1
+    rax     +0x68       x2
+    rax     +0xcf4      x2
+    rax     +0xf90      x2
+    rbp     +0x4        x11
+    rbp     +0x8        x7
+    rbp     +0x1c       x4
+    rbx     +0x508      x1
+    rbx     +0x7b0      x1
+    rbx     +0x820      x1
+    rdi     +0x120      x2
+    rdi     +0x138      x1
+    rdi     +0x140      x1
+    rdi     +0xd04      x1
+  immediate comparisons:
+    0x20         x2
+    0x2          x1
+  functions called:
+    _nv023631rm (9), _nv023635rm (5), _nv023587rm (4), _nv023586rm (2), _nv023556rm (2), _nv023551rm (2), _nv032177rm (2), _nv031507rm (2), _nv023605rm (1), _nv020411rm (1)
+
+=== _nv020303rm @ 0x3ee070, 2714 bytes ===
+  state accessed, by base register and displacement:
+    r12     +0x170      x10
+    r12     +0xf6e      x1
+    r12     +0xf74      x1
+    r12     +0xfc8      x1
+    r12     +0xfd0      x1
+    r13     +0x1        x1
+    r14     +0x80       x1
+    r14     +0x170      x1
+    r14     +0xd04      x1
+    r15     +0x3c0      x1
+    r15     +0x738      x5
+    r15     +0x7c0      x3
+    r15     +0x7c8      x2
+    r15     +0x7e8      x1
+    r15     +0x7f0      x1
+    rax     +0x0        x3
+    rax     +0x68       x1
+    rax     +0x80       x1
+    rax     +0xe0       x1
+    rax     +0x140      x1
+    rax     +0x170      x3
+    rax     +0x1b0      x1
+    rax     +0x230      x1
+    rax     +0x250      x1
+    rax     +0xcf4      x1
+    rbp     +0x4        x6
+    rbp     +0x8        x4
+    rbp     +0xc        x5
+    rbp     +0x10       x17
+    rbp     +0x18       x6
+    rbp     +0x20       x7
+    rbp     +0x28       x8
+    rbp     +0x30       x6
+    rbp     +0x38       x8
+    rbp     +0x3f       x2
+    rbp     +0x48       x2
+    rbp     +0x4c       x5
+    rbp     +0x50       x5
+    rbp     +0x54       x5
+    rbp     +0x58       x5
+    rbp     +0x5c       x3
+    rbp     +0x60       x13
+    rbp     +0x61       x1
+    rbp     +0x62       x1
+    rbp     +0x68       x4
+    rbp     +0x70       x1
+    rbp     +0x78       x3
+    rbx     +0x1        x1
+    rbx     +0xa0       x2
+    rbx     +0xab3      x1
+    rbx     +0x1fb0     x1
+    rbx     +0x1fb8     x1
+    rbx     +0x1fc8     x1
+    rcx     +0x68       x1
+    rcx     +0x170      x1
+    rdi     +0x40       x1
+    rdi     +0x108      x1
+    rdi     +0x110      x1
+    rdi     +0x120      x1
+    rdi     +0x2c0      x1
+    rdi     +0x2e8      x1
+    rdi     +0x338      x1
+    rdi     +0x440      x1
+    rdx     +0x1        x1
+    rdx     +0x10       x1
+    rsi     +0x2b8      x1
+    rsi     +0x3e8      x1
+    rsi     +0x410      x1
+    rsi     +0x7f8      x1
+    rsi     +0x888      x2
+    rsi     +0x890      x2
+    rsi     +0xcb8      x1
+    rsi     +0xcc0      x2
+    rsi     +0xd40      x1
+    rsi     +0xd98      x1
+    rsi     +0xec0      x1
+  immediate comparisons:
+    0xd334df     x1
+    0xa          x1
+    0x20         x1
+    0x57         x1
+  functions called:
+    _nv032177rm (11), _nv031507rm (6), _nv023631rm (5), _nv029622rm (5), _nv023635rm (3), _nv029593rm (2), _nv040116rm (2), _nv023587rm (2), _nv023551rm (2), _nv031509rm (2), _nv002491rm (1), _nv023605rm (1), _nv029576rm (1), _nv029563rm (1), _nv040118rm (1), _nv019017rm (1), _nv023586rm (1), _nv029564rm (1), _nv040119rm (1), _nv000299rm (1), _nv023556rm (1)
+
+=== _nv020861rm @ 0x3fb270, 1103 bytes ===
+  state accessed, by base register and displacement:
+    r12     +0x8        x1
+    r14     +0xd04      x1
+    r15     +0xc0       x4
+    r15     +0x120      x1
+    r15     +0x128      x2
+    r15     +0x148      x2
+    rax     +0x0        x2
+    rax     +0x1        x1
+    rax     +0x170      x1
+    rax     +0xcf4      x1
+    rbp     +0x4        x4
+    rbp     +0x8        x6
+    rbp     +0xc        x7
+    rbp     +0x10       x5
+    rbp     +0x18       x2
+    rbp     +0x22       x3
+    rbp     +0x23       x2
+    rbp     +0x24       x2
+    rbp     +0x28       x8
+    rbp     +0x3c       x2
+    rbx     +0xa0       x1
+    rbx     +0xab3      x1
+    rdi     +0xd0       x2
+    rdi     +0xd8       x2
+    rdi     +0x120      x1
+    rdx     +0x8        x1
+    rdx     +0x128      x1
+    rsi     +0x958      x1
+  immediate comparisons:
+    0x20         x1
+  functions called:
+    _nv023631rm (5), _nv023605rm (5), _nv032177rm (5), _nv031507rm (4), _nv023635rm (3), _nv023587rm (2), _nv023586rm (1), _nv020411rm (1), _nv035325rm (1), _nv023556rm (1), _nv023551rm (1), _nv035313rm (1)
+
+
+=== reachability correction: indirect calls make the old result invalid ===
+
+An earlier pass built a call graph only from the module's relocation table
+and reported that none of the scheduler bodies reached the register
+dispatcher `_nv035988rm`.  That result was unsound as an absence claim.
+
+The 470 compiles a call through a function pointer as a relocation to an
+x86-64 indirect thunk (`__x86_indirect_thunk_rax`, `__x86_indirect_thunk_rcx`,
+or `__x86_indirect_thunk_r10`), not as a relocation to the function stored in
+the table.  The relocation graph therefore sees the thunk and loses the
+HAL target.  `fifoCommitEngineContext_GK104` alone has 22 such calls, at 19
+distinct function-pointer displacements:
+
+  0x040 0x108 0x110 0x120 0x2b8 0x2c0 0x2e8 0x338 0x3e8 0x410
+  0x440 0x7f8 0x888 0x890 0xcb8 0xcc0 0xd40 0xd98 0xec0
+
+The old direct-only graph is retained only as a statement about direct
+relocations.  It is not evidence that the scheduler performs no MMIO, and
+the earlier conclusion and plan text derived from it are withdrawn.
+
+The indirect calls are now split by base object.  In the commit body, the
+calls through `%rsi` use the chip HAL reached as
+`*(device + 0x21b0) + 0x170`; the calls through `%rdi` use a different
+object.  The same displacement can therefore denote different bodies in
+different objects.  The resolved chip-HAL helpers include:
+
+  slot 0x7f8  _nv020410rm  selects an engine-context pointer from state
+  slot 0x888  _nv020226rm  maps descriptors to instance-block offsets
+  slot 0x890  _nv020225rm  encodes the context virtual address
+  slot 0xd40  _nv020876rm  Kepler's zero/no-op final hook
+
+The relevant RM-control entry is also recovered.  Seven generic class
+handlers form a GRAPHICS control identifier by ORing 0xd334df00 into an
+engine-specific value, pass subcommand 10, and call chip-HAL slot +0x5e8:
+_nv009899rm, _nv023716rm, _nv023790rm, _nv024620rm, _nv024958rm,
+_nv025107rm and _nv025133rm.  For Kepler, slot +0x5e8 contains
+_nv020303rm, the body carrying the diagnostic name
+fifoCommitEngineContext_GK104.  The complete exported 470 RM-control
+catalogue is recovered separately in evidence/Kepler470RmControlCatalogue.txt.
+
+The owner chain is now exact.  `_nv002882rm` makes device +0xa0 point back
+to the device.  Device-table slot +0x338 is `_nv023017rm`, installed by
+`_nv003116rm`; it returns `*(device + 0x21b0)` (with an exceptional fallback
+to the canonical device's field).  `_nv015167rm` makes that value point to
+the embedded device-control block at device +0x2130 and puts the chip-HAL
+pointer at control +0x170.  The chip HAL itself is the 0x1218-byte object
+built by `_nv003584rm`, which stores its own pointer at HAL +0x170.
+
+For GRAPHICS descriptor 0xd334df00, the exact binding is now recovered:
+
+  * slot 0x888 maps the descriptor to instance offsets 0x210/0x214;
+  * slot 0x890 encodes the context VA as
+    low = (va & 0xfffff000) | 4 and high = (va >> 32) & 0xff;
+  * the commit body stores low, then high, into the CPU mapping of the
+    channel-instance allocation returned by `_nv029593rm`; and
+  * Kepler's slot 0xd40 body is `_nv020876rm`, which only returns zero.
+
+There is therefore no direct context-pointer MMIO store in Kepler's
+GRAPHICS binding: the context pointer is written to mapped instance memory.
+The claim is bounded to that pair of words and the final +0xd40 hook; it does
+not say that the complete commit body or all binding setup is free of MMIO.
+Nouveau independently corroborates the same channel-instance offsets and
+`address | 4` encoding in
+`nvkm/engine/fifo/gk104.c:gk104_ectx_bind`.  Nouveau writes the full upper
+word; the proprietary body's explicit 0xff high-word mask is read from the
+470 binary.
+
+The complete call-site extraction, owner chain and instruction checks are in
+tools/commit_path.py and evidence/Kepler470CommitPath.txt.
+
+The consequence for the port is now narrower than the withdrawn claim.
+Kepler's scheduler policy is still per-chip and needs a Kepler-specific
+implementation, but the GRAPHICS binding itself is exact: the port writes
+the mapped channel-instance block and cannot substitute Maxwell1's
+RAMIN/RAMFC register sequence.  This recovered sub-operation does not make
+the rest of the Kepler scheduler complete, so it still does not justify a
+partial admission path.
+

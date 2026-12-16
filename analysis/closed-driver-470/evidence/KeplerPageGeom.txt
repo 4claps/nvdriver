@@ -1,0 +1,243 @@
+   entry_size_kepler  @00158e10  size=20
+       CALL 0x00225218
+       PUSH RBP
+       MOV EAX,0x8
+       MOV RBP,RSP
+       POP RBP
+       JMP 0x002254b0
+   entry_offset_kepler  @00158cc0  size=40
+       CALL 0x00225218
+       CMP ESI,0x1000
+       PUSH RBP
+       SETZ DL
+       XOR EAX,EAX
+       TEST EDI,EDI
+       SETZ AL
+       MOV RBP,RSP
+       AND RAX,RDX
+       POP RBP
+       XOR EDX,EDX
+       XOR ESI,ESI
+       XOR EDI,EDI
+       JMP 0x002254b0
+   index_bits_kepler_64  @00158e40  size=51
+       CALL 0x00225218
+       PUSH RBP
+       MOV RBP,RSP
+       CMP ESI,0x1000
+       JZ 0x00158e64
+       MOV EAX,0xa
+       TEST EDI,EDI
+       JZ 0x00158e64
+       POP RBP
+       XOR ESI,ESI
+       XOR EDI,EDI
+       JMP 0x002254b0
+       MOV EAX,0xe
+       POP RBP
+       XOR ESI,ESI
+       XOR EDI,EDI
+       JMP 0x002254b0
+   index_bits_kepler_128  @00158e90  size=43
+       CALL 0x00225218
+       PUSH RBP
+       MOV EAX,0xd
+       MOV RBP,RSP
+       TEST EDI,EDI
+       JZ 0x00158eb1
+       XOR EAX,EAX
+       CMP ESI,0x1000
+       SETZ AL
+       LEA EAX,[RAX + RAX*0x4 + 0xa]
+       POP RBP
+       XOR ESI,ESI
+       XOR EDI,EDI
+       JMP 0x002254b0
+   entries_per_index_kepler  @00158c90  size=28
+       CALL 0x00225218
+       PUSH RBP
+       CMP EDI,0x1
+       MOV EAX,0x1
+       ADC EAX,0x0
+       MOV RBP,RSP
+       POP RBP
+       XOR EDI,EDI
+       JMP 0x002254b0
+ === immediates in Kepler page-table functions ===
+   alloc_128k_memory_kepler  |  CMP R12D,0x51
+   alloc_128k_memory_kepler  |  CMP R13D,0x51
+   alloc_128k_memory_kepler  |  CMP dword ptr [R13 + 0x34],0x1
+   alloc_128k_memory_kepler  |  CMP dword ptr [R14 + 0x30],0x1
+   alloc_128k_memory_kepler  |  CMP dword ptr [R14 + 0x30],0x2
+   alloc_128k_memory_kepler  |  CMP dword ptr [RBP + -0xd0],0x10000
+   alloc_128k_memory_kepler  |  CMP dword ptr [RBP + -0xd0],0x20000
+   alloc_128k_memory_kepler  |  CMP dword ptr [RBP + -0xd4],0x1
+   alloc_128k_memory_kepler  |  CMP dword ptr [RBP + -0xd4],0x2
+   alloc_128k_memory_kepler  |  MOV ECX,0x14
+   alloc_128k_memory_kepler  |  MOV ECX,0x20000
+   alloc_128k_memory_kepler  |  MOV ECX,0x9
+   alloc_128k_memory_kepler  |  MOV ECX,dword ptr [RBP + -0xd8]
+   alloc_128k_memory_kepler  |  MOV EDX,0x10000
+   alloc_128k_memory_kepler  |  MOV EDX,0x20000
+   alloc_128k_memory_kepler  |  MOV EDX,0x587
+   alloc_128k_memory_kepler  |  MOV EDX,0x588
+   alloc_128k_memory_kepler  |  MOV EDX,0x589
+   alloc_128k_memory_kepler  |  MOV EDX,0x58a
+   alloc_128k_memory_kepler  |  MOV EDX,0x58b
+   alloc_128k_memory_kepler  |  MOV EDX,0x58c
+   alloc_128k_memory_kepler  |  MOV EDX,0x58d
+   alloc_128k_memory_kepler  |  MOV EDX,0x58e
+   alloc_128k_memory_kepler  |  MOV EDX,0x58f
+   alloc_128k_memory_kepler  |  MOV EDX,0x595
+   alloc_128k_memory_kepler  |  MOV EDX,0x596
+   alloc_128k_memory_kepler  |  MOV EDX,0x597
+   alloc_128k_memory_kepler  |  MOV EDX,0x598
+   alloc_128k_memory_kepler  |  MOV EDX,0x599
+   alloc_128k_memory_kepler  |  MOV EDX,0x59a
+   alloc_128k_memory_kepler  |  MOV EDX,0x59b
+   alloc_128k_memory_kepler  |  MOV EDX,0x59c
+   alloc_128k_memory_kepler  |  MOV EDX,0x59d
+   alloc_128k_memory_kepler  |  MOV ESI,0x10000
+   alloc_128k_memory_kepler  |  MOV ESI,0x20000
+   alloc_128k_memory_kepler  |  MOV R12D,0x40
+   alloc_128k_memory_kepler  |  MOV R12D,0x51
+   alloc_128k_memory_kepler  |  MOV R12D,dword ptr [RBP + -0xd8]
+   alloc_128k_memory_kepler  |  MOV R13,qword ptr [RBP + -0xe0]
+   alloc_128k_memory_kepler  |  MOV R14,qword ptr [R14 + 0x38]
+   alloc_128k_memory_kepler  |  MOV R14,qword ptr [RBP + -0xa0]
+   alloc_128k_memory_kepler  |  MOV R8D,dword ptr [RAX + 0x9b8]
+   alloc_128k_memory_kepler  |  MOV R8D,dword ptr [RDX + 0x9b8]
+   alloc_128k_memory_kepler  |  MOV R9,0x1cef58
+   alloc_128k_memory_kepler  |  MOV R9,0x1cf2d0
+   alloc_128k_memory_kepler  |  MOV R9,0x1cf308
+   alloc_128k_memory_kepler  |  MOV R9,0x1cf330
+   alloc_128k_memory_kepler  |  MOV R9,0x1cf770
+   alloc_128k_memory_kepler  |  MOV R9,0x1cfe18
+   alloc_128k_memory_kepler  |  MOV R9,0x1cfe40
+ === Pascal page-table constants (contrast) ===
+   __pfx_entries_per_index_pascal  @0015a2d0
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+   entries_per_index_pascal  @0015a2e0
+       CALL 0x00225218
+       PUSH RBP
+       XOR EAX,EAX
+       CMP EDI,0x3
+       SETZ AL
+       ADD EAX,0x1
+       MOV RBP,RSP
+       POP RBP
+       XOR EDI,EDI
+       JMP 0x002254b0
+   __pfx_entry_offset_pascal  @0015a300
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+   entry_offset_pascal  @0015a310
+       CALL 0x00225218
+       CMP ESI,0x1000
+       PUSH RBP
+       SETZ DL
+       XOR EAX,EAX
+       CMP EDI,0x3
+       SETZ AL
+       MOV RBP,RSP
+       AND RAX,RDX
+       POP RBP
+       XOR EDX,EDX
+       XOR ESI,ESI
+       XOR EDI,EDI
+       JMP 0x002254b0
+   __pfx_entry_size_pascal  @0015a340
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+   entry_size_pascal  @0015a350
+       CALL 0x00225218
+       PUSH RBP
+       XOR EAX,EAX
+       CMP EDI,0x3
+       SETZ AL
+       LEA RAX,[0x8 + RAX*0x8]
+       MOV RBP,RSP
+       POP RBP
+       XOR EDI,EDI
+       JMP 0x002254b0
+   __pfx_index_bits_pascal  @0015a5f0
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+       NOP
+   index_bits_pascal  @0015a600
+       CALL 0x00225218
+       CMP EDI,0x3
+       JBE 0x0015a63e
+       XOR EAX,EAX
+       CMP EDI,0x4
+       JZ 0x0015a61a
+       XOR ESI,ESI
+       XOR EDI,EDI
+       JMP 0x002254b0
+       MOV EAX,0x9
+       CMP ESI,0x1000
+       JZ 0x0015a611
+       XOR EAX,EAX
+       CMP ESI,0x10000
+       SETZ AL
+       LEA EAX,[RAX + RAX*0x4]
+       XOR ESI,ESI
+       XOR EDI,EDI
+       JMP 0x002254b0
+       PUSH RBP

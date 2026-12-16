@@ -122,6 +122,90 @@ class CudaMatrixTests(unittest.TestCase):
                     self.assertIn(f"WORKLOAD_{verdict} memcpy2d_and_host_register", output.getvalue())
                     self.assertFalse(lib.buffers)
 
+    def test_linear_transfers_reject_interior_corruption(self):
+        for optimization in (0, 1):
+            for corrupt in (False, True):
+                with self.subTest(optimization=optimization, corrupt=corrupt):
+                    matrix = load_matrix(optimization)
+                    lib = PitchedRuntime("strided")
+
+                    def copy(dst, src, size, kind, *stream):
+                        ctypes.memmove(dst, src, size)
+                        if corrupt and kind == 2 and dst._type_ is not ctypes.c_char:
+                            dst[len(dst) // 2] ^= 1
+                        return 0
+
+                    lib.cudaMemcpy = lib.cudaMemcpyAsync = copy
+                    lib.cudaMallocHost = lib.cudaMalloc
+                    lib.cudaFreeHost = lib.cudaFree
+                    lib.cudaMallocAsync = lambda out, size, s: lib.cudaMalloc(out, size)
+                    lib.cudaFreeAsync = lambda ptr, s: lib.cudaFree(ptr)
+                    lib.cudaMemsetAsync = lambda ptr, val, size, s: lib.cudaMemset(ptr, val, size)
+                    for name in ("cudaStreamCreate", "cudaStreamWaitEvent", "cudaStreamSynchronize",
+                                 "cudaEventCreate", "cudaEventRecord", "cudaEventSynchronize",
+                                 "cudaEventElapsedTime"):
+                        setattr(lib, name, Mock(return_value=0))
+                    output = io.StringIO()
+                    with (
+                        patch.object(matrix, "_find_lib", return_value=lib),
+                        patch.object(matrix.multiprocessing, "get_context"),
+                        contextlib.redirect_stdout(output),
+                    ):
+                        matrix.main()
+                    for name, index in (("streams_events_pinned", 2048), ("cuda_malloc_async", 2048),
+                                        ("memcpy2d_and_host_register", 512)):
+                        if corrupt:
+                            self.assertRegex(output.getvalue(), rf"WORKLOAD_FAIL {name} .*\[{index}\]")
+                        else:
+                            self.assertIn(f"WORKLOAD_PASS {name} ", output.getvalue())
+                    self.assertFalse(lib.buffers)
+
+    def test_vmm_and_ipc_parent_check_the_whole_reply(self):
+        for optimization in (0, 1):
+            for corrupt in (False, True):
+                with self.subTest(optimization=optimization, corrupt=corrupt):
+                    matrix = load_matrix(optimization)
+                    rt = FakeLibrary(status=37)
+                    rt.cudaSetDevice = lambda device: 0
+                    cu = FakeLibrary()
+                    replies = iter((0xCAFE0000, 0xFEED0000))
+
+                    def granularity(out, prop, flags):
+                        out._obj.value = 65536
+                        return 0
+
+                    def download(dst, ptr, size):
+                        self.assertEqual(size, ctypes.sizeof(dst))
+                        base = next(replies)
+                        dst[:] = [base + i for i in range(len(dst))]
+                        if corrupt:
+                            dst[513] ^= 1
+                        return 0
+
+                    cu.cuMemGetAllocationGranularity = granularity
+                    cu.cuMemcpyDtoH_v2 = download
+                    processes = Mock()
+                    processes.Process.return_value.is_alive.return_value = False
+                    processes.Process.return_value.exitcode = 0
+                    processes.Queue.return_value.get.return_value = ("OK", "mem_and_event_ipc_ok")
+                    output = io.StringIO()
+
+                    def find_lib(names):
+                        return cu if "libcuda.so.1" in names else rt
+
+                    with (
+                        patch.object(matrix, "_find_lib", side_effect=find_lib),
+                        patch.object(matrix.multiprocessing, "get_context", return_value=processes),
+                        contextlib.redirect_stdout(output),
+                    ):
+                        matrix.main()
+                    self.assertIn("cuMemUnmap", cu.calls)
+                    for name in ("cuda_vmm", "cuda_ipc_mem_and_event"):
+                        if corrupt:
+                            self.assertRegex(output.getvalue(), rf"WORKLOAD_FAIL {name} .*\[513\]")
+                        else:
+                            self.assertIn(f"WORKLOAD_PASS {name} ", output.getvalue())
+
     def test_child_workers_stop_at_failed_cuda_calls(self):
         for optimization in (0, 1):
             with self.subTest(optimization=optimization):
@@ -297,6 +381,17 @@ class CudaIpcOrderTests(unittest.TestCase):
                     self.assertLess(
                         driver.calls.index("cuCtxSynchronize"), driver.calls.index("cuIpcCloseMemHandle")
                     )
+
+    def test_corrupt_ipc_input_is_rejected_before_overwrite(self):
+        for optimization in (0, 1):
+            with self.subTest(optimization=optimization):
+                driver = IpcDriver(producer_ready=True)
+                driver.memory[511] ^= 1
+                status, message = self.run_child(driver, optimization)
+                self.assertEqual(status, "ERR")
+                self.assertIn("[511]", message)
+                self.assertNotIn("cuMemcpyHtoD_v2", driver.calls)
+                self.assertIn("cuIpcCloseMemHandle", driver.calls)
 
     def test_failed_wait_cannot_touch_shared_data_and_releases_imports(self):
         for optimization in (0, 1):

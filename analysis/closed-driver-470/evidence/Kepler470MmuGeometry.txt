@@ -1,0 +1,630 @@
+Kepler's MMU against the repository's Maxwell1 MMU V1
+
+470 UVM source: /tmp/opencode/kepler-470/uvm
+repository:     /mnt/build/src/github/nvdriver
+
+=== 0. source identity ===
+  a16a267691114ed45a6e96e39481d54abca6d9f0f548c1e662263711bc27e700  /tmp/opencode/kepler-470/uvm/uvm_kepler_mmu.c
+  b47238a67ab3f9cd7378462af76e0734583888664776c181c7a734d3b7932b7f  /tmp/opencode/kepler-470/uvm/uvm_hal.c
+  2d39f3cdd775185712e41015a3a8723d77c327b94d60ec61783acc550b9f602a  /mnt/build/src/github/nvdriver/abi/mmu/maxwell_mmu.c
+  dcb6372388b4ebb17721d24189aa0327f0356320544365d9bc6f61b3b2d5a563  /mnt/build/src/github/nvdriver/src/nvidia/src/uvm/mmu_v1.rs
+
+=== 1. the interface both architectures use ===
+  the 470 UVM's per-architecture MMU vtable: uvm_mmu_mode_hal_struct
+    make_pte
+    make_sked_reflected_pte
+    make_sparse_pte
+    unmapped_pte
+    poisoned_pte
+    make_pde
+    entry_size
+    entries_per_index
+    entry_offset
+    index_bits
+    num_va_bits
+    allocation_size
+    page_table_depth
+    page_sizes
+
+=== 2. the architecture chain the 470 UVM builds ===
+  uvm_hal.c's arch_table, and uvm_hal.c's ops_init_from_parent,
+  which copies each architecture's unset operations from its parent.
+  The chain is a *parent* chain, so an architecture that does not
+  set an operation inherits it.
+    GK100    parent=(root)   mmu_mode_hal=uvm_hal_mmu_mode_kepler
+    GK110    parent=GK100    mmu_mode_hal=(inherited)
+    GK200    parent=GK110    mmu_mode_hal=(inherited)
+    GM000    parent=GK200    mmu_mode_hal=(inherited)
+    GM200    parent=GM000    mmu_mode_hal=(inherited)
+    GP100    parent=GM200    mmu_mode_hal=uvm_hal_mmu_mode_pascal
+    GV100    parent=GP100    mmu_mode_hal=uvm_hal_mmu_mode_volta
+    TU100    parent=GV100    mmu_mode_hal=uvm_hal_mmu_mode_turing
+    GA100    parent=TU100    mmu_mode_hal=uvm_hal_mmu_mode_ampere
+
+=== 3. Kepler's two instances of that vtable ===
+  kepler_64_mmu_mode_hal:
+    make_pte
+    make_sked_reflected_pte
+    make_sparse_pte
+    unmapped_pte
+    poisoned_pte
+    make_pde
+    entry_size
+    index_bits
+    entries_per_index
+    entry_offset
+    num_va_bits
+    allocation_size
+    page_table_depth
+    page_sizes
+  kepler_128_mmu_mode_hal:
+    make_pte
+    make_sked_reflected_pte
+    make_sparse_pte
+    unmapped_pte
+    poisoned_pte
+    make_pde
+    entry_size
+    index_bits
+    entries_per_index
+    entry_offset
+    num_va_bits
+    allocation_size
+    page_table_depth
+    page_sizes
+
+=== 4. Kepler's geometry (uvm_kepler_mmu.c) ===
+  --- entries_per_index_kepler ---
+    entries_per_index_kepler(NvU32 depth)
+    {
+        UVM_ASSERT(depth < 2);
+        if (depth == 0)
+            return 2;
+        return 1;
+    }
+  --- entry_offset_kepler ---
+    entry_offset_kepler(NvU32 depth, NvU32 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        if (page_size == UVM_PAGE_SIZE_4K && depth == 0)
+            return MMU_SMALL;
+        return MMU_BIG;
+    }
+  --- entry_size_kepler ---
+    entry_size_kepler(NvU32 depth)
+    {
+        UVM_ASSERT(depth < 2);
+        return 8;
+    }
+  --- index_bits_kepler_64 ---
+    index_bits_kepler_64(NvU32 depth, NvU32 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        UVM_ASSERT(page_size == UVM_PAGE_SIZE_4K ||
+                   page_size == UVM_PAGE_SIZE_64K ||
+                   (depth == 0 && page_size == UVM_PAGE_SIZE_AGNOSTIC));
+
+        if (depth == 0) {
+            return 14;
+        }
+        else {
+            if (page_size == UVM_PAGE_SIZE_4K)
+                return 14;
+            else
+                return 10;
+        }
+    }
+  --- index_bits_kepler_128 ---
+    index_bits_kepler_128(NvU32 depth, NvU32 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        UVM_ASSERT(page_size == UVM_PAGE_SIZE_4K ||
+                   page_size == UVM_PAGE_SIZE_128K ||
+                   (depth == 0 && page_size == UVM_PAGE_SIZE_AGNOSTIC));
+
+        if (depth == 0) {
+            return 13;
+        }
+        else {
+            if (page_size == UVM_PAGE_SIZE_4K)
+                return 15;
+            else
+                return 10;
+        }
+    }
+  --- num_va_bits_kepler ---
+    num_va_bits_kepler(void)
+    {
+        return 40;
+    }
+  --- allocation_size_kepler_64 ---
+    allocation_size_kepler_64(NvU32 depth, NvU32 page_size)
+    {
+        return entry_size_kepler(depth) << index_bits_kepler_64(depth, page_size);
+    }
+  --- allocation_size_kepler_128 ---
+    allocation_size_kepler_128(NvU32 depth, NvU32 page_size)
+    {
+        return entry_size_kepler(depth) << index_bits_kepler_128(depth, page_size);
+    }
+  --- page_table_depth_kepler ---
+    page_table_depth_kepler(NvU32 page_size)
+    {
+        return 1;
+    }
+  --- page_sizes_kepler_64 ---
+    page_sizes_kepler_64(void)
+    {
+        return UVM_PAGE_SIZE_64K | UVM_PAGE_SIZE_4K;
+    }
+  --- page_sizes_kepler_128 ---
+    page_sizes_kepler_128(void)
+    {
+        return UVM_PAGE_SIZE_128K | UVM_PAGE_SIZE_4K;
+    }
+
+=== 5. the shipped 580 Maxwell counterparts (abi/mmu/maxwell_mmu.c) ===
+  --- entries_per_index_kepler == entries_per_index_maxwell ---
+    normalized source bodies match: yes
+    entries_per_index_maxwell(NvU32 depth)
+    {
+        UVM_ASSERT(depth < 2);
+        if (depth == 0)
+            return 2;
+        return 1;
+    }
+  --- entry_offset_kepler == entry_offset_maxwell ---
+    normalized source bodies match: yes
+    entry_offset_maxwell(NvU32 depth, NvU64 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        if (page_size == UVM_PAGE_SIZE_4K && depth == 0)
+            return MMU_SMALL;
+        return MMU_BIG;
+    }
+  --- big_half_pde_kepler == big_half_pde_maxwell ---
+    normalized source bodies match: yes
+    big_half_pde_maxwell(uvm_mmu_page_table_alloc_t *phys_alloc)
+    {
+        NvU64 pde_bits = 0;
+        if (phys_alloc != NULL) {
+           NvU64 address = phys_alloc->addr.address >> NV_MMU_PDE_ADDRESS_SHIFT;
+           pde_bits |= HWCONST64(_MMU, PDE, VOL_BIG, TRUE);
+           switch (phys_alloc->addr.aperture) {
+               case UVM_APERTURE_SYS:
+                   pde_bits |= HWCONST64(_MMU, PDE, APERTURE_BIG, SYSTEM_COHERENT_MEMORY) |
+                               HWVALUE64(_MMU, PDE, ADDRESS_BIG_SYS, address);
+                   break;
+               case UVM_APERTURE_VID:
+                   pde_bits |= HWCONST64(_MMU, PDE, APERTURE_BIG, VIDEO_MEMORY) |
+                               HWVALUE64(_MMU, PDE, ADDRESS_BIG_VID, phys_alloc->addr.address >> NV_MMU_PDE_ADDRESS_SHIFT);
+                   break;
+               default:
+                   UVM_ASSERT_MSG(0, "Invalid big aperture: %d\n", phys_alloc->addr.aperture);
+                   break;
+            }
+        }
+        return pde_bits;
+    }
+  --- small_half_pde_kepler == small_half_pde_maxwell ---
+    normalized source bodies match: yes
+    small_half_pde_maxwell(uvm_mmu_page_table_alloc_t *phys_alloc)
+    {
+        NvU64 pde_bits = 0;
+        if (phys_alloc != NULL) {
+            NvU64 address = phys_alloc->addr.address >> NV_MMU_PDE_ADDRESS_SHIFT;
+            pde_bits |= HWCONST64(_MMU, PDE, VOL_SMALL, TRUE);
+            switch (phys_alloc->addr.aperture) {
+                case UVM_APERTURE_SYS:
+                    pde_bits |= HWCONST64(_MMU, PDE, APERTURE_SMALL, SYSTEM_COHERENT_MEMORY) |
+                                HWVALUE64(_MMU, PDE, ADDRESS_SMALL_SYS, address);
+                    break;
+                case UVM_APERTURE_VID:
+                    pde_bits |= HWCONST64(_MMU, PDE, APERTURE_SMALL, VIDEO_MEMORY) |
+                                HWVALUE64(_MMU, PDE, ADDRESS_SMALL_VID, address);
+                    break;
+                default:
+                    UVM_ASSERT_MSG(0, "Invalid small aperture: %d\n", phys_alloc->addr.aperture);
+                    break;
+            }
+        }
+        return pde_bits;
+    }
+  --- make_pde_kepler == make_pde_maxwell ---
+    normalized source bodies match: yes
+    make_pde_maxwell(void *entry,
+                                 uvm_mmu_page_table_alloc_t **phys_allocs,
+                                 uvm_page_directory_t *dir,
+                                 NvU32 child_index)
+    {
+        NvU64 pde_bits = 0;
+
+        UVM_ASSERT(dir);
+        UVM_ASSERT(dir->depth == 0);
+
+        pde_bits |= HWCONST64(_MMU, PDE, SIZE, FULL);
+        pde_bits |= big_half_pde_maxwell(phys_allocs[MMU_BIG]) | small_half_pde_maxwell(phys_allocs[MMU_SMALL]);
+
+        *(NvU64 *)entry = pde_bits;
+    }
+  --- entry_size_kepler == entry_size_maxwell ---
+    normalized source bodies match: yes
+    entry_size_maxwell(NvU32 depth)
+    {
+        UVM_ASSERT(depth < 2);
+        return 8;
+    }
+  --- index_bits_kepler_64 == index_bits_maxwell_64 ---
+    normalized source bodies match: yes
+    index_bits_maxwell_64(NvU32 depth, NvU64 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        UVM_ASSERT(page_size == UVM_PAGE_SIZE_4K ||
+                   page_size == UVM_PAGE_SIZE_64K ||
+                   (depth == 0 && page_size == UVM_PAGE_SIZE_AGNOSTIC));
+
+        if (depth == 0) {
+            return 14;
+        }
+        else {
+            if (page_size == UVM_PAGE_SIZE_4K)
+                return 14;
+            else
+                return 10;
+        }
+    }
+  --- index_bits_kepler_128 == index_bits_maxwell_128 ---
+    normalized source bodies match: yes
+    index_bits_maxwell_128(NvU32 depth, NvU64 page_size)
+    {
+        UVM_ASSERT(depth < 2);
+        UVM_ASSERT(page_size == UVM_PAGE_SIZE_4K ||
+                   page_size == UVM_PAGE_SIZE_128K ||
+                   (depth == 0 && page_size == UVM_PAGE_SIZE_AGNOSTIC));
+
+        if (depth == 0) {
+            return 13;
+        }
+        else {
+            if (page_size == UVM_PAGE_SIZE_4K)
+                return 15;
+            else
+                return 10;
+        }
+    }
+  --- num_va_bits_kepler == num_va_bits_maxwell ---
+    normalized source bodies match: yes
+    num_va_bits_maxwell(void)
+    {
+        return 40;
+    }
+  --- allocation_size_kepler_64 == allocation_size_maxwell_64 ---
+    normalized source bodies match: yes
+    allocation_size_maxwell_64(NvU32 depth, NvU64 page_size)
+    {
+        return entry_size_maxwell(depth) << index_bits_maxwell_64(depth, page_size);
+    }
+  --- allocation_size_kepler_128 == allocation_size_maxwell_128 ---
+    normalized source bodies match: yes
+    allocation_size_maxwell_128(NvU32 depth, NvU64 page_size)
+    {
+        return entry_size_maxwell(depth) << index_bits_maxwell_128(depth, page_size);
+    }
+  --- page_table_depth_kepler == page_table_depth_maxwell ---
+    normalized source bodies match: yes
+    page_table_depth_maxwell(NvU64 page_size)
+    {
+        return 1;
+    }
+  --- page_sizes_kepler_128 == page_sizes_maxwell_128 ---
+    normalized source bodies match: yes
+    page_sizes_maxwell_128(void)
+    {
+        return UVM_PAGE_SIZE_128K | UVM_PAGE_SIZE_4K;
+    }
+  --- page_sizes_kepler_64 == page_sizes_maxwell_64 ---
+    normalized source bodies match: yes
+    page_sizes_maxwell_64(void)
+    {
+        return UVM_PAGE_SIZE_64K | UVM_PAGE_SIZE_4K;
+    }
+  --- unmapped_pte_kepler == unmapped_pte_maxwell ---
+    normalized source bodies match: yes
+    unmapped_pte_maxwell(NvU64 page_size)
+    {
+        // Setting the privilege bit on an otherwise-zeroed big PTE causes the
+        // corresponding 4k PTEs to be ignored. This allows the invalidation of a
+        // mixed PDE range to be much faster.
+        if (page_size == UVM_PAGE_SIZE_4K)
+            return 0;
+
+        // When VALID == 0, MMU still reads the VOL and PRIV fields. VOL == 1
+        // indicates that the PTE is sparse, so make sure we don't use it.
+        return HWCONST64(_MMU, PTE, VALID,     FALSE) |
+               HWCONST64(_MMU, PTE, PRIVILEGE, TRUE)  |
+               HWCONST64(_MMU, PTE, VOL,       FALSE);
+    }
+  --- make_pte_kepler == make_pte_maxwell ---
+    normalized source bodies match: yes
+    make_pte_maxwell(uvm_aperture_t aperture, NvU64 address, uvm_prot_t prot, NvU64 flags)
+    {
+        NvU64 pte_bits = 0;
+        NvU8 aperture_bits = 0;
+
+        UVM_ASSERT(prot != UVM_PROT_NONE);
+        UVM_ASSERT((flags & ~UVM_MMU_PTE_FLAGS_MASK) == 0);
+
+        // valid 0:0
+        pte_bits |= HWCONST64(_MMU, PTE, VALID, TRUE);
+
+        // privilege 1:1
+        pte_bits |= HWCONST64(_MMU, PTE, PRIVILEGE, FALSE);
+
+        // read-only 2:2 (used by everything except L1 and GCC)
+        if (prot == UVM_PROT_READ_ONLY)
+            pte_bits |= HWCONST64(_MMU, PTE, READ_ONLY, TRUE);
+        else
+            pte_bits |= HWCONST64(_MMU, PTE, READ_ONLY, FALSE);
+
+        // encrypted 3:3
+        pte_bits |= HWCONST64(_MMU, PTE, ENCRYPTED, FALSE);
+
+        address >>= NV_MMU_PTE_ADDRESS_SHIFT;
+        if (aperture == UVM_APERTURE_SYS) {
+            // sys address 31:4
+            pte_bits |= HWVALUE64(_MMU, PTE, ADDRESS_SYS, address);
+        }
+        else {
+            // vid address 28:4
+            pte_bits |= HWVALUE64(_MMU, PTE, ADDRESS_VID, address);
+
+            // peer 29:31
+            if (aperture != UVM_APERTURE_VID)
+                pte_bits |= HWVALUE64(_MMU, PTE, ADDRESS_VID_PEER, UVM_APERTURE_PEER_ID(aperture));
+        }
+
+        // volatile 32:32
+        if (flags & UVM_MMU_PTE_FLAGS_CACHED)
+            pte_bits |= HWCONST64(_MMU, PTE, VOL, FALSE);
+        else
+            pte_bits |= HWCONST64(_MMU, PTE, VOL, TRUE);
+
+        // aperture 34:32
+        if (aperture == UVM_APERTURE_SYS)
+            aperture_bits = NV_MMU_PTE_APERTURE_SYSTEM_COHERENT_MEMORY;
+        else if (aperture == UVM_APERTURE_VID)
+            aperture_bits = NV_MMU_PTE_APERTURE_VIDEO_MEMORY;
+        else if (aperture >= UVM_APERTURE_PEER_0 && aperture <= UVM_APERTURE_PEER_7)
+            aperture_bits = NV_MMU_PTE_APERTURE_PEER_MEMORY;
+        else
+            UVM_ASSERT_MSG(NV_FALSE, "Invalid location: %d", aperture);
+
+        pte_bits |= HWVALUE64(_MMU, PTE, APERTURE, aperture_bits);
+
+        // lock 35:35
+        pte_bits |= HWCONST64(_MMU, PTE, LOCK, FALSE);
+
+        // kind 43:36
+        pte_bits |= HWCONST64(_MMU, PTE, KIND, PITCH);
+
+        // comptagline 61:44
+        pte_bits |= HWVALUE64(_MMU, PTE, COMPTAGLINE, 0);
+
+        // read disable 62:62 (used only by L1 and GCC)
+        pte_bits |= HWCONST64(_MMU, PTE, READ_DISABLE, FALSE);
+
+        // write disable 63:63 (used only by L1 and GCC: everything else uses READ_ONLY)
+        if (prot == UVM_PROT_READ_ONLY)
+            pte_bits |= HWCONST64(_MMU, PTE, WRITE_DISABLE, TRUE);
+        else
+            pte_bits |= HWCONST64(_MMU, PTE, WRITE_DISABLE, FALSE);
+
+        return pte_bits;
+    }
+  --- make_sked_reflected_pte_kepler == make_sked_reflected_pte_maxwell ---
+    normalized source bodies match: yes
+    make_sked_reflected_pte_maxwell(void)
+    {
+        NvU64 pte_bits = 0;
+
+        pte_bits |= HWCONST64(_MMU, PTE, VALID, TRUE);
+        pte_bits |= HWCONST64(_MMU, PTE, KIND, SMSKED_MESSAGE);
+
+        return pte_bits;
+    }
+  --- poisoned_pte_kepler == poisoned_pte_maxwell ---
+    normalized source bodies match: yes
+    poisoned_pte_maxwell(void)
+    {
+        // An invalid PTE is also fatal on Maxwell, but a PRIV violation will
+        // immediately identify bad PTE usage.
+
+        // Engines with priv accesses won't fault on the priv PTE, so add a backup
+        // mechanism using an impossible memory address. This will trigger an
+        // interrupt starting with GM20x. On earlier GPUs the upper bits will
+        // silently be dropped.
+        //
+        // This address has to fit within 37 bits (max address width of vidmem) and
+        // be aligned to page_size.
+        NvU64 phys_addr = 0x1bad000000ULL;
+        NvU64 pte_bits = make_pte_maxwell(UVM_APERTURE_VID, phys_addr, UVM_PROT_READ_ONLY, UVM_MMU_PTE_FLAGS_NONE);
+
+        return WRITE_HWCONST64(pte_bits, _MMU, PTE, PRIVILEGE, TRUE);
+    }
+  --- make_sparse_pte_kepler_unsupported == make_sparse_pte_maxwell_unsupported ---
+    normalized source bodies match: yes
+    make_sparse_pte_maxwell_unsupported(void)
+    {
+        UVM_ASSERT_MSG(0, "Sparse mappings unsupported on pre-Pascal GPUs\n");
+        return poisoned_pte_maxwell();
+    }
+
+=== 6. the repository's Maxwell1 MMU V1 (src/nvidia/src/uvm/mmu_v1.rs) ===
+    //! Exact Maxwell (GM10x/GM20x) 2-level 40-bit MMU V1 page-table entry encoders and geometry,
+    //! matching NVIDIA 580.178.04 `nvidia-uvm/uvm_maxwell_mmu.c` and `hwref/maxwell/gm107/dev_mmu.h`
+    //! bit-for-bit.
+    //!
+    //! Layout (`uvm_maxwell_mmu.c:25-35`):
+    //! - 64 KiB big page: Depth 0 = PDE (`39:26`, 14 bits), Depth 1 = PTE Big (`25:16`, 10 bits) / PTE 4K (`25:12`, 14 bits)
+    //! - 128 KiB big page: Depth 0 = PDE (`39:27`, 13 bits), Depth 1 = PTE Big (`26:17`, 10 bits) / PTE 4K (`26:12`, 15 bits)
+
+    use super::va_space::Protection;
+
+    pub const PAGE_4K: u64 = 1 << 12;
+    pub const PAGE_64K: u64 = 1 << 16;
+    pub const PAGE_128K: u64 = 1 << 17;
+    pub const NUM_VA_BITS: u32 = 40;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Aperture {
+        Video,
+        Peer(u8),
+        SystemCoherent,
+    }
+
+    /// `NV_MMU_PDE_*` (64-bit packed dual PDE: low u32 = BIG, high u32 = SMALL).
+    pub const PDE_APERTURE_BIG_VIDEO: u64 = 1;
+    pub const PDE_APERTURE_BIG_SYS_COHERENT: u64 = 2;
+    pub const PDE_APERTURE_SMALL_VIDEO: u64 = 1 << 32;
+    pub const PDE_APERTURE_SMALL_SYS_COHERENT: u64 = 2 << 32;
+    pub const PDE_VOL_SMALL_TRUE: u64 = 1 << 34;
+    pub const PDE_VOL_BIG_TRUE: u64 = 1 << 35;
+
+    /// `NV_MMU_PTE_*` (64-bit Maxwell MMU V1 PTE).
+    pub const PTE_VALID_TRUE: u64 = 1 << 0;
+    pub const PTE_PRIVILEGE_TRUE: u64 = 1 << 1;
+    pub const PTE_READ_ONLY_TRUE: u64 = 1 << 2;
+    pub const PTE_VOL_TRUE: u64 = 1 << 32;
+    pub const PTE_APERTURE_VIDEO: u64 = 0 << 33;
+    pub const PTE_APERTURE_PEER: u64 = 1 << 33;
+    pub const PTE_APERTURE_SYS_COHERENT: u64 = 2 << 33;
+    pub const PTE_WRITE_DISABLE_TRUE: u64 = 1 << 63;
+
+    pub const PTE_KIND_PITCH: u64 = 0x00;
+    pub const PTE_KIND_SMSKED_MESSAGE: u64 = 0xca;
+
+    /// Exact `index_bits_maxwell_64` / `index_bits_maxwell_128`.
+    #[inline]
+    pub const fn index_bits(depth: u32, page_size: u64, big_128k: bool) -> u32 {
+        match (depth, big_128k) {
+            (0, false) => 14,
+            (0, true) => 13,
+            (1, false) => {
+                if page_size == PAGE_4K {
+                    14
+                } else {
+                    10
+                }
+            }
+            (1, true) => {
+                if page_size == PAGE_4K {
+                    15
+                } else {
+                    10
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Exact `make_pde_maxwell` (`uvm_maxwell_mmu.c:64-124`).
+    #[inline]
+    pub const fn make_pde(big: Option<(u64, bool)>, small: Option<(u64, bool)>) -> u64 {
+        let mut pde = 0u64; // SIZE_FULL = 0
+        if let Some((phys, is_video)) = big {
+            let shifted = phys >> 12;
+            pde |= PDE_VOL_BIG_TRUE;
+            if is_video {
+                pde |= PDE_APERTURE_BIG_VIDEO | ((shifted & 0x01ff_ffff) << 4);
+            } else {
+                pde |= PDE_APERTURE_BIG_SYS_COHERENT | ((shifted & 0x0fff_ffff) << 4);
+            }
+        }
+        if let Some((phys, is_video)) = small {
+            let shifted = phys >> 12;
+            pde |= PDE_VOL_SMALL_TRUE;
+            if is_video {
+                pde |= PDE_APERTURE_SMALL_VIDEO | ((shifted & 0x01ff_ffff) << 36);
+            } else {
+                pde |= PDE_APERTURE_SMALL_SYS_COHERENT | ((shifted & 0x0fff_ffff) << 36);
+            }
+        }
+        pde
+    }
+
+    /// Exact `make_pte_maxwell` (`uvm_maxwell_mmu.c:213-287`).
+    #[inline]
+    pub const fn make_pte(aperture: Aperture, phys: u64, prot: Protection, cached: bool) -> u64 {
+        let mut pte = PTE_VALID_TRUE;
+        if matches!(prot, Protection::ReadOnly) {
+            pte |= PTE_READ_ONLY_TRUE | PTE_WRITE_DISABLE_TRUE;
+        }
+        let shifted = phys >> 12;
+        match aperture {
+            Aperture::SystemCoherent => {
+                pte |= ((shifted & 0x0fff_ffff) << 4) | PTE_APERTURE_SYS_COHERENT;
+            }
+            Aperture::Video => {
+                pte |= ((shifted & 0x01ff_ffff) << 4) | PTE_APERTURE_VIDEO;
+            }
+            Aperture::Peer(id) => {
+                pte |= ((shifted & 0x01ff_ffff) << 4) | (((id as u64) & 0x7) << 29) | PTE_APERTURE_PEER;
+            }
+        }
+        if !cached {
+            pte |= PTE_VOL_TRUE;
+        }
+        pte | (PTE_KIND_PITCH << 36)
+    }
+
+    /// Exact `make_sked_reflected_pte_maxwell` (`uvm_maxwell_mmu.c:289-297`).
+    #[inline]
+    pub const fn make_sked_reflected_pte() -> u64 {
+        PTE_VALID_TRUE | (PTE_KIND_SMSKED_MESSAGE << 36)
+    }
+
+    /// Exact `unmapped_pte_maxwell` (`uvm_maxwell_mmu.c:198-211`).
+    #[inline]
+    pub const fn unmapped_pte(page_size: u64) -> u64 {
+        if page_size == PAGE_4K {
+            0
+        } else {
+            PTE_PRIVILEGE_TRUE
+        }
+    }
+
+    /// Exact `poisoned_pte_maxwell` (`uvm_maxwell_mmu.c:299-315`).
+    #[inline]
+    pub const fn poisoned_pte() -> u64 {
+        const POISON_ADDR: u64 = 0x1bad000000;
+        make_pte(Aperture::Video, POISON_ADDR, Protection::ReadOnly, false) | PTE_PRIVILEGE_TRUE
+    }
+
+
+=== 7. the comparison ===
+  interface:  the same.  Both architectures fill the 470 UVM's
+              uvm_mmu_mode_hal_t, and the generic walk in uvm_mmu.c
+              uses it; the repository's mmu_v1.rs is Maxwell1's
+              instance of that same interface.
+  geometry:   the same.  Both are two-level (depth 0 PDE, depth 1 PTE),
+              use 8-byte entries, and have a 40-bit VA.  The 64 KiB
+              index widths are 14/14/10 and the 128 KiB widths are
+              13/15/10 in both; both support 64 KiB / 128 KiB big
+              pages plus 4 KiB pages.
+  PDE construction:  the same.  The paired big-half, small-half, and
+              make_pde source bodies match after generation names and
+              the 580 callback's API-only arguments are normalized.
+  PTE construction:  the same.  The paired make_pte, unmapped-pte,
+              reflected-pte, poisoned-pte, and sparse-pte source bodies
+              match after the same limited normalization.
+  470 inheritance:   GM000 (Maxwell1) and GM200 (Maxwell2) inherit
+              Kepler's mmu_mode_hal,
+              so the 470 driver itself uses Kepler's implementation
+              for Maxwell1 as well as Kepler.
+  repository format tag: MmuFormat::Ver1 for both Kepler and Maxwell1.
+              This is the repository's page-table format classification;
+              it is not a claim about a separate formal NVIDIA GMMU
+              version number for Kepler.
+  plan decision:     `reuse`, with interface [1, 0] matching the
+              Maxwell1 reference interface [1, 0].
+

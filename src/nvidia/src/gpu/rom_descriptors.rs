@@ -1,6 +1,8 @@
-//! Owned CPU-image subset of `_nv060125rm` and `_nv059939rm`.
+//! Owned CPU-image subset of `_nv060125rm`, and the `_nv059939rm` IFR decode
+//! that the CPU image and the PROM reader (`rom_prom`) share.
 //! Creates immutable metadata; it neither selects a winning source nor patches ROM.
-use super::rom_validate::{byte, dword, npde, word, SafetyError};
+use super::rom_validate::{byte, dword, is_image_signature, npde, word, SafetyError};
+use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Descriptor {
     pub relative_offset: u32,
@@ -32,53 +34,88 @@ impl From<SafetyError> for Error {
         Self::Safety(value)
     }
 }
-fn accepted_signature(data: &[u8], offset: u32) -> Result<bool, Error> {
-    Ok([0xaa55, 0x4e56, 0xbb77].contains(&word(data, offset)?))
-}
-fn lookup_base(data: &[u8]) -> Result<u32, Error> {
-    // Selected GV100 VBIOS +118 is `_nv059939rm`.
-    let mut base = 0;
-    if dword(data, 0)? == 0x4947564e {
-        let header = dword(data, 4)?;
-        match (header >> 8) as u8 {
-            1 | 2 => {
-                base = dword(data, ((header >> 16) & 0x7fff) + 4)?;
+/// `_nv059939rm` (VBIOS+0x118), the one IFR decode for both sources: the
+/// image base behind an `NVGI` prefix, 0 without one, or stock's status (0x56
+/// unknown version, 0x25 no `RFRD` in the version-3 directory, 0x1e misaligned
+/// base). Each caller maps the status: `_nv060125rm` records diagnostic 0x24
+/// and `_nv016399rm` returns 0x1f.
+///
+/// `read(offset, width)` is the source's little-endian accessor
+/// (`_nv054392rm`). Stock reads 0, 4 and 8 before it tests the magic.
+/// `prefetch` keeps those reads for the PROM, where each one is an MMIO access
+/// that can fail. The CPU image reads 4 and 8 only when the format uses them:
+/// stock's buffer reads are unchecked and cannot fail, so a bounded read past a
+/// short image must not fail where stock would not. An offset that overflows
+/// is `SafetyError::Bounds`.
+pub(super) fn lookup_base<E: From<SafetyError>>(
+    prefetch: bool,
+    read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
+) -> Result<Result<u32, NvStatus>, E> {
+    let magic = read(0, 4)?;
+    let early = if prefetch {
+        Some((read(4, 4)?, read(8, 4)?))
+    } else {
+        None
+    };
+    if magic != 0x4947564e {
+        return Ok(Ok(0));
+    }
+    let header = match early {
+        Some((header, _)) => header,
+        None => read(4, 4)?,
+    };
+    let base = match (header >> 8) as u8 {
+        1 | 2 => read(((header >> 16) & 0x7fff) + 4, 4)?,
+        3 => {
+            let pointer = match early {
+                Some((_, pointer)) => pointer,
+                None => read(8, 4)?,
+            };
+            let directory = read(pointer & 0xfffff, 4)?;
+            let at = |n: u32| directory.checked_add(n).ok_or(SafetyError::Bounds);
+            if read(at(0x1000)?, 4)? != 0x44524652 {
+                return Ok(Err(NvStatus(0x25)));
             }
-            3 => {
-                let pointer = dword(data, dword(data, 8)? & 0xfffff)?;
-                if dword(
-                    data,
-                    pointer.checked_add(0x1000).ok_or(SafetyError::Bounds)?,
-                )? != 0x44524652
-                {
-                    return Err(Error::InvalidData(0x24));
-                }
-                base = dword(
-                    data,
-                    pointer.checked_add(0x1008).ok_or(SafetyError::Bounds)?,
-                )?;
-            }
-            _ => return Err(Error::InvalidData(0x24)),
+            read(at(0x1008)?, 4)?
         }
-        if base & 3 != 0 {
-            return Err(Error::InvalidData(0x24));
-        }
+        _ => return Ok(Err(NvStatus::NOT_SUPPORTED)),
+    };
+    if base & 3 != 0 {
+        return Ok(Err(NvStatus(0x1e)));
     }
-    Ok(base)
+    Ok(Ok(base))
 }
-fn image_base(data: &[u8]) -> Result<u32, Error> {
-    if accepted_signature(data, 0)? {
-        return Ok(0);
+/// The image base `_nv060125rm` parses from: 0 when offset 0 carries an image
+/// signature, else the `lookup_base` base when that base carries one. `Err`
+/// holds the base stock's failure path reads from: 0 when the lookup failed
+/// (stock writes its base only on success), else the looked-up base.
+pub(super) fn signed_base<E: From<SafetyError>>(
+    prefetch: bool,
+    read: &mut impl FnMut(u32, u32) -> Result<u32, E>,
+) -> Result<Result<u32, u32>, E> {
+    if is_image_signature(read(0, 2)?) {
+        return Ok(Ok(0));
     }
-    let base = lookup_base(data)?;
-    if !accepted_signature(data, base)? {
-        return Err(Error::InvalidData(0x24));
+    Ok(match lookup_base(prefetch, read)? {
+        Ok(base) if is_image_signature(read(base, 2)?) => Ok(base),
+        Ok(base) => Err(base),
+        Err(_) => Err(0),
+    })
+}
+/// `_nv054392rm` over a CPU image (source 1): `width` 2 or 4, bounded by the
+/// slice where stock's raw reads are not.
+fn image_read(data: &[u8]) -> impl FnMut(u32, u32) -> Result<u32, SafetyError> + '_ {
+    move |offset, width| {
+        if width == 2 {
+            word(data, offset).map(u32::from)
+        } else {
+            dword(data, offset)
+        }
     }
-    Ok(base)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Normalized {
-    pub status: nv_rs_abi::NvStatus,
+    pub status: NvStatus,
     pub bytes: usize,
 }
 /// Original `_nv016399rm`: strip a selected NVGI/RFRD prefix in place and
@@ -86,22 +123,20 @@ pub struct Normalized {
 /// The input slice is the current declared image length, not spare capacity.
 pub fn normalize_prefix(data: &mut [u8]) -> Result<Normalized, SafetyError> {
     let original_signature = word(data, 0)?;
-    let base = match lookup_base(data) {
+    let base = match lookup_base(false, &mut image_read(data))? {
         Ok(value) => value as usize,
-        Err(Error::InvalidData(_)) => {
+        Err(_) => {
             return Ok(Normalized {
-                status: nv_rs_abi::NvStatus(0x1f),
+                status: NvStatus(0x1f),
                 bytes: data.len(),
             })
         }
-        Err(Error::Safety(error)) => return Err(error),
-        Err(Error::Capacity) => unreachable!(),
     };
     let mut bytes = data.len();
-    if base != 0 && ![0xaa55, 0x4e56, 0xbb77].contains(&original_signature) {
+    if base != 0 && !is_image_signature(original_signature.into()) {
         if base > bytes {
             return Ok(Normalized {
-                status: nv_rs_abi::NvStatus(0x1f),
+                status: NvStatus(0x1f),
                 bytes,
             });
         }
@@ -109,10 +144,10 @@ pub fn normalize_prefix(data: &mut [u8]) -> Result<Normalized, SafetyError> {
         bytes -= base;
         data[bytes..].fill(0);
     }
-    let status = if [0xaa55, 0x4e56, 0xbb77].contains(&word(data, 0)?) {
-        nv_rs_abi::NvStatus::OK
+    let status = if is_image_signature(word(data, 0)?.into()) {
+        NvStatus::OK
     } else {
-        nv_rs_abi::NvStatus(0x25)
+        NvStatus(0x25)
     };
     Ok(Normalized { status, bytes })
 }
@@ -122,7 +157,22 @@ pub fn normalize_prefix(data: &mut [u8]) -> Result<Normalized, SafetyError> {
 /// their owner and must be reused outside this fresh construction function.
 /// Any error publishes no list. N is explicit storage capacity, not a parity cap.
 pub fn parse_owned_gv100<const N: usize>(data: &[u8]) -> Result<Descriptors<N>, Error> {
-    let base = image_base(data)?;
+    match walk_gv100(data, false)? {
+        Walk::Complete(list) => Ok(list),
+        Walk::Tail(_) => Err(SafetyError::Bounds.into()),
+    }
+}
+
+pub(super) enum Walk<const N: usize> {
+    Complete(Descriptors<N>),
+    Tail(usize),
+}
+
+/// During physical acquisition only, stop at a final, identified ISBN image
+/// before fetching its extension. Do not publish a partial descriptor list.
+#[inline(never)]
+pub(super) fn walk_gv100<const N: usize>(data: &[u8], allow_tail: bool) -> Result<Walk<N>, Error> {
+    let base = signed_base(false, &mut image_read(data))?.map_err(|_| Error::InvalidData(0x24))?;
     let mut result = Descriptors {
         image_base: base,
         entries: [Descriptor::default(); N],
@@ -145,6 +195,25 @@ pub fn parse_owned_gv100<const N: usize>(data: &[u8]) -> Result<Descriptors<N>, 
         let last = byte(data, header + 0x15)? >> 7;
         let (next_blocks, last, npde_flags) = npde(data, header, blocks, last)?;
         let code_type = byte(data, header + 0x14)?;
+        if allow_tail && last != 0 && code_type == 0x70 && base == 0 {
+            let end = offset
+                .checked_add(next_blocks * 512)
+                .ok_or(SafetyError::Bounds)? as usize;
+            if end > data.len() {
+                // Only a terminal NPDE with the same declared length in NPDS.
+                // The prefix already covers all previous images and this header.
+                if result.count == 0
+                    || result.count >= N
+                    || next_blocks != blocks
+                    || npde_flags & 4 == 0
+                    || dword(data, header)? != 0x5344504e
+                    || !is_image_signature(word(data, offset)?.into())
+                {
+                    return Err(SafetyError::Bounds.into());
+                }
+                return Ok(Walk::Tail(end));
+            }
+        }
         if code_type != 3 && npde_flags & 4 == 0 && checksummed_end <= offset {
             let end = offset
                 .checked_add(blocks * 512)
@@ -184,7 +253,7 @@ pub fn parse_owned_gv100<const N: usize>(data: &[u8]) -> Result<Descriptors<N>, 
         };
         result.count += 1;
         if last != 0 {
-            return Ok(result);
+            return Ok(Walk::Complete(result));
         }
         let next = offset
             .checked_add(next_blocks * 512)
@@ -333,3 +402,7 @@ mod tests {
         assert_eq!(&data[..2], &[0x55, 0xaa]);
     }
 }
+
+#[cfg(test)]
+#[path = "rom_ifr_tests.rs"]
+mod ifr_tests;

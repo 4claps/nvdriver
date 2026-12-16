@@ -83,7 +83,7 @@ extern void nv_rs_uvm_iface_pma_unregister_eviction_callbacks(void);
 extern u32 nv_rs_uvm_iface_init_fault_info(u64 device, u32 *replayable_sz_out, u32 *non_replayable_sz_out, u64 *bar0_vaddr_out, u64 *ring_cpu_out, u32 *handle_out);
 extern u32 nv_rs_uvm_iface_destroy_fault_info(u64 device);
 extern u32 nv_rs_uvm_iface_get_external_alloc_ptes(u64 va_space, u32 duped_handle, u64 offset, u64 size, u32 caching_type, u32 mapping_type, u32 format_type, u64 mapping_page_size, u64 *pte_buf, u64 pte_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
-extern u32 nv_rs_uvm_iface_get_external_alloc_phys_addrs(u64 va_space, u32 duped_handle, u64 offset, u64 size, u64 mapping_page_size, u64 *phys_buf, u64 phys_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
+extern u32 nv_rs_uvm_iface_get_external_alloc_phys_addrs(u64 va_space, u32 duped_handle, u64 offset, u64 size, u32 mapping_type, u64 mapping_page_size, u64 *phys_buf, u64 phys_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
 extern u32 nv_rs_uvm_iface_get_channel_resource_ptes(u64 va_space, u64 resource_descriptor, u64 offset, u64 size, u64 mapping_page_size, u64 *pte_buf, u64 pte_buf_bytes, u64 *num_written_out, u64 *num_remaining_out);
 extern u32 nv_rs_uvm_iface_pma_alloc_pages(u64 pma, u64 page_size, u64 *out_pages, size_t page_count);
 extern u32 nv_rs_uvm_iface_pma_pin_pages(u64 pma, const u64 *pages_ptr, size_t page_count, u64 page_size);
@@ -846,13 +846,22 @@ void nvUvmInterfacePmaUnregisterEvictionCallbacks(void *pPma)
 }
 EXPORT_SYMBOL(nvUvmInterfacePmaUnregisterEvictionCallbacks);
 
+/* UVM_PMA_ALLOCATE_CONTIGUOUS (nv_uvm_types.h:50). */
+#define NV_RS_PMA_CONTIGUOUS (1u << 6)
+
 NV_STATUS nvUvmInterfacePmaAllocPages(void *pPma,
 				      NvLength pageCount,
 				      NvU64 pageSize,
 				      UvmPmaAllocationOptions *pPmaAllocOptions,
 				      NvU64 *pPages)
 {
-	NV_STATUS st = nv_rs_uvm_iface_pma_alloc_pages(h2u(pPma), pageSize, pPages, (size_t)pageCount);
+	NV_STATUS st;
+
+	/* A contiguous request gives one base address in pPages[0]; refuse it, as the
+	 * Rust side writes pageCount entries (uvm_pmm_gpu.c:3396 passes one slot). */
+	if (pPmaAllocOptions && (pPmaAllocOptions->flags & NV_RS_PMA_CONTIGUOUS) && pageCount > 1)
+		return NV_ERR_NOT_SUPPORTED;
+	st = nv_rs_uvm_iface_pma_alloc_pages(h2u(pPma), pageSize, pPages, (size_t)pageCount);
 
 	if (st == NV_OK && pPmaAllocOptions)
 		pPmaAllocOptions->numPagesAllocated = pageCount;
@@ -884,7 +893,9 @@ void nvUvmInterfacePmaFreePages(void *pPma,
 				NvU64 pageSize,
 				NvU32 flags)
 {
-	(void)flags;
+	/* Contiguous allocs of more than one page are refused above; never read past pPages[0]. */
+	if ((flags & NV_RS_PMA_CONTIGUOUS) && pageCount > 1)
+		return;
 	(void)nv_rs_uvm_iface_pma_free_pages(h2u(pPma), pPages, (size_t)pageCount, pageSize);
 }
 EXPORT_SYMBOL(nvUvmInterfacePmaFreePages);
@@ -1466,6 +1477,7 @@ NV_STATUS nvUvmInterfaceGetExternalAllocPhysAddrs(uvmGpuAddressSpaceHandle vaSpa
 	if (!gpuExternalPhysAddrInfo)
 		return NV_ERR_INVALID_ARGUMENT;
 	st = nv_rs_uvm_iface_get_external_alloc_phys_addrs(h2u(vaSpace), hDupedMemory, offset, size,
+							   (u32)gpuExternalPhysAddrInfo->mappingType,
 							   gpuExternalPhysAddrInfo->mappingPageSize,
 							   gpuExternalPhysAddrInfo->physAddrBuffer,
 							   gpuExternalPhysAddrInfo->physAddrBufferSize,

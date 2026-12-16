@@ -29,8 +29,10 @@ pub const NOT_READY: NvStatus = NvStatus(0x55);
 pub const NOT_SUPPORTED: NvStatus = NvStatus(0x56);
 pub const OBJECT_NOT_FOUND: NvStatus = NvStatus(0x57);
 pub const OUT_OF_RANGE: NvStatus = NvStatus(0x5b);
+pub const PROTECTION_FAULT: NvStatus = NvStatus(0x5f);
 pub const STATE_IN_USE: NvStatus = NvStatus(0x63);
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
+pub const TIMEOUT_RETRY: NvStatus = NvStatus(0x66);
 /// A control on a resource that was invalidated because a resource it depends on went away.
 pub const RESOURCE_LOST: NvStatus = NvStatus(0x6e);
 /// What the FINN deserializer returns for a serialized request on these interfaces.

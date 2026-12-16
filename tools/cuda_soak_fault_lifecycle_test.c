@@ -32,6 +32,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -89,7 +90,7 @@ static uint32_t expected_digest(uint32_t count, uint32_t seed) {
     return h;
 }
 
-static const char PTX_KERNELS[] =
+static char PTX_KERNELS[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -207,6 +208,7 @@ static int worker_launch(int dev_ordinal, uint32_t words, uint32_t seed) {
     if (rc != CUDA_SUCCESS) return 10;
     rc = api.cuDeviceGet(&dev, dev_ordinal);
     if (rc != CUDA_SUCCESS) return 11;
+    ptx_retarget_for_device(PTX_KERNELS, dev);
     rc = api.cuCtxCreate(&ctx, 0, dev);
     if (rc != CUDA_SUCCESS) return 12;
     rc = api.cuModuleLoadData(&mod, PTX_KERNELS);
@@ -264,6 +266,7 @@ static int worker_sigkill(int dev_ordinal) {
 
     if (api.cuInit(0) != CUDA_SUCCESS) return 20;
     if (api.cuDeviceGet(&dev, dev_ordinal) != CUDA_SUCCESS) return 21;
+    ptx_retarget_for_device(PTX_KERNELS, dev);
     if (api.cuCtxCreate(&ctx, 0, dev) != CUDA_SUCCESS) return 22;
     if (api.cuModuleLoadData(&mod, PTX_KERNELS) != CUDA_SUCCESS) return 23;
     if (api.cuModuleGetFunction(&fn, mod, "spin_kernel") != CUDA_SUCCESS) return 24;
@@ -290,6 +293,7 @@ static int worker_xid31(int dev_ordinal) {
 
     if (api.cuInit(0) != CUDA_SUCCESS) return 30;
     if (api.cuDeviceGet(&dev, dev_ordinal) != CUDA_SUCCESS) return 31;
+    ptx_retarget_for_device(PTX_KERNELS, dev);
     if (api.cuCtxCreate(&ctx, 0, dev) != CUDA_SUCCESS) return 32;
     if (api.cuModuleLoadData(&mod, PTX_KERNELS) != CUDA_SUCCESS) return 33;
     if (api.cuModuleGetFunction(&fn, mod, "trigger_illegal_write") != CUDA_SUCCESS) return 34;

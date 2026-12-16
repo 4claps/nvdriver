@@ -66,7 +66,9 @@ pub enum PidQuery {
     Subdevice,
     /// A channel descendant (compute, 3D, copy, ... object) of this external class, on a channel of the GPU.
     ChannelObject(u32),
-    /// `MPS_COMPUTE` objects, or vGPU guests (`idType` 1): this driver has neither, so no client matches.
+    /// Clients holding an `MPS_COMPUTE` (`0x900e`) root-child object and a subdevice on the GPU.
+    MpsCompute,
+    /// vGPU guests (`idType` 1): this driver has none, so no client matches.
     Nothing,
 }
 
@@ -77,7 +79,8 @@ pub fn pid_query(params: &[u8]) -> Result<PidQuery, NvStatus> {
     }
     match (get(params, 0), get(params, 4)) {
         (0, CLASS_SUBDEVICE) => Ok(PidQuery::Subdevice),
-        (0, CLASS_MPS_COMPUTE) | (1, _) => Ok(PidQuery::Nothing),
+        (0, CLASS_MPS_COMPUTE) => Ok(PidQuery::MpsCompute),
+        (1, _) => Ok(PidQuery::Nothing),
         (0, class) => Ok(PidQuery::ChannelObject(class)),
         _ => Err(status::INVALID_ARGUMENT),
     }
@@ -191,7 +194,10 @@ mod tests {
             pid_query(&pids_request(0, 0xc7c0)),
             Ok(PidQuery::ChannelObject(0xc7c0))
         );
-        assert_eq!(pid_query(&pids_request(0, 0x900e)), Ok(PidQuery::Nothing));
+        assert_eq!(
+            pid_query(&pids_request(0, 0x900e)),
+            Ok(PidQuery::MpsCompute)
+        );
         assert_eq!(pid_query(&pids_request(1, 0xc7c0)), Ok(PidQuery::Nothing));
         assert_eq!(
             pid_query(&pids_request(2, 0x2080)),

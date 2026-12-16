@@ -314,14 +314,19 @@ fn original_escape_path_record() {
                                 ControlPlan::Done(status) => status,
                                 ControlPlan::Copy(size) => {
                                     // The oracle's user buffer is followed by zeroed slack.
+                                    // Stock 580.178.04 uses a fixed version string (strict mode).
+                                    let strict_store = super::client::VersionStore::new();
+                                    strict_store.set_strict_check(true);
                                     params.resize(params.len().max(size), 0);
-                                    server.control(
+                                    server.control_with_version(
                                         &caller,
                                         &control,
                                         &mut params[..size],
                                         &system,
                                         &mut objects,
                                         &mut last_writes,
+                                        &strict_store,
+                                        None,
                                     )
                                 }
                             };

@@ -1,0 +1,165 @@
+NVIDIA 470.256.02 proprietary RM-control OR-form dispatch catalogue
+================================================================
+
+module: analysis/closed-driver-470/nvidia.ko
+sha256: 4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
+
+Scope
+------
+control_id = descriptor | selector; subcommand is an immediate in R8D;
+the chip-HAL pointer is loaded from engine+0x170 and the body is
+chip_hal[slot].  The extraction is bounded to this exact form.
+
+Verified summary
+----------------
+raw byte-level candidate functions: 28
+exact dispatch call sites:           29
+generic class sites:                 25
+non-generic sites:                  4
+distinct dispatch functions:        17
+descriptor bases:                   2
+distinct chip-HAL slots:             5
+
+Descriptor bases and counts:
+  0x793ceb00: 2
+  0xd334df00: 27
+
+Chip-HAL slots and counts:
+  0x268: 2
+  0x5e8: 8
+  0x618: 11
+  0xa48: 5
+  0xd48: 3
+
+Generic class handlers
+----------------------
+Selector source class+0x1aa0; these are the 13 generic dispatch
+functions:
+  _nv009899rm      sites=2
+  _nv023708rm      sites=1
+  _nv023716rm      sites=4
+  _nv023790rm      sites=1
+  _nv024620rm      sites=2
+  _nv024958rm      sites=4
+  _nv024976rm      sites=1
+  _nv024992rm      sites=1
+  _nv025107rm      sites=3
+  _nv025133rm      sites=1
+  _nv025262rm      sites=1
+  _nv025345rm      sites=2
+  _nv038160rm      sites=2
+
+Non-generic dispatch functions
+------------------------------
+  _nv014334rm      sites=1
+  _nv020894rm      sites=1
+  _nv029446rm      sites=1
+  _nv031586rm      sites=1
+
+Exact dispatch call-site ledger
+-------------------------------
+function          entry      selector             desc       sub slot  OR      HAL load call    thunk
+----------------  ---------  -------------------  ---------  --- ----  ------  ------- ------  ------------------
+_nv009899rm       0x00490900  class+0x1aa0         0xd334df00   10 0x618  0x490a9e  0x490aa4  0x490aab  __x86_indirect_thunk_rax-0x4
+_nv009899rm       0x00490900  class+0x1aa0         0xd334df00   10 0x5e8  0x490cf1  0x490cf7  0x490cfe  __x86_indirect_thunk_rax-0x4
+_nv014334rm       0x0010b260  object+0x518         0x793ceb00    2 0x268  0x10b45a  0x10b460  0x10b467  __x86_indirect_thunk_rax-0x4
+_nv020894rm       0x003d32f0  object+0x860-1       0xd334df00   10 0x618  0x3d3449  0x3d345c  0x3d3463  __x86_indirect_thunk_rax-0x4
+_nv023708rm       0x004a52d0  class+0x1aa0         0xd334df00   10 0x618  0x4a5727  0x4a572d  0x4a5734  __x86_indirect_thunk_rax-0x4
+_nv023716rm       0x004a6230  class+0x1aa0         0xd334df00   10 0x618  0x4a65de  0x4a65e4  0x4a65eb  __x86_indirect_thunk_r10-0x4
+_nv023716rm       0x004a6230  class+0x1aa0         0xd334df00   10 0x5e8  0x4a6813  0x4a6819  0x4a6820  __x86_indirect_thunk_rax-0x4
+_nv023716rm       0x004a6230  class+0x1aa0         0xd334df00   10 0xd48  0x4a6859  0x4a685f  0x4a6866  __x86_indirect_thunk_rax-0x4
+_nv023716rm       0x004a6230  class+0x1aa0         0xd334df00   10 0x618  0x4a6b2b  0x4a6b31  0x4a6b38  __x86_indirect_thunk_rax-0x4
+_nv023790rm       0x004a4470  class+0x1aa0         0xd334df00   10 0x5e8  0x4a48ff  0x4a4905  0x4a490c  __x86_indirect_thunk_rax-0x4
+_nv024620rm       0x00492c10  class+0x1aa0         0xd334df00   10 0x618  0x493014  0x49301a  0x493021  __x86_indirect_thunk_rax-0x4
+_nv024620rm       0x00492c10  class+0x1aa0         0xd334df00   10 0x5e8  0x4930a5  0x4930ab  0x4930b2  __x86_indirect_thunk_r9-0x4
+_nv024958rm       0x004b75d0  class+0x1aa0         0xd334df00   10 0x618  0x4b7724  0x4b772a  0x4b7731  __x86_indirect_thunk_rax-0x4
+_nv024958rm       0x004b75d0  class+0x1aa0         0xd334df00   10 0x5e8  0x4b775c  0x4b7762  0x4b7769  __x86_indirect_thunk_rax-0x4
+_nv024958rm       0x004b75d0  class+0x1aa0         0xd334df00   10 0x618  0x4b7801  0x4b7807  0x4b780e  __x86_indirect_thunk_rax-0x4
+_nv024958rm       0x004b75d0  class+0x1aa0         0xd334df00   10 0x5e8  0x4b782e  0x4b7834  0x4b783b  __x86_indirect_thunk_rax-0x4
+_nv024976rm       0x00491b80  class+0x1aa0         0xd334df00   10 0x618  0x491d07  0x491d0d  0x491d14  __x86_indirect_thunk_rax-0x4
+_nv024992rm       0x004fbaa0  class+0x1aa0         0xd334df00    6 0xa48  0x4fbb13  0x4fbb19  0x4fbb20  __x86_indirect_thunk_rax-0x4
+_nv025107rm       0x00491f40  class+0x1aa0         0xd334df00   10 0x618  0x4922a1  0x4922a7  0x4922ae  __x86_indirect_thunk_rax-0x4
+_nv025107rm       0x00491f40  class+0x1aa0         0xd334df00   10 0x5e8  0x4927cd  0x4927d3  0x4927da  __x86_indirect_thunk_rax-0x4
+_nv025107rm       0x00491f40  class+0x1aa0         0xd334df00   10 0xd48  0x492a70  0x492a76  0x492a7d  __x86_indirect_thunk_rax-0x4
+_nv025133rm       0x004aa3f0  class+0x1aa0         0xd334df00   10 0x5e8  0x4aa597  0x4aa59d  0x4aa5a4  __x86_indirect_thunk_rax-0x4
+_nv025262rm       0x0048bd80  class+0x1aa0         0xd334df00    3 0xa48  0x48bdd7  0x48bddd  0x48bde4  __x86_indirect_thunk_rax-0x4
+_nv025345rm       0x00491330  class+0x1aa0         0xd334df00   10 0x618  0x4913ce  0x4913d4  0x4913db  __x86_indirect_thunk_rax-0x4
+_nv025345rm       0x00491330  class+0x1aa0         0xd334df00   10 0xd48  0x491405  0x49140b  0x491412  __x86_indirect_thunk_rax-0x4
+_nv029446rm       0x0057fb20  r13d(loop 0..9)      0x793ceb00    6 0xa48  0x57fb82  0x57fb95  0x57fb9c  __x86_indirect_thunk_rax-0x4
+_nv031586rm       0x000af270  object+0x860-1       0xd334df00    4 0xa48  0x0afc54  0x0afc61  0x0afc68  __x86_indirect_thunk_rax-0x4
+_nv038160rm       0x00506c00  class+0x1aa0         0xd334df00    3 0xa48  0x506c81  0x506c87  0x506c8e  __x86_indirect_thunk_rax-0x4
+_nv038160rm       0x00506c00  class+0x1aa0         0xd334df00    3 0x268  0x506cdb  0x506ce1  0x506ce8  __x86_indirect_thunk_rax-0x4
+
+GK104 chip-HAL body mapping
+slot       body              ELF st_value  Ghidra addr  size  installer        store
+---------- ----------------- ------------  -----------  -----  ---------------  ----------
+0x268      _nv020512rm        0x003ca580     0x004cbae0    223  _nv003106rm      0x8b2f7a
+0x5e8      _nv020303rm        0x003ee070     0x004ef5d0   2714  _nv003106rm      0x8b3704
+0x618      _nv020866rm        0x003eeb40     0x004f00a0   1866  _nv003106rm      0x8b3e70
+0xa48      _nv020367rm        0x003f2bf0     0x004f4150    413  _nv003105rm      0x8b8d62
+0xd48      _nv020305rm        0x008b2b60     0x009b40c0      2  _nv003105rm      0x8bd1f3
+
+GK104 field and branch verification
+----------------------------------
+tuple: architecture=0x0e, implementation=4, chip=GK104
+
+_nv003185rm maps (architecture,implementation)=(0x0e,4) to the
+uint16 chip-info field at +0x10:
+  8d29e0  cmp $0xe,%esi
+  8d29e7  cmp $0x4,%edx
+  8d29f5  mov $0xf,%eax
+  8d29fa  mov %ax,(%rdi)
+=> field10 = 0x000f
+
+The selected A0 class descriptor has iVar1=1 at descriptor+0x18;
+_nv023531rm therefore takes the matching class path.  The resulting
+field12 is 0x0000 (normal path selector 4 leaves the zero-initialized
+field unchanged; the alternate flag path selector 1 maps explicitly
+to zero through _nv003188rm).
+
+Slot 0xa48 path with field10=0x000f:
+  8b8d51  mov $1,%edx
+  8b8d56  mov %eax,%ecx
+  8b8d58  shl %cl,%edx           ; 1<<15 = 0x8000
+  8b8d5a  and $0x1ffb8000,%edx   ; 0x8000, nonzero
+  8b8d60  je 8b8d80              ; not taken
+  8b8d62  movq $0,0xa48(%r11)    ; _nv020367rm
+
+Slot 0xd48 path with field12=0x0000:
+  8bda03  movzwl 0x12(%rbx),%ecx ; 0
+  8bd304  mov %ecx,%eax
+  8bd306  shr $0x5,%ax
+  8bd30a  test %ax,%ax
+  8bd30d  je 8bd1e0              ; taken
+  8bd1e0  mov $1,%esi
+  8bd1e7  shl %cl,%edi           ; 1<<0 = 1
+  8bd1e9  test $0x3,%dil
+  8bd1ed  je 8bd750              ; not taken
+  8bd1f3  movq $0,0xd48(%r11)    ; _nv020305rm
+
+field12=0x0002 control: slot 0xd48 selects _nv020306rm at 0x8bd786;
+the recovered GK104 field12=0 path therefore selects _nv020305rm.
+
+Rejected candidates
+-------------------
+slot 0xd48: _nv020304rm, _nv020305rm, _nv020306rm
+  selected: _nv020305rm
+slot 0xa48: _nv020366rm, _nv020367rm, _nv020368rm
+  selected: _nv020367rm
+
+Extraction method
+----------------
+1. Parse the ELF .symtab/.text and relocations with the repository's
+   existing analysis/closed-driver-470/tools/find_kepler_hal_bodies.py.
+2. Byte-scan function bodies for OR-to-ECX, immediate-R8D, and +0x170
+   patterns, yielding a 28-function superset.
+3. Disassemble each candidate with objdump and retain calls whose
+   nearest RSI definition is engine+0x170, nearest ECX definition is
+   OR $descriptor,%ecx, nearest R8D definition is an immediate, and
+   whose slot load is mov slot(%rsi),%reg followed by an x86-64
+   indirect-thunk call.
+4. Resolve selector sources, verify the expected 29/25/4/17/2/5
+   inventory, then evaluate _nv003105rm's closed CFG with
+   field10=0x000f and field12=0x0000.
+
+END

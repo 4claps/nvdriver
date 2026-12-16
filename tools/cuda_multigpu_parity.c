@@ -411,17 +411,17 @@ int main(void) {
         rc_en_bwd[g] = -1;
     }
 
-    /* Ring cuMemcpyPeer results (fwd: g -> next, bwd: next -> g). */
-    CUresult rc_ring_cpy_fwd[MAX_GPUS], rc_ring_cpy_bwd[MAX_GPUS];
-    int ring_cpy_fwd_ok[MAX_GPUS], ring_cpy_bwd_ok[MAX_GPUS];
-    uint64_t ring_cpy_fwd_digest[MAX_GPUS], ring_cpy_bwd_digest[MAX_GPUS];
-    memset(ring_cpy_fwd_ok, 0, sizeof(ring_cpy_fwd_ok));
-    memset(ring_cpy_bwd_ok, 0, sizeof(ring_cpy_bwd_ok));
-    memset(ring_cpy_fwd_digest, 0, sizeof(ring_cpy_fwd_digest));
-    memset(ring_cpy_bwd_digest, 0, sizeof(ring_cpy_bwd_digest));
-    for (int g = 0; g < MAX_GPUS; g++) {
-        rc_ring_cpy_fwd[g] = -1;
-        rc_ring_cpy_bwd[g] = -1;
+    /* A skipped call has rc -1. Keep the allocation status separate from the
+     * copy: the first allocation after enabling peer access can itself fail. */
+    struct ring_copy {
+        CUresult ctx, alloc, copy, sync, dtoh, release;
+        int ok;
+        uint64_t digest;
+    } ring[MAX_GPUS][2];
+    for (int g = 0; g < ngpus; g++) {
+        ring[g][0] = ring[g][1] = (struct ring_copy){
+            .ctx = -1, .alloc = -1, .copy = -1, .sync = -1, .dtoh = -1, .release = -1,
+        };
     }
 
     /* Ring AllReduce via cuMemcpyPeer results. */
@@ -486,38 +486,26 @@ int main(void) {
         all_ring_cpy_ok = 1;
         for (int g = 0; g < ngpus; g++) {
             int next = (g + 1) % ngpus;
-            CUdeviceptr d_dst = 0;
+            for (int back = 0; back < 2; back++) {
+                int src = back ? next : g;
+                int dst = back ? g : next;
+                struct ring_copy *r = &ring[g][back];
+                CUdeviceptr d_dst = 0;
 
-            /* Forward: g -> next */
-            p_cuCtxSetCurrent(ctxs[next]);
-            if (p_cuMemAlloc_v2(&d_dst, BYTES) == 0) {
-                rc_ring_cpy_fwd[g] = p_cuMemcpyPeer(d_dst, ctxs[next], d_out[g], ctxs[g], BYTES);
-                if (rc_ring_cpy_fwd[g] == 0) {
-                    p_cuCtxSynchronize();
-                    if (p_cuMemcpyDtoH_v2(h_tmp, d_dst, BYTES) == 0) {
-                        ring_cpy_fwd_ok[g] = (memcmp(h_tmp, h_out[g], BYTES) == 0);
-                        ring_cpy_fwd_digest[g] = fnv1a_64(h_tmp, BYTES);
+                r->ctx = p_cuCtxSetCurrent(ctxs[dst]);
+                if (r->ctx == 0) r->alloc = p_cuMemAlloc_v2(&d_dst, BYTES);
+                if (r->alloc == 0) {
+                    r->copy = p_cuMemcpyPeer(d_dst, ctxs[dst], d_out[src], ctxs[src], BYTES);
+                    if (r->copy == 0) r->sync = p_cuCtxSynchronize();
+                    if (r->sync == 0) r->dtoh = p_cuMemcpyDtoH_v2(h_tmp, d_dst, BYTES);
+                    r->release = p_cuMemFree_v2(d_dst);
+                    if (r->dtoh == 0) {
+                        r->digest = fnv1a_64(h_tmp, BYTES);
+                        r->ok = r->release == 0 && memcmp(h_tmp, h_out[src], BYTES) == 0;
                     }
                 }
-                p_cuMemFree_v2(d_dst);
+                if (!r->ok) all_ring_cpy_ok = 0;
             }
-
-            /* Backward: next -> g */
-            d_dst = 0;
-            p_cuCtxSetCurrent(ctxs[g]);
-            if (p_cuMemAlloc_v2(&d_dst, BYTES) == 0) {
-                rc_ring_cpy_bwd[g] = p_cuMemcpyPeer(d_dst, ctxs[g], d_out[next], ctxs[next], BYTES);
-                if (rc_ring_cpy_bwd[g] == 0) {
-                    p_cuCtxSynchronize();
-                    if (p_cuMemcpyDtoH_v2(h_tmp, d_dst, BYTES) == 0) {
-                        ring_cpy_bwd_ok[g] = (memcmp(h_tmp, h_out[next], BYTES) == 0);
-                        ring_cpy_bwd_digest[g] = fnv1a_64(h_tmp, BYTES);
-                    }
-                }
-                p_cuMemFree_v2(d_dst);
-            }
-
-            if (!ring_cpy_fwd_ok[g] || !ring_cpy_bwd_ok[g]) all_ring_cpy_ok = 0;
         }
 
         /* 2. Ring AllReduce Sum via cuMemcpyPeer + local vec_add kernel. */
@@ -745,16 +733,21 @@ int main(void) {
         if (g > 0) printf(",");
         printf("{\"src\":%d,\"dst\":%d,"
                "\"rc_can_fwd\":%d,\"can_fwd\":%d,\"rc_en_fwd\":%d,"
-               "\"rc_can_bwd\":%d,\"can_bwd\":%d,\"rc_en_bwd\":%d,"
-               "\"rc_memcpy_fwd\":%d,\"ok_fwd\":%s,\"digest_fwd\":\"0x%016llx\","
-               "\"rc_memcpy_bwd\":%d,\"ok_bwd\":%s,\"digest_bwd\":\"0x%016llx\"}",
+               "\"rc_can_bwd\":%d,\"can_bwd\":%d,\"rc_en_bwd\":%d",
                g, next,
                rc_can_fwd[g], can_fwd[g], rc_en_fwd[g],
-               rc_can_bwd[g], can_bwd[g], rc_en_bwd[g],
-               rc_ring_cpy_fwd[g], ring_cpy_fwd_ok[g] ? "true" : "false",
-               (unsigned long long)ring_cpy_fwd_digest[g],
-               rc_ring_cpy_bwd[g], ring_cpy_bwd_ok[g] ? "true" : "false",
-               (unsigned long long)ring_cpy_bwd_digest[g]);
+               rc_can_bwd[g], can_bwd[g], rc_en_bwd[g]);
+        for (int back = 0; back < 2; back++) {
+            const char *dir = back ? "bwd" : "fwd";
+            const struct ring_copy *r = &ring[g][back];
+            printf(",\"rc_ctx_%s\":%d,\"rc_alloc_%s\":%d,\"rc_memcpy_%s\":%d,"
+                   "\"rc_sync_%s\":%d,\"rc_dtoh_%s\":%d,\"rc_free_%s\":%d,"
+                   "\"ok_%s\":%s,\"digest_%s\":\"0x%016llx\"",
+                   dir, r->ctx, dir, r->alloc, dir, r->copy,
+                   dir, r->sync, dir, r->dtoh, dir, r->release,
+                   dir, r->ok ? "true" : "false", dir, (unsigned long long)r->digest);
+        }
+        printf("}");
     }
     printf("],");
 

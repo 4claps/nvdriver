@@ -1,0 +1,33 @@
+[ 1534.901065] nvidia_rs: /proc/driver/nvidia already exists; skipping procfs tree
+[ 1534.901260] nvidia_rs: 0000:05:00.0: skipping BAR1 ReBAR expansion on SR-IOV PF/target device to preserve VF BAR1/BAR3 bridge windows
+[ 1534.901261] nvidia_rs 0000:05:00.0: nvidia_rs: SR-IOV VF BARs already assigned; keeping firmware BAR1 size
+[ 1534.901465] nvidia_rs 0000:05:00.0: Rust PCI/DMA preparation complete; runtime engines armed for first open
+[ 1534.901497] nvidia_rs: /dev/nvidia-rsctl protocol 2 (runtime_engines=1)
+[ 1536.920368] nvidia_rs 0000:05:00.0: bringup note 47530002 00000009
+[ 1536.920371] nvidia_rs 0000:05:00.0: bringup note 47530001 00000001
+[ 1536.920427] nvidia_rs 0000:05:00.0: streaming DMA mask raised to 47 bits (DMA leases and the coherent mask stay at 32)
+[ 1536.920441] nvidia_rs 0000:05:00.0: ga10x: GSP-RM release (580.196.07 = 1, else 580.178.04) 0 0 0 0
+[ 1536.920448] nvidia_rs 0000:05:00.0: ga10x: PMC_BOOT_0, GFW boot, WPR2 hi, GSP debug fuse 1b3000a1 0 0 0
+[ 1536.920466] nvidia_rs 0000:05:00.0: ga10x: sysmem flush buffer programmed (dma, hi, lo) b373f000 0 b373f0 0
+[ 1536.974318] nvidia_rs 0000:05:00.0: ga10x: gsp_ga10x.bin: .fwimage bytes, pages, runs, signature bytes 4783000 4783 24 1000
+[ 1536.974534] nvidia_rs 0000:05:00.0: ga10x: LibOS args, queues (dma, PTEs, entries) fedfe000 bb700000 81 3f
+[ 1536.974543] nvidia_rs 0000:05:00.0: ga10x: sysinfo (hypervisor, passthru, fhb vid:did, up_aspm_dis) 4 0 10221480 0
+[ 1536.974551] nvidia_rs 0000:05:00.0: ga10x: ACPI sysinfo: primary=1 dod=ffff(n=0) jt=ffff(caps=0) opt=ffff(caps=0)
+[ 1536.974564] nvidia_rs 0000:05:00.0: ga10x: WPR2: start, heap, ELF, FRTS 3ee600000 3ee700000 3f6720000 3faee0000
+[ 1537.674017] nvidia_rs 0000:05:00.0: ga10x: boot msg (function, length, w0, w1) 100c 18 f3d72200 10
+[ 1537.674188] nvidia_rs 0000:05:00.0: ga10x: boot msg (function, length, w0, w1) 100c 20 f3d72200 18
+[ 1538.265132] nvidia_rs 0000:05:00.0: ga10x: GSP-RM up: ms after booter-load, result 50a 0 0 0
+[ 1538.265221] nvidia_rs 0000:05:00.0: ga10x: static info: FB length, heap base, limit, BAR1 root 3faf00000 0 3e5f1ffff 3ebf84000
+[ 1538.265223] nvidia_rs 0000:05:00.0: ga10x: static info: internal client, device, subdevice, engineCaps[0] c2000005 abcd0080 abcd2080 30086202
+[ 1538.265229] nvidia_rs 0000:05:00.0: ga10x: heap split: user video memory to, kernel-side from, to, stock CPU-RM heap size (GMCAPI release) 3c6bfffff 3c6c00000 3e5e00000 0
+[ 1538.265638] nvidia_rs 0000:05:00.0: ga10x: BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1) 6a102b1a 51de0ba1 0 0
+[ 1538.265640] nvidia_rs 0000:05:00.0: ga10x: BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root) 10000000 3c6c00000 3c6c03000 3ebf84000
+[ 1538.268526] nvidia_rs 0000:05:00.0: ga10x: GR0 context buffers: main, PM, patch, FECS event 359000 16d00 9000 10000
+[ 1538.534533] nvidia_rs 0000:05:00.0: ga10x: GR0 global buffers: bundle CB, pagepool, attribute CB, RTV CB 3000 20000 3258000 80000
+[ 1538.535025] nvidia_rs 0000:05:00.0: ga10x: runlists: GR0, CE2, NVDEC0, NVENC0 0 0 9 ffffffffffffffff
+[ 1538.535911] nvidia_rs 0000:05:00.0: ga10x: display instmem: pa, size, rc 3ca000000 10000 0 0
+[ 1538.538387] nvidia_rs 0000:05:00.0: ga10x: CE class DB (stubbed CE mask, status, error), engineCaps[0] 2 0 0 30086202
+[ 1538.538388] nvidia_rs 0000:05:00.0: ga10x: runlists COPY0, COPY1, COPY4; copy engines not exposed (mask) 0 1 d 2
+[ 1538.538492] nvidia_rs 0000:05:00.0: ga10x: events: GR0, CE2, CE3 non-stall vectors, leaf registers 0 ffffffff ffffffff 3
+[ 1538.538493] nvidia_rs 0000:05:00.0: ga10x: events: GSP, DISP_LOW stall vectors 9b b2 0 0
+[ 1538.539139] nvidia_rs 0000:05:00.0: ga10x: RUSD buffer linked (DMA address, status, default poll interval ms, 620 shadow) b67e3000 0 1f4 1

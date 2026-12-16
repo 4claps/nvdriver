@@ -12,3 +12,7 @@ version = "0.1.0"
 dependencies = [
  "nv-rs-abi",
 ]
+
+[[package]]
+name = "nvdriver-tune"
+version = "0.1.0"

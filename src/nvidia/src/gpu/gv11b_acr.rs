@@ -12,7 +12,7 @@
 use super::gv11b_bringup::{GV11B_DMA_BITS, GV11B_WPR_ALIGN_BYTES};
 use super::gv11b_fw::{self, read_u32_le, AcrHeader, FalconCtxswDesc};
 use super::registers::RegisterIo;
-use crate::le::idx::{put_u32, put_u64};
+use crate::le::idx::{copy, copy_within, put_u32, put_u64, zero};
 use nv_rs_abi::NvStatus;
 
 /// `fuse_opt_priv_sec_en_r`.
@@ -169,11 +169,30 @@ impl SecurityState {
     }
 }
 
+const GENERIC: NvStatus = NvStatus(0xffff);
+
+/// Returns `true` if `val` is a PRI bus fault or unpowered all-ones readback.
+pub const fn is_pri_error(v: u32) -> bool {
+    v == u32::MAX || (v >> 20) == 0xbad
+}
+
+fn read_checked_status<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, NvStatus> {
+    let val = io.read32(reg)?;
+    if is_pri_error(val) {
+        return Err(GENERIC);
+    }
+    Ok(val)
+}
+
+fn read_checked<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, Error> {
+    read_checked_status(io, reg).map_err(Error::Io)
+}
+
 /// Reads `priv_sec_en`, `sec_debug_en` and the PMU SCP debug bit.
 pub fn read_security_state<R: RegisterIo>(io: &mut R) -> Result<SecurityState, Error> {
-    let priv_sec_en = io.read32(FUSE_OPT_PRIV_SEC_EN)? != 0;
-    let sec_debug_en = io.read32(FUSE_OPT_SEC_DEBUG_EN)? != 0;
-    let debug_mode = io.read32(PWR_PMU_SCPCTL_STAT)? & SCPCTL_STAT_DEBUG_MODE != 0;
+    let priv_sec_en = read_checked(io, FUSE_OPT_PRIV_SEC_EN)? != 0;
+    let sec_debug_en = read_checked(io, FUSE_OPT_SEC_DEBUG_EN)? != 0;
+    let debug_mode = read_checked(io, PWR_PMU_SCPCTL_STAT)? & SCPCTL_STAT_DEBUG_MODE != 0;
     Ok(SecurityState {
         priv_sec_en,
         sec_debug_en,
@@ -214,6 +233,9 @@ fn read_wpr_info<R: RegisterIo>(io: &mut R, index: u32) -> Result<u64, Error> {
     for _ in 0..WPR_INFO_POLLS {
         io.write32(FB_MMU_WPR_INFO, want)?;
         let val = io.read32(FB_MMU_WPR_INFO)?;
+        if is_pri_error(val) {
+            return Err(Error::Io(GENERIC));
+        }
         if val & 0xf == want {
             return Ok(((val & !0xf) as u64) << 8);
         }
@@ -383,8 +405,6 @@ fn check_load_layout(img: &HsAcrImage) -> Result<(), Error> {
     Ok(())
 }
 
-use crate::le::idx::zero;
-
 fn check_dma(base: u64, size: u64) -> Result<(), Error> {
     match base.checked_add(size) {
         Some(end) if end <= 1u64 << GV11B_DMA_BITS => Ok(()),
@@ -404,7 +424,7 @@ pub fn patch_hs_signature(file: &mut [u8], img: &HsAcrImage, image: AcrImage) ->
     if src_end > file.len() || dst_end > file.len() {
         return Err(Error::Truncated);
     }
-    file.copy_within(src..src_end, dst);
+    copy_within(file, src, len, dst);
     Ok(())
 }
 
@@ -577,7 +597,7 @@ fn write_wpr_header(out: &mut [u8], slot: usize, fw: &LsFalconFw<'_>, p: &LsbPla
 
 fn write_lsb(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
     let lsb = p.lsb_offset as usize;
-    out[lsb..lsb + TEGRA_LS_SIG_BYTES].copy_from_slice(fw.sig);
+    copy(&mut out[lsb..lsb + TEGRA_LS_SIG_BYTES], fw.sig);
     put_u32(out, lsb + SIG_FALCON_ID, fw.id as u32);
     let tail = [
         p.ucode_off,
@@ -600,7 +620,7 @@ fn write_lsb(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
 
 fn copy_at(out: &mut [u8], at: u32, src: &[u8]) {
     let at = at as usize;
-    out[at..at + src.len()].copy_from_slice(src);
+    copy(&mut out[at..at + src.len()], src);
 }
 
 fn write_image(out: &mut [u8], fw: &LsFalconFw<'_>, p: &LsbPlacement) {
@@ -749,7 +769,8 @@ fn poll<R: RegisterIo, D: FnMut(u32)>(
     polls: u32,
 ) -> Result<bool, NvStatus> {
     for _ in 0..polls {
-        if io.read32(reg)? & mask == want {
+        let v = read_checked_status(io, reg)?;
+        if v & mask == want {
             return Ok(true);
         }
         delay(POLL_STEP_US);
@@ -758,19 +779,21 @@ fn poll<R: RegisterIo, D: FnMut(u32)>(
 }
 
 fn modify<R: RegisterIo>(io: &mut R, reg: u32, clear: u32, set: u32) -> Result<(), Error> {
-    let value = io.read32(reg)?;
+    let value = read_checked(io, reg)?;
     io.write32(reg, (value & !clear) | set)?;
     Ok(())
 }
 
 /// Asserts `PMU_ENGINE` reset and reads it back to flush posted writes and confirm quiescence.
 fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
-    modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET).map_err(|err| match err {
-        Error::Io(status) => QuiesceFailure::Io(status),
-        _ => QuiesceFailure::ResetNotAsserted(0),
-    })?;
+    let cur = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
+    if is_pri_error(cur) {
+        return Err(QuiesceFailure::ResetNotAsserted(cur));
+    }
+    io.write32(PMU_ENGINE, cur | ENGINE_RESET)
+        .map_err(QuiesceFailure::Io)?;
     let val = io.read32(PMU_ENGINE).map_err(QuiesceFailure::Io)?;
-    if val & ENGINE_RESET == 0 {
+    if is_pri_error(val) || val & ENGINE_RESET == 0 {
         return Err(QuiesceFailure::ResetNotAsserted(val));
     }
     Ok(())
@@ -779,10 +802,16 @@ fn assert_pmu_reset<R: RegisterIo>(io: &mut R) -> Result<(), QuiesceFailure> {
 /// `gv11b_pmu_engine_reset`: pulse `0x10a3c0` bit 0, then wait for IMEM/DMEM scrub.
 fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<(), Error> {
     modify(io, PMU_ENGINE, ENGINE_RESET, ENGINE_RESET)?;
-    let _ = io.read32(PMU_ENGINE)?;
+    let asserted = read_checked(io, PMU_ENGINE)?;
+    if asserted & ENGINE_RESET == 0 {
+        return Err(Error::Io(GENERIC));
+    }
     delay(RESET_HOLD_US);
     modify(io, PMU_ENGINE, ENGINE_RESET, 0)?;
-    let _ = io.read32(PMU_ENGINE)?;
+    let deasserted = read_checked(io, PMU_ENGINE)?;
+    if deasserted & ENGINE_RESET != 0 {
+        return Err(Error::Io(GENERIC));
+    }
     if !poll(io, delay, PMU_DMACTL, DMACTL_SCRUBBING, 0, SCRUB_POLLS)? {
         return Err(Error::ScrubTimeout);
     }
@@ -790,7 +819,11 @@ fn reset_pmu<R: RegisterIo, D: FnMut(u32)>(io: &mut R, delay: &mut D) -> Result<
 }
 
 /// `gv11b_pmu_flcn_setup_boot_config`: sysmem FBIF apertures and the instance block.
-fn setup_boot_config<R: RegisterIo>(io: &mut R, inst: &PmuInstBlock) -> Result<(), Error> {
+fn setup_boot_config_with_publish<R: RegisterIo, P: FnMut()>(
+    io: &mut R,
+    inst: &PmuInstBlock,
+    mut on_publish: P,
+) -> Result<(), Error> {
     inst.validate()?;
     let inst_cfg = FBIF_PHYSICAL | inst.aperture.fbif_target();
     let fbif = [
@@ -805,6 +838,7 @@ fn setup_boot_config<R: RegisterIo>(io: &mut R, inst: &PmuInstBlock) -> Result<(
     }
     io.write32(PMU_MAILBOX1, 0)?;
     modify(io, PMU_ITFEN, 0, ITFEN_CTXEN)?;
+    on_publish();
     let ptr = (inst.phys >> 12) as u32;
     io.write32(
         PMU_NEW_INSTBLK,
@@ -841,7 +875,7 @@ fn load_imem<R: RegisterIo>(
 }
 
 fn check_hwcfg<R: RegisterIo>(io: &mut R, img: &HsAcrImage) -> Result<(), Error> {
-    let hwcfg = io.read32(PMU_HWCFG)?;
+    let hwcfg = read_checked(io, PMU_HWCFG)?;
     // `PMU_IMEMC` destination address field is 16-bit (`[15:0]`, 64 KiB).
     let imem = ((hwcfg & 0x1ff) * BLOCK).min(0x1_0000);
     let dmem = ((hwcfg >> 9) & 0x1ff) * BLOCK;
@@ -932,16 +966,30 @@ fn load_hs_image<R: RegisterIo>(
 /// any write-back I/O error is ignored so the captured status is never masked.
 pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
     io: &mut R,
-    mut delay: D,
+    delay: D,
     file: &[u8],
     img: &HsAcrImage,
     image: AcrImage,
     inst: &PmuInstBlock,
 ) -> Result<AcrStatus, Error> {
+    run_pmu_hs_acr_with_publish(io, delay, file, img, image, inst, || {})
+}
+
+/// Same as `run_pmu_hs_acr`, invoking `on_publish` immediately before writing
+/// `PMU_NEW_INSTBLK` (the first hardware write exposing `inst` or the LS blob).
+pub fn run_pmu_hs_acr_with_publish<R: RegisterIo, D: FnMut(u32), P: FnMut()>(
+    io: &mut R,
+    mut delay: D,
+    file: &[u8],
+    img: &HsAcrImage,
+    image: AcrImage,
+    inst: &PmuInstBlock,
+    on_publish: P,
+) -> Result<AcrStatus, Error> {
     inst.validate()?;
     reset_pmu(io, &mut delay)?;
     check_hwcfg(io, img)?;
-    setup_boot_config(io, inst)?;
+    setup_boot_config_with_publish(io, inst, on_publish)?;
     load_hs_image(io, file, img, image)?;
     io.write32(PMU_MAILBOX0, ACR_MAILBOX0_SENTINEL)?;
     io.write32(PMU_DMACTL, 0)?;
@@ -975,7 +1023,7 @@ pub fn run_pmu_hs_acr<R: RegisterIo, D: FnMut(u32)>(
         }
     }
     let read_post_halt = |io: &mut R, reg: u32| -> Result<u32, Error> {
-        io.read32(reg).map_err(|cause| match assert_pmu_reset(io) {
+        read_checked_status(io, reg).map_err(|cause| match assert_pmu_reset(io) {
             Ok(()) => Error::Io(cause),
             Err(reset) => Error::PostStartIoUnquiesced { cause, reset },
         })

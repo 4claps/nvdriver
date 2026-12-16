@@ -1,0 +1,52 @@
+Kepler firmware: what each stack consumes, and from where
+
+nouveau: /tmp/opencode/nouveau.ko
+  size:   6161849
+  sha256: e242c6a2583a0ab304e97ba55e83f833885d879e799483f75fb9875854cb70bd
+firmware directory: /tmp/opencode/kepler-470/gk20a
+
+=== the open stack's per-chip firmware names ===
+  the names appear together at 0x1f723e-0x1f72dd:
+    sw_nonctx  <-- per-chip firmware
+    sw_ctx  <-- per-chip firmware
+    sw_bundle_init  <-- per-chip firmware
+    sw_method_init  <-- per-chip firmware
+    fecs_inst  <-- per-chip firmware
+    fecs_data  <-- per-chip firmware
+    gpccs_inst  <-- per-chip firmware
+    gpccs_data  <-- per-chip firmware
+    gr/fecs_
+    gr/gpccs_
+    gr/
+
+=== the directory linux-firmware provides ===
+  fecs_data.bin
+  fecs_data.bin.zst
+  fecs_inst.bin
+  fecs_inst.bin.zst
+  gpccs_data.bin
+  gpccs_data.bin.zst
+  gpccs_inst.bin
+  gpccs_inst.bin.zst
+  sw_bundle_init.bin
+  sw_bundle_init.bin.zst
+  sw_ctx.bin
+  sw_ctx.bin.zst
+  sw_method_init.bin
+  sw_method_init.bin.zst
+  sw_nonctx.bin
+  sw_nonctx.bin.zst
+
+=== the comparison ===
+  the open stack asks for 8 images
+  the directory provides 8
+  every image the open stack asks for is present
+  the two sets are the same
+
+  the proprietary 470 driver consumes none of these files: it has one
+  request_firmware call site (GSP only) and names no per-chip image.
+  Its own per-chip data is in encrypted netlists inside
+  nv-kernel.o_binary.  So the per-chip images are the open stack's,
+  and they are available from a distribution package that does not
+  depend on NVIDIA's driver packages.
+

@@ -130,7 +130,19 @@ unsigned fixture_acpi_checks(void)
     for(mode=2;mode<=4;mode++){fixture_acpi_mode(mode);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&status==0xffff&&!acpi_live);checks++;}
     fixture_acpi_mode(7);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&status==0xffff&&!acpi_live);checks++;
     fixture_acpi_mode(1);assert(!nv_rs_rom_acpi_read(pci,0,16,out,&status)&&!status&&!memcmp(out,image,16)&&!acpi_live);checks++;
-    memset(out,0x6d,sizeof(out));fixture_acpi_mode(5);assert(nv_rs_rom_acpi_read(pci,0,16,out,&status)==-ENODEV&&!acpi_live&&out[0]==0x6d);checks++;
+    {
+        int rc;
+        unsigned char bad = 0;
+        size_t i;
+        memset(out, 0x6d, sizeof(out));
+        fixture_acpi_mode(5);
+        rc = nv_rs_rom_acpi_read(pci, 0, 16, out, &status);
+        for (i = 0; i < sizeof(out); i++)
+            bad |= (unsigned char)(out[i] ^ 0x6d);
+        if (rc != -ENODEV || acpi_live || bad != 0)
+            abort();
+        checks++;
+    }
     assert(pci->refs==refs);checks++;assert(!fixture_pci_close(pci));checks++;
     fixture_acpi_mode(0);return checks;
 }

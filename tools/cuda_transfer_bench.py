@@ -8,6 +8,7 @@ from cuda_driver_api import COPY_SIGNATURES, DEVICE_PTR, HOST_PTR, MEMORY_SIGNAT
 from cuda_driver_api import bind as bind_entrypoints, call
 
 MIB = 1024 * 1024
+VERIFY_BLOCK_BYTES = MIB
 
 
 def bind(cuda, include_queued):
@@ -51,10 +52,12 @@ def drained_scope(cuda, *owners):
                     raise
 
 
-def measure(copy, synchronize, warmup, iterations, traffic_bytes):
+def measure(copy, synchronize, warmup, iterations, traffic_bytes, *, after_warmup=None):
     for _ in range(warmup):
         copy()
     synchronize()
+    if after_warmup is not None:
+        after_warmup()
     started = time.perf_counter()
     for _ in range(iterations):
         copy()
@@ -62,12 +65,27 @@ def measure(copy, synchronize, warmup, iterations, traffic_bytes):
     return round(traffic_bytes * iterations / (time.perf_counter() - started) / 1e9, 2)
 
 
-def verify_device_words(cuda, address, size, expected):
-    word = C.c_uint32()
-    for offset in (0, size - C.sizeof(word)):
-        call(cuda.cuMemcpyDtoH_v2, C.byref(word), address + offset, C.sizeof(word))
-        if word.value != expected:
-            raise RuntimeError("CUDA transfer produced incorrect device data")
+def verify_device_bytes(cuda, address, size, expected, label):
+    """Check every byte, with bounded pageable scratch for synchronous readback."""
+    block = min(size, VERIFY_BLOCK_BYTES)
+    scratch = C.create_string_buffer(block)
+    pattern = bytes([expected]) * block
+    for offset in range(0, size, block):
+        length = min(block, size - offset)
+        # A successful but skipped readback must not reuse correct stale data.
+        C.memset(scratch, expected ^ 0xFF, length)
+        call(cuda.cuMemcpyDtoH_v2, scratch, address + offset, length)
+        if C.string_at(scratch, length) != pattern[:length]:
+            raise RuntimeError(f"{label}: CUDA transfer produced incorrect device data at byte block {offset}")
+
+
+def verify_host_bytes(host, size, expected):
+    block = min(size, VERIFY_BLOCK_BYTES)
+    pattern = bytes([expected]) * block
+    for offset in range(0, size, block):
+        length = min(block, size - offset)
+        if C.string_at(host.value + offset, length) != pattern[:length]:
+            raise RuntimeError(f"D2H: CUDA transfer produced incorrect host data at byte block {offset}")
 
 
 def fill_device(cuda, device, value, size, owner):
@@ -79,7 +97,10 @@ def fill_device(cuda, device, value, size, owner):
 
 
 def bench_host_copies(cuda, device, host, size, set_work_pending, stream=None):
-    C.memset(host, 0xA5, size)
+    # Use different warmup and measured source patterns. Once the warmup
+    # completes, neither its result nor the initial device contents can
+    # masquerade as the measured H2D result.
+    C.memset(host, 0xC3, size)
     if stream is None:
         h2d = partial(call, cuda.cuMemcpyHtoD_v2, device, host, size)
         d2h = partial(call, cuda.cuMemcpyDtoH_v2, host, device, size)
@@ -89,22 +110,27 @@ def bench_host_copies(cuda, device, host, size, set_work_pending, stream=None):
         d2h = partial(call, cuda.cuMemcpyDtoHAsync_v2, host, device, size, stream)
         synchronize = partial(call, cuda.cuStreamSynchronize, stream)
     set_work_pending(True)
-    h2d_gbps = measure(h2d, synchronize, 2, 10, size)
-    verify_device_words(cuda, device, size, 0xA5A5A5A5)
-    C.memset(host, 0x5A, size)
-    d2h_gbps = measure(d2h, synchronize, 2, 10, size)
+    h2d_gbps = measure(h2d, synchronize, 2, 10, size,
+                       after_warmup=lambda: C.memset(host, 0x39, size))
+    # The measured stream has drained; the synchronous readback is complete
+    # on return. No redundant context drain on successful completion.
     set_work_pending(False)
-    for offset in (0, size - C.sizeof(C.c_uint32)):
-        if C.c_uint32.from_address(host.value + offset).value != 0xA5A5A5A5:
-            raise RuntimeError("CUDA transfer produced incorrect host data")
+    verify_device_bytes(cuda, device, size, 0x39, "H2D")
+    set_work_pending(True)
+    d2h_gbps = measure(d2h, synchronize, 2, 10, size,
+                       after_warmup=lambda: C.memset(host, 0x92, size))
+    set_work_pending(False)
+    verify_host_bytes(host, size, 0x39)
     return h2d_gbps, d2h_gbps
 
 
 def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=256 * MIB):
     """Measure transfers in the caller's current CUDA context.
 
-    A failed context drain defers cleanup to process teardown, since queued
-    work can still reference the allocations.
+    Validate final destination bytes outside timed loops (not each individual
+    copy). Compare drivers using the same revision. A failed context drain
+    defers cleanup to process teardown, since queued work can still reference
+    the allocations.
     """
     if not 4 <= pcie_bytes <= d2d_bytes <= SIZE(-1).value or d2d_bytes % 4 or pcie_bytes % 4:
         raise ValueError("transfer sizes must fit size_t and be multiples of four, with PCIe size at most D2D size")
@@ -114,7 +140,13 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
     with ExitStack() as release_source, ExitStack() as release_host:
         call(cuda.cuMemAlloc_v2, C.byref(src), d2d_bytes)
         release_source.callback(call, cuda.cuMemFree_v2, src)
-        fill_device(cuda, src, 0x12345678, d2d_bytes, release_source)
+        # Distinct aligned regions catch wrong-offset D2D copies. A four-byte
+        # transfer has one region; larger transfers have two.
+        first = max(4, (d2d_bytes // 8) * 4)
+        fill_device(cuda, src, 0xA5A5A5A5, first, release_source)
+        if first < d2d_bytes:
+            fill_device(cuda, src.value + first, 0x5A5A5A5A,
+                        d2d_bytes - first, release_source)
         with ExitStack() as release_destination:
             call(cuda.cuMemAlloc_v2, C.byref(dst), d2d_bytes)
             release_destination.callback(call, cuda.cuMemFree_v2, dst)
@@ -122,9 +154,20 @@ def bench_pcie_and_d2d(*, include_queued=False, d2d_bytes=512 * MIB, pcie_bytes=
             with drained_scope(cuda, release_source, release_destination) as (_, set_work_pending):
                 set_work_pending(True)
                 copy = partial(call, cuda.cuMemcpyDtoD_v2, dst, src, d2d_bytes)
-                d2d = measure(copy, partial(call, cuda.cuCtxSynchronize), 3, 20, 2 * d2d_bytes)
+                def poison_destination():
+                    # Warmup is drained. If a fill fails, only the destination
+                    # is at risk; preserve the existing per-buffer ownership.
+                    set_work_pending(False)
+                    fill_device(cuda, dst, 0xCCCCCCCC, d2d_bytes, release_destination)
+                    set_work_pending(True)
+
+                d2d = measure(copy, partial(call, cuda.cuCtxSynchronize), 3, 20,
+                              2 * d2d_bytes, after_warmup=poison_destination)
                 set_work_pending(False)
-                verify_device_words(cuda, dst.value, d2d_bytes, 0x12345678)
+                verify_device_bytes(cuda, dst.value, first, 0xA5, "D2D")
+                if first < d2d_bytes:
+                    verify_device_bytes(cuda, dst.value + first,
+                                        d2d_bytes - first, 0x5A, "D2D")
 
         call(cuda.cuMemAllocHost_v2, C.byref(host), pcie_bytes)
         release_host.callback(call, cuda.cuMemFreeHost, host)

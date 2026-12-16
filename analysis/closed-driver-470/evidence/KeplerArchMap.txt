@@ -1,0 +1,40 @@
+ === architecture families named by the 470 module ===
+   GK10     41 symbols
+   GK11     3 symbols
+   GM20     3 symbols
+   GP10     3 symbols
+   GV10     4 symbols
+ === RM class construct/Hal entry points ===
+   (total shown: 0)
+ === candidate HAL slot tables (small read-only data blocks) ===
+   block __patchable_function_entries size=5048 init=true ro=false
+   block .note.gnu.build-id   size=36 init=true ro=true
+   block .note.Linux          size=48 init=true ro=true
+   block .init.text           size=2562 init=true ro=true
+   block .text.unlikely       size=104 init=true ro=true
+   block .altinstr_replacement size=195 init=true ro=true
+   block .exit.text           size=91 init=true ro=true
+   block __ksymtab            size=888 init=true ro=true
+   block __kcrctab            size=296 init=true ro=true
+   block .altinstructions     size=742 init=true ro=true
+   block __mcount_loc         size=5024 init=true ro=true
+   block .rodata.str1.1       size=3605 init=true ro=true
+   block .smp_locks           size=132 init=true ro=true
+   block .modinfo             size=1854 init=true ro=true
+   block __param              size=1480 init=true ro=true
+   block .retpoline_sites     size=112 init=true ro=true
+   block .return_sites        size=3356 init=true ro=true
+   block .call_sites          size=13168 init=true ro=true
+   block .gspfwhash-rodata    size=32 init=true ro=true
+   block __ksymtab_strings    size=2258 init=true ro=true
+   block __versions           size=7421 init=true ro=true
+   block __bug_table          size=1116 init=true ro=false
+   block __jump_table         size=336 init=true ro=false
+   block .static_call_sites   size=176 init=true ro=false
+   block .gnu.linkonce.this_module size=1280 init=true ro=false
+   block .comment             size=1584 init=true ro=true
+   block .rela.altinstr_replacement size=648 init=true ro=true
+   block .rela.altinstructions size=2544 init=true ro=true
+   block .rela.exit.data      size=24 init=true ro=true
+   block .rela.exit.text      size=168 init=true ro=true
+   (total shown: 30)

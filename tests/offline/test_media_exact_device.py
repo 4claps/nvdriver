@@ -61,11 +61,20 @@ class MediaSelectionTests(unittest.TestCase):
             target.mkdir()
             subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', *defs, str(stub), '-o', str(target / 'libcuda.so.1')], check=True)
 
-    def invoke(self, *args, variant='full', flags=()):
+        lib = cls.root / "full/libnvidia-encode.so.1"
+        provider = Path(__file__).with_name("media_preset_stub.c")
+        subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", str(provider),
+                        "-ldl", "-o", str(lib)], check=True)
+        (lib.parent / "libnvcuvid.so.1").symlink_to(lib.name)
+
+    def invoke(self, *args, variant='full', flags=(), encode=None):
         env = {**os.environ, 'LD_LIBRARY_PATH': str(self.root / variant)}
-        for name in ('FAIL_LOOKUP', 'FAIL_READBACK', 'WRONG_READBACK'):
+        for name in ('FAIL_LOOKUP', 'FAIL_READBACK', 'WRONG_READBACK', 'PRESET_TEST', 'LEGACY_PRESET', 'ENCODE_TEST'):
             env.pop(name, None)
         env.pop('LD_PRELOAD', None)
+        if encode:
+            env['ENCODE_TEST'] = encode
+            env['PRESET_TEST'] = '1'
         for name in flags:
             env[name] = '1'
         return subprocess.run([str(self.bin), *args], env=env, capture_output=True, text=True, timeout=5)
@@ -132,17 +141,35 @@ int main(void) {{
                 self.assertNotIn('requested:', r.stderr)
 
     def test_sdk_11_1_preset_version_is_accepted_by_both_queries(self):
-        lib = self.root / "full/libnvidia-encode.so.1"
-        stub = Path(__file__).with_name("media_preset_stub.c")
-        subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", str(stub),
-                        "-ldl", "-o", str(lib)], check=True)
-        (lib.parent / "libnvcuvid.so.1").symlink_to(lib.name)
         for flags in [("PRESET_TEST",), ("PRESET_TEST", "LEGACY_PRESET")]:
             with self.subTest(flags=flags):
                 result = self.invoke(variant="full", flags=flags)
                 report = json.loads(result.stdout)["nvenc"]
                 self.assertEqual(report["preset_rc"], 0)
                 self.assertEqual(report["init_rc"], 8)  # stub stops at encoder initialization
+
+    def test_synchronous_output_is_collected_in_order_after_flush(self):
+        # The provider supplies one byte per frame and stops before decoding.
+        for scenario, error, frames, unlocks in [
+            ("immediate", 0, 4, 4), ("deferred", 0, 4, 4), ("flush", 20, 0, 0),
+            ("release", 12, 4, 4),  # "picture" also fails release and must retain its first error
+            ("picture", 20, 2, 2), ("unlock", 12, 2, 3), ("empty", 8, 2, 3), ("missing", 8, 2, 3),
+        ]:
+            with self.subTest(scenario=scenario):
+                result = self.invoke(encode=scenario)
+                report = json.loads(result.stdout)["nvenc"]
+                self.assertEqual(report["err_rc"], error)
+                self.assertEqual(report["frames"], frames)
+                self.assertEqual(report["bitstream_bytes"], frames)
+                self.assertEqual(result.stderr.count("unlocked\n"), unlocks)
+                self.assertEqual(result.stderr.count("destroyed\n"), 8)
+
+    def test_partial_output_allocation_releases_only_created_buffers(self):
+        result = self.invoke(encode="allocation")
+        report = json.loads(result.stdout)["nvenc"]
+        self.assertEqual(report["bsbuf_rc"], 10)
+        self.assertEqual(report["frames"], 0)
+        self.assertEqual(result.stderr.count("destroyed\n"), 5)
 
 if __name__ == '__main__':
     unittest.main()

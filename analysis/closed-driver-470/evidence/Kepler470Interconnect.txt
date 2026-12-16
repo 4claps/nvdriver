@@ -1,0 +1,80 @@
+Kepler and the interconnect domain
+
+470 UVM source: /tmp/opencode/470-extract/kernel/nvidia-uvm
+repository:     /mnt/build/src/github/nvdriver
+
+=== 1. the 470 UVM's architecture chain ===
+  GK100    parent=(root)   mmu_mode_hal=uvm_hal_mmu_mode_kepler
+  GK110    parent=GK100    mmu_mode_hal=(inherited)
+  GK200    parent=GK110    mmu_mode_hal=(inherited)
+  GM000    parent=GK200    mmu_mode_hal=(inherited)
+  GM200    parent=GM000    mmu_mode_hal=(inherited)
+  GP100    parent=GM200    mmu_mode_hal=uvm_hal_mmu_mode_pascal
+  GV100    parent=GP100    mmu_mode_hal=uvm_hal_mmu_mode_volta
+  TU100    parent=GV100    mmu_mode_hal=uvm_hal_mmu_mode_turing
+  GA100    parent=TU100    mmu_mode_hal=uvm_hal_mmu_mode_ampere
+
+  Kepler is the root and sits three generations below Pascal,
+  where the link was introduced.
+
+=== 2. the 470 UVM's class tables carry no link class ===
+  host_table: 6 rows
+    KEPLER_CHANNEL_GPFIFO_B <- KEPLER_CHANNEL_GPFIFO_A
+    MAXWELL_CHANNEL_GPFIFO_A <- KEPLER_CHANNEL_GPFIFO_B
+    PASCAL_CHANNEL_GPFIFO_A <- MAXWELL_CHANNEL_GPFIFO_A
+    VOLTA_CHANNEL_GPFIFO_A <- PASCAL_CHANNEL_GPFIFO_A
+    TURING_CHANNEL_GPFIFO_A <- VOLTA_CHANNEL_GPFIFO_A
+    AMPERE_CHANNEL_GPFIFO_A <- TURING_CHANNEL_GPFIFO_A
+  ce_table: 7 rows
+    MAXWELL_DMA_COPY_A <- KEPLER_DMA_COPY_A
+    PASCAL_DMA_COPY_A <- MAXWELL_DMA_COPY_A
+    PASCAL_DMA_COPY_B <- PASCAL_DMA_COPY_A
+    VOLTA_DMA_COPY_A <- PASCAL_DMA_COPY_B
+    TURING_DMA_COPY_A <- VOLTA_DMA_COPY_A
+    AMPERE_DMA_COPY_A <- TURING_DMA_COPY_A
+    AMPERE_DMA_COPY_B <- AMPERE_DMA_COPY_A
+
+=== 3. the classes the 470 dispatches for Kepler ===
+  channel   0xa06f
+  compute   0xa0c0
+  copy      0xa0b5
+  display   0x9170
+  graphics  0xa097
+  nvdec     0xa0b0
+  nvenc     0xa0b7
+  no link class appears among them
+
+=== 4. the repository's own NVLink profile per family ===
+  pub const fn for_family(family: ArchFamily) -> Self {
+  let (version, max_links, enabled) = match family {
+  // Kepler has no NVLink: the link was introduced with the Pascal
+  // Tesla P100, and the 470.256.02 Kepler classes carry no link
+  // capability.
+  ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
+  (NvlinkVersion::None, 0, false)
+  }
+  ArchFamily::Pascal => (NvlinkVersion::V1_0, 4, true),
+  // V100-SXM2 stock capsTbl=0x111f, 6 links.
+  ArchFamily::Volta => (NvlinkVersion::V2_0, 6, true),
+  ArchFamily::Turing => (NvlinkVersion::V2_2, 2, true),
+  ArchFamily::Ampere => (NvlinkVersion::V3_0, 12, true),
+  ArchFamily::Hopper => (NvlinkVersion::V4_0, 18, true),
+  ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin => {
+  (NvlinkVersion::V5_0, 18, true)
+  }
+  };
+  Self::protocol_metadata(version, max_links, enabled)
+  }
+
+=== 5. the conclusion ===
+  Kepler has no interconnect, and so does the plan's reference
+  chip: Maxwell1 (GM107).  The link was introduced with the
+  Pascal Tesla P100, and the 470's architecture ladder puts
+  Kepler three generations below it.  The 470 UVM's class
+  tables carry no link class for any architecture, and the
+  classes the 470 dispatches for Kepler are channel, graphics,
+  copy, compute, NVDEC, NVENC and display -- no link.
+
+  So the domain's decision is `absent`: there is no interconnect
+  interface to reuse, to change or to supply.
+

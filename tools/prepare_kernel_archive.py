@@ -30,7 +30,14 @@ def prepare(source: Path, destination: Path, ar: str = "ar", nm: str = "nm") -> 
             continue
         match = pattern.match(line)
         if not match:
-            raise ValueError(f"unrecognised nm archive output: {line}")
+            hint = ""
+            if "plugin" in line:
+                hint = (
+                    f"\n{nm} could not read a member through its linker plugin (an LLVM plugin"
+                    " older than rustc's LLVM does this for LTO objects). Use an nm that"
+                    " matches rustc, for example NM=llvm-nm or --nm llvm-nm."
+                )
+            raise ValueError(f"unrecognised nm archive output: {line}{hint}")
         member, symbol, kind = match.groups()
         exports.setdefault(member, set()).add((symbol, kind))
     kernel_c_builtins = {"strlen", "memcpy", "memmove", "memset", "memcmp", "bcmp"}

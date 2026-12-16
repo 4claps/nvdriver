@@ -328,6 +328,7 @@ fn mem_mapper_admission_rejects_orphan_quarantined_ranges() {
                 },
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         })
         .unwrap();

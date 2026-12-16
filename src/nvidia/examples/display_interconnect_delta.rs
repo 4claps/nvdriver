@@ -26,7 +26,7 @@ fn main() {
         for i in (0..16).chain([u32::MAX]) {
             println!(
                 "{f:?}/{i} {:?} {:?}",
-                DisplayProfile::for_chip(f, i),
+                DisplayProfile::for_chip(f, 0, i),
                 MediaEngineProfile::for_chip(f, i)
             );
         }

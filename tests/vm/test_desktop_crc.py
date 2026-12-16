@@ -57,7 +57,7 @@ static int mock_ioctl(int fd, unsigned long request, ...)
 
 int main(int argc, char **argv)
 {
-    struct smoke_result result = { .dev_info = 1, .first_crtc_id = CRTC_ID };
+    struct smoke_result result = { .dev_info = 1, .gpu_id_known = 1, .first_crtc_id = CRTC_ID };
     if (argc != 6)
         return 2;
     result.gpu_id = atoi(argv[1]);

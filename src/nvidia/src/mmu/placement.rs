@@ -944,6 +944,11 @@ pub struct Placement {
     /// released its page. The WPR image has this size and alignment; that
     /// no other request precedes it is not established here.
     pub later_wpr_sized_request: Result<u64, Error>,
+    /// Offset of `DisplayInstanceMemory` from `reserved_base` (`0` or `BIG_PAGE`) when
+    /// `first_open_with_display` reserved it, or `u32::MAX` on headless SKUs.
+    /// Stored as `u32` (packing into `Placement`'s alignment padding) to keep `bar2_bringup`
+    /// within the 1,024 B kernel-module stack frame limit.
+    display_instance_offset: u32,
 }
 impl Placement {
     /// The heap once the test released its page: the state the requests of
@@ -962,6 +967,16 @@ impl Placement {
     }
     pub const fn bar2_instance_block(&self) -> u64 {
         self.reserved_base + self.layout.bar2_instance
+    }
+    /// 64 KiB-aligned VRAM physical address of `DisplayInstanceMemory` when
+    /// `first_open_with_display` reserved it (including when `Inputs::workaround`
+    /// precedes the display reservation), or `None` on headless SKUs.
+    pub const fn display_instance_memory(&self) -> Option<u64> {
+        if self.display_instance_offset == u32::MAX {
+            None
+        } else {
+            Some(self.reserved_base + self.display_instance_offset as u64)
+        }
     }
 }
 
@@ -1066,11 +1081,14 @@ pub fn first_open_with_display(
     )
     .map_err(Error::Levels)?;
     let mut prefix = if inputs.workaround { BIG_PAGE } else { 0 };
-    if let Some(disp) = display {
-        if disp.instance_bytes != 0 {
-            prefix = up(prefix, BIG_PAGE) + u64::from(disp.instance_bytes);
+    let display_instance_offset = match display {
+        Some(disp) if disp.instance_bytes != 0 => {
+            let disp_off = up(prefix, BIG_PAGE);
+            prefix = disp_off + u64::from(disp.instance_bytes);
+            disp_off as u32
         }
-    }
+        _ => u32::MAX,
+    };
     let layout = pre_init_reserved_from_offset(prefix, &levels);
     let extra_bytes = match (display, vga_workspace) {
         (Some(_), Some(reg)) => vga_workspace_extra_bytes(megabytes, reg),
@@ -1157,6 +1175,7 @@ pub fn first_open_with_display(
         flush_page,
         test_page: test.address,
         later_wpr_sized_request,
+        display_instance_offset,
     })
 }
 
@@ -1527,6 +1546,13 @@ pub struct VerifiedDisplayClass {
 }
 
 impl VerifiedDisplayClass {
+    /// Returns `true` when this board is a display-equipped VGA SKU whose
+    /// `NV_FUSE_STATUS_OPT_DISPLAY` fuse is unfused (`vga_display_present == Some(true)`).
+    #[inline]
+    pub const fn display_present(self) -> bool {
+        matches!(self.vga_display_present, Some(true))
+    }
+
     /// Value for `mc_reset` / `mc_load`'s `gpu_1f70_190a` input: `Some(false)`
     /// keeps `PMC_ENABLE` bit 30 (`PDISP`) enabled when VGA display is unfused;
     /// `None` otherwise.

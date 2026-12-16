@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 import re
 
-PREFIX = re.compile(r"\bnvidia_rs\s+([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):\s+(?:ga10x: )?provenance v1 (.+)$")
+PREFIX = re.compile(r"\bnvidia_rs\s+([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]):\s+(?:ga10x: )?provenance v([12]) (.+)$")
 BEGIN = re.compile(r"begin attempt=([0-9]+) generation=([0-9]+)")
 STAGED = re.compile(r"staged attempt=([0-9]+) role=([01]) version=([0-9]+\.[0-9]+\.[0-9]+) size=([0-9]+) (?:sha256=([0-9a-fA-F]{64})|digest_error=(-[0-9]+))")
+AUX = re.compile(r"auxiliary attempt=([0-9]+) role=([0-3]) source=([0-2]) size=([0-9]+) (?:sha256=([0-9a-fA-F]{64})|digest_error=(-[0-9]+))")
+AUX_SET = re.compile(r"auxiliary set \(attempt, required roles, reserved, reserved\) ([0-9a-f]{1,16}) ([0-9a-f]{1,16}) 0 0")
 FIELDS = {
     "identity (attempt, chip, product, subsystem)": "identity",
     "revisions (attempt, boot42 revisions, pci rev, gmc)": "revisions",
@@ -26,26 +28,33 @@ def bounded(value, maximum=(1 << 64) - 1):
 def parse(raw):
     """One module lifetime per input; a duplicate begin is ambiguous."""
     attempts = {}
+    seen_attempt_ids = set()  # module-wide atomic counter
+    versions = set()
     for lineno, line in enumerate(raw.splitlines(), 1):
         match = PREFIX.search(line)
         if not match:
-            if re.search(r"\bnvidia_rs\b.*\bprovenance v1\b", line):
+            if re.search(r"\bnvidia_rs\b.*\bprovenance v[12]\b", line):
                 raise ValueError(f"line {lineno}: malformed provenance prefix or truncated record")
             continue
-        bdf, record = match.groups()
+        bdf, version, record = match.groups()
+        version = int(version)
         try:
+            versions.add(version)
+            if len(versions) != 1:
+                raise ValueError("mixed provenance versions in one module lifetime")
             if m := BEGIN.fullmatch(record):
                 attempt, generation = (bounded(int(x)) for x in m.groups())
                 key = (bdf, attempt)
-                if attempt == 0 or key in attempts:
+                if attempt == 0 or attempt in seen_attempt_ids:
                     raise ValueError("zero or duplicate attempt (separate module lifetimes)")
+                seen_attempt_ids.add(attempt)
                 attempts[key] = {"bdf": bdf, "attempt": attempt, "generation": generation,
-                                 "firmware": {}, "facts": {}}
+                                 "firmware": {}, "facts": {}, "format": version, "auxiliary": {}}
                 continue
             if m := STAGED.fullmatch(record):
                 a, role, version, size, digest, error = m.groups()
                 row = attempts[(bdf, bounded(int(a)))]
-                if role in row["firmware"] or row["facts"] or (role == "1" and "0" not in row["firmware"]):
+                if role in row["firmware"] or row["facts"] or "auxiliary_required" in row or (role == "1" and "0" not in row["firmware"]):
                     raise ValueError("duplicate or out-of-order staged observation")
                 size = bounded(int(size))
                 if not size:
@@ -59,6 +68,33 @@ def parse(raw):
                     entry["digest_error"] = int(error)
                 row["firmware"][role] = entry
                 continue
+            if version == 2:
+                if m := AUX.fullmatch(record):
+                    a, role, source, size, digest, error = m.groups()
+                    row = attempts[(bdf, bounded(int(a)))]
+                    if role in row["auxiliary"] or row["facts"] or "auxiliary_required" in row:
+                        raise ValueError("duplicate or out-of-order auxiliary observation")
+                    if (role == "3" and source != "2") or (role != "3" and source == "2"):
+                        raise ValueError("invalid auxiliary source")
+                    size = bounded(int(size))
+                    if not size:
+                        raise ValueError("zero-sized auxiliary input")
+                    entry = {"source": int(source), "size": size}
+                    if digest:
+                        if digest == "0" * 64:
+                            raise ValueError("zero digest")
+                        entry["sha256"] = digest.lower()
+                    else:
+                        entry["digest_error"] = int(error)
+                    row["auxiliary"][role] = entry
+                    continue
+                if m := AUX_SET.fullmatch(record):
+                    a, required = (bounded(int(x, 16)) for x in m.groups())
+                    row = attempts[(bdf, a)]
+                    if required not in (1, 15) or row["facts"] or "auxiliary_required" in row or "0" not in row["firmware"]:
+                        raise ValueError("invalid or out-of-order auxiliary set")
+                    row["auxiliary_required"] = required
+                    continue
             for label, name in FIELDS.items():
                 if record.startswith(label + " "):
                     values = record[len(label)+1:].split()
@@ -98,6 +134,16 @@ def parse(raw):
             missing.append("unexpected ucodes role for legacy path")
         if len({x["version"] for x in row["firmware"].values()}) > 1:
             missing.append("inconsistent firmware release versions")
+        if row["format"] == 2:
+            required = row.get("auxiliary_required")
+            if required is None:
+                missing.append("auxiliary set")
+            else:
+                expected = {str(i) for i in range(4) if required & (1 << i)}
+                actual = set(row["auxiliary"])
+                missing += ["auxiliary role " + r for r in sorted(expected - actual)]
+                missing += ["unexpected auxiliary role " + r for r in sorted(actual - expected)]
+            missing += ["auxiliary role " + r + " digest" for r, x in row["auxiliary"].items() if "sha256" not in x]
         row["capture_complete"] = not missing
         row["missing_or_inconsistent"] = missing
         row["scope"] = "partial observed facts and staged-container hashes; not qualified DeviceScope"

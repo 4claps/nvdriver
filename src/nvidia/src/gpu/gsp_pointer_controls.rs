@@ -203,11 +203,34 @@ pub fn forwards_flat(abi: GspAbiVersion, cmd: u32) -> bool {
 /// `NV_ESC_RM_CONTROL` with a full `NVOS54_PARAMETERS` block (0x20 bytes, the command at +8) is
 /// looked at; for it, [`forwards_flat`] decides. Every other escape, and a shorter block, is
 /// left to the forwarder as before.
+///
+/// A control in `server::gsp_host_side_control` (CPU-RM-only in stock, no ROUTE_TO_PHYSICAL) is not
+/// forwarded: both dispatch sites (ioctl and kernel modeset escape) reach GSP-RM only through
+/// `gsp_bringup::forward_escape`, which asks this first, so nvdriver's own server answers it. The rule is
+/// `server::gsp_forwarder_keeps_host_side`, the same as `ControlNode::gsp_forward_allowed`'s (a GSS-legacy
+/// command under 615 still forwards).
 pub fn escape_forwards_flat(abi: GspAbiVersion, escape: u32, top: &[u8]) -> bool {
     if escape != escape::RM_CONTROL || top.len() < 0x20 {
         return true;
     }
-    forwards_flat(abi, u32::from_le_bytes([top[8], top[9], top[10], top[11]]))
+    let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+    !crate::rmapi::server::gsp_forwarder_keeps_host_side(cmd) && forwards_flat(abi, cmd)
+}
+
+/// The check the GA10x route (`gsp_route::pre`, `ga10x_gsp=1`) makes before it forwards the
+/// control `cmd` to GSP-RM as a flat block: not when the caller's block carries a nested buffer
+/// (`nested_empty` false), not for the v1 pointer controls nvdriver answers itself, and not
+/// when [`holds_user_pointer`] under either ABI. GA10x GSP-RM speaks R580 (`ga10x_gsp::RPC_ABI`)
+/// but the caller's block can be in the R620 layout, so both lists apply. A flat block puts
+/// the caller's `NvP64` into GSP-RM as a pointer in GSP-RM's own address space.
+pub fn ga10x_route_forwards_flat(cmd: u32, nested_empty: bool) -> bool {
+    nested_empty
+        && !matches!(
+            cmd,
+            0x0080_1102 | 0x0080_1301 | 0x0080_1401 | 0x0080_1701 | 0x0080_1801 | 0x2080_2a01
+        )
+        // NVP64_CONTROLS_620 holds every NVP64_CONTROLS_580 entry (tested), so this covers both.
+        && !holds_user_pointer(GspAbiVersion::R620, cmd)
 }
 
 #[cfg(test)]

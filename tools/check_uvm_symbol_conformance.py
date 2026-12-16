@@ -35,6 +35,7 @@ from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+import stock_abi  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_MK = ROOT / "version.mk"
@@ -382,10 +383,19 @@ def main() -> int:
         help="report path (default: reports/uvm-symbol-conformance.json)",
     )
     parser.add_argument(
+        "--target-stock-abi",
+        help=(
+            "stock release to conform to: 580, 620 or a full release such as 620.73.04 "
+            f"(default: ${stock_abi.ENV}); makes the exact gate mandatory"
+        ),
+    )
+    parser.add_argument(
         "--expected-symbol-count",
         type=int,
-        default=76,
-        help="number of required nvUvmInterface* symbols the stock tree must import",
+        help=(
+            "number of required nvUvmInterface* symbols the stock tree must import "
+            "(default: 76 for 580, 79 for 620)"
+        ),
     )
     parser.add_argument(
         "--allow-crc-difference",
@@ -400,6 +410,12 @@ def main() -> int:
     args = parser.parse_args()
 
     report_out = Path(args.report) if args.report else REPORT_OUT
+    target = stock_abi.target_abi(args.target_stock_abi)
+    expected_symbol_count = (
+        args.expected_symbol_count
+        if args.expected_symbol_count is not None
+        else stock_abi.uvm_symbol_count(target)
+    )
 
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -417,12 +433,14 @@ def main() -> int:
             return 2
     reference_version = read_reference_driver_version()
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
+    stock_abi.require_stock_release(target, stock_nvidia_version)
     strict_conformance = (
-        os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
+        target is not None
+        or os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
         or bool(args.stock_uvm_ko or args.stock_nvidia_ko)
         or bool(os.environ.get("NV_RS_STOCK_UVM_KO") or os.environ.get("NV_RS_STOCK_NVIDIA_KO"))
         or bool(args.allow_crc_difference)
-        or args.expected_symbol_count != 76
+        or expected_symbol_count != 76
     )
     skipped_exact_gate = bool(
         not strict_conformance
@@ -457,7 +475,7 @@ def main() -> int:
         reference_driver_version=reference_version,
         stock_nvidia_version=stock_nvidia_version,
         skipped_exact_gate=skipped_exact_gate,
-        expected_symbol_count=args.expected_symbol_count,
+        expected_symbol_count=expected_symbol_count,
         allowed_crc_differences=frozenset(args.allow_crc_difference),
     )
     passed = report["passed"]

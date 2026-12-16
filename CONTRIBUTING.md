@@ -67,15 +67,27 @@ in the same patch. If it also fails on clean `master` with the same inputs,
 refresh the upstream ledger separately. When stock modules are available,
 `tools/validate_all.sh` runs this check first and stops on failure.
 
+To see what a regenerated ledger actually changes, compare the two JSON files
+with `python3 tools/build_parity_ledger.py --semantic-diff OLD.json NEW.json`.
+It needs no stock inputs. It reports rows whose only change is a moved source
+line (`location_drift`, exit 0) separately from added or removed rows and from
+changed status, verification or evidence (`semantic`, exit 5). Rows of one file
+that share a masked id (several loops in that file) cannot be matched to one
+loop from the ledger; a line-only change among them is reported as
+`uncertain_correspondence` (`uncertain`, exit 6), not as drift.
+
 ## Hardware Testing Safety
 
-- Prefer disposable VFIO QEMU/KVM VMs (`tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.
+- Prefer disposable VFIO QEMU/KVM VMs (`sudo python3 tools/vm/run_vfio_guest.py --bdf <bdf> --driver rust`) over bare-metal testing whenever IOMMU isolation is available.
 - Never issue a sysfs PCI reset (`.../reset`) on a GPU bound to stock `nvidia.ko`, and never run `mmiotrace` across workloads on stock `nvidia.ko`.
 - Check `dmesg` and clean module unload (`rmmod nvidia_rs`) after hardware runs, and report exact commit SHA, kernel version, GPU PCI ID, and logs in your issue or PR.
 
 ## Pull Request Guidelines
 
-- **Keep PRs focused and atomic:** One issue or tightly related change per PR so reviews and rebases against active `master` stay fast.
+`nvdriver` is a fast-moving, pre-1.0 open-source project optimizing for high velocity alongside strict correctness. `master` is protected against direct pushes and requires green CI (`build-gate`) before merging.
+
+- **One issue or subsystem per PR:** Keep PRs small and single-topic—avoid bundling unrelated fixes into a single PR so reviews, rebases against active `master`, and `git bisect` stay fast and conflict-free.
+- **All changes via PR + CI:** Direct pushes to `master` are disabled; every PR must pass `build-gate` and automated review before merging.
 - **Stay in sync with `master`:** Fetch and rebase on `origin/master` before pushing.
 - **Add unit tests:** Every bug fix or new subsystem behavior should include host unit tests (`cargo test` or `tests/` Python tests) that fail without the fix and pass with it.
 - **Kernel compatibility:** Read [docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md) before adding any Linux kernel version guard.

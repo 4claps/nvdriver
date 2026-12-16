@@ -2225,6 +2225,8 @@ mod tests {
         assert!(!pt.has_permission(32, 0, PERM_TYPE_SUB_OWNERSHIP));
         pt.commit_acquire(23, tok3);
         assert!(pt.has_permission(32, 0, PERM_TYPE_SUB_OWNERSHIP));
+        // Only the acquirer holds it: the granting file does not (IDLE_BASE_CHANNEL's SUB_OWNER gate relies on this).
+        assert!(!pt.has_permission(10, 0, PERM_TYPE_SUB_OWNERSHIP));
 
         // Masked revoke during pending_commit reduces the reserved grant so rollback cannot restore revoked bits.
         let mut ms2 = [0u8; PERM_PAYLOAD_BYTES];

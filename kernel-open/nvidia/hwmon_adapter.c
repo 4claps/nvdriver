@@ -798,6 +798,28 @@ void nv_rs_hwmon_update(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
+void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
+{
+    int i;
+
+    for (i = 0; i < NV_RS_HWMON_MAX_GPUS; i++) {
+        struct nv_rs_hwmon_slot *slot = &nv_rs_hwmon_slots[i];
+        if (READ_ONCE(slot->in_use)) {
+            smp_rmb();
+            if (!READ_ONCE(slot->removing) && READ_ONCE(slot->gpu_id) == gpu_id) {
+                unsigned long flags;
+                spin_lock_irqsave(&slot->sample_lock, flags);
+                atomic_andnot(NV_RS_HWMON_VALID_MEM_CLK, &slot->valid_mask);
+                atomic_set(&slot->mem_mhz, 0);
+                slot->pub_seq[NV_RS_HWMON_LIVE_MEM_CLK]++;
+                slot->mirror_seq++;
+                spin_unlock_irqrestore(&slot->sample_lock, flags);
+                return;
+            }
+        }
+    }
+}
+
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
 {
     int i;
@@ -917,6 +939,11 @@ void nv_rs_hwmon_update(u32 gpu_id, u32 temp_c, u32 power_mw, u32 volt_uv,
 {
     (void)gpu_id; (void)temp_c; (void)power_mw; (void)volt_uv;
     (void)gpc_mhz; (void)mem_mhz; (void)gpu_util_pct; (void)mem_util_pct;
+}
+
+void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
+{
+    (void)gpu_id;
 }
 
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)

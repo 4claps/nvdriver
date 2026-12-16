@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import stat
 
 R = Path(__file__).resolve().parent.parent
 HANDLE_OFFSETS = {0x2b: (0, 4, 8), 0x2a: (0, 4), 0x29: (0, 4, 8)}
@@ -178,7 +180,14 @@ def main(argv=None):
         ],
     }
     a.out.parent.mkdir(parents=True, exist_ok=True)
-    a.out.write_text(json.dumps(report, indent=2) + "\n")
+    payload = json.dumps(report, indent=2) + "\n"
+    with a.out.open("a") as output:
+        info = os.fstat(output.fileno())
+        if any(os.path.samestat(info, path.stat()) for path in (a.original, a.rust)):
+            p.error("--out must not overwrite an input capture")
+        if stat.S_ISREG(info.st_mode):
+            output.truncate(0)
+        output.write(payload)
     print(json.dumps({
         "passed": report["passed"],
         "cases": len(cases),

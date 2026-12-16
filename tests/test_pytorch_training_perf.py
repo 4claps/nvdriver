@@ -114,6 +114,30 @@ class TorchMath(unittest.TestCase):
                     parameter.copy_(original)
         self.assertEqual(ddp_parameter_digests(model), baseline)
 
+    def test_fp16_overflow_fails_alongside_finite_fp32_output(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import _all_finite
+
+        matrix = torch.full((2, 2), 1000.0)
+        fp32 = matrix @ matrix
+        self.assertTrue(_all_finite(fp32, matrix.half()))
+        self.assertFalse(_all_finite(fp32, fp32.half()))
+
+    def test_ddp_nonfinite_final_bias_fails_even_with_unchanged_first_weight(self):
+        import torch
+        from pytorch_nccl_cudnn_parity import ddp_parameter_digests
+
+        model = torch.nn.Sequential(torch.nn.Linear(4, 8), torch.nn.Linear(8, 4))
+        baseline = ddp_parameter_digests(model)
+        self.assertTrue(baseline["ddp_parameters_finite"])
+        with torch.no_grad():
+            for value in (float("nan"), float("inf"), -float("inf")):
+                with self.subTest(value=value):
+                    model[-1].bias[-1] = value
+                    report = ddp_parameter_digests(model)
+                    self.assertFalse(report["ddp_parameters_finite"])
+                    self.assertEqual(report["ddp_weight_digest"], baseline["ddp_weight_digest"])
+
     def test_two_rank_cpu_reduction_count(self):
         import torch.distributed as dist
 
@@ -210,6 +234,7 @@ class TorchMath(unittest.TestCase):
                                             + [13] * parity.ALL_GATHER_CHUNK_SIZE),
                 "ddp_weight_digest": "fixture",
                 "ddp_parameters_digest": "all-fixture-parameters",
+                "ddp_parameters_finite": True,
             }
             results.get.side_effect = [
                 dict(common, rank=0, reduce_scatter_val=3.0,
@@ -223,7 +248,9 @@ class TorchMath(unittest.TestCase):
             patch.object(parity.torch.backends.cudnn, "version", return_value=None),
             patch.object(parity.torch.cuda.nccl, "version", return_value=(2, 21)),
             patch.object(parity.torch.cuda, "get_device_name", return_value="fixture"),
-            patch.object(parity, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": True}),
+            patch.object(parity, "run_single_gpu_suite", return_value={
+                "cuda_graph_matches_eager": True, "outputs_finite": True,
+            }),
             patch.object(parity.mp, "get_context", return_value=SimpleNamespace(Queue=lambda: results)),
             patch.object(parity.mp, "spawn", side_effect=fake_spawn),
             patch.object(parity.dist, "is_available", return_value=True),

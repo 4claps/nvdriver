@@ -1,0 +1,627 @@
+=== class IDs by chip instance for roles [0x70, 0x71, 0x73, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0xb0, 0xb7] === (GhidraScript)  
+  instance 0x01:
+  instance 0x02:
+  instance 0x03:
+  instance 0x04:
+  instance 0x05:
+  instance 0x06:
+  instance 0x07:
+  instance 0x08:
+  instance 0x09:
+  instance 0x0a:
+  instance 0x0b:
+  instance 0x0c:
+  instance 0x0d:
+  instance 0x0e:
+  instance 0x0f:
+  instance 0x10:
+  instance 0x11:
+  instance 0x12:
+  instance 0x13:
+  instance 0x14:
+  instance 0x15:
+  instance 0x16:
+  instance 0x17:
+  instance 0x18:
+  instance 0x19:
+  instance 0x1a:
+  instance 0x1b:
+  instance 0x1c:
+  instance 0x1d:
+  instance 0x1e:
+  instance 0x1f:
+  instance 0x20:
+  instance 0x21:
+  instance 0x22:
+  instance 0x23:
+  instance 0x24:
+  instance 0x25:
+  instance 0x26:
+  instance 0x27:
+  instance 0x28:
+  instance 0x29:
+  instance 0x2a:
+  instance 0x2b:
+  instance 0x2c:
+  instance 0x2d:
+  instance 0x2e:
+  instance 0x2f:
+  instance 0x30:
+  instance 0x31:
+  instance 0x32:
+  instance 0x33:
+  instance 0x34:
+  instance 0x35:
+  instance 0x36:
+  instance 0x37:
+  instance 0x38:
+  instance 0x39:
+  instance 0x3a:
+  instance 0x3b:
+  instance 0x3c:
+  instance 0x3d:
+  instance 0x3e:
+  instance 0x3f:
+  instance 0x40:
+  instance 0x41:
+  instance 0x42:
+  instance 0x43:
+  instance 0x44:
+  instance 0x45:
+  instance 0x46:
+  instance 0x47:
+  instance 0x48:
+  instance 0x49:
+  instance 0x4a:
+  instance 0x4b:
+  instance 0x4c:
+  instance 0x4d:
+  instance 0x4e:
+  instance 0x4f:
+  instance 0x50:
+  instance 0x51:
+  instance 0x52:
+  instance 0x53:
+  instance 0x54:
+  instance 0x55:
+  instance 0x56:
+  instance 0x57:
+  instance 0x58:
+  instance 0x5b:
+  instance 0x5c:
+  instance 0x5f:
+  instance 0x61:
+  instance 0x62:
+  instance 0x64:
+  instance 0x68:
+  instance 0x69:
+  instance 0x6f:
+  instance 0x75:
+  instance 0x76:
+  instance 0x77:
+  instance 0x79:
+  instance 0x7b:
+  instance 0x7c:
+  instance 0x7d:
+  instance 0x7f:
+  instance 0x88:
+  instance 0x8d:
+  instance 0x90:
+  instance 0x91:
+  instance 0x92:
+  instance 0x94:
+  instance 0x95:
+  instance 0x97:
+  instance 0x98:
+  instance 0x99:
+  instance 0x9a:
+  instance 0xa0:
+  instance 0xac:
+  instance 0xb0:
+  instance 0xb1:
+  instance 0xb4:
+  instance 0xb6:
+  instance 0xb8:
+  instance 0xb9:
+  instance 0xc0:
+  instance 0xc1:
+  instance 0xc2:
+  instance 0xc3:
+  instance 0xc4:
+  instance 0xc5:
+  instance 0xc6:
+  instance 0xc7:
+  instance 0xc8:
+  instance 0xc9:
+  instance 0xcc:
+  instance 0xd0:
+  instance 0xd6:
+  instance 0xd7:
+  instance 0xd9:
+  instance 0xf0:
+  instance 0xf2:
+  instance 0xfa:
+  instance 0xfb:
+  instance 0xfc:
+  instance 0xfd:
+  instance 0xfe:
+  instance 0xff:
+ (GhidraScript)  
+=== class ID -> functions === (GhidraScript)  
+  0xffb5feb0 nvdec                  <no-fn> (GhidraScript)  
+  0xffff3cb0 nvdec                  _nv017588rm (GhidraScript)  
+  0xffff9a70 display                _nv032712rm (GhidraScript)  
+  0xffffacb0 nvdec                  _nv017688rm (GhidraScript)  
+  0xffffb9b0 nvdec                  _nv032712rm (GhidraScript)  
+  0xfffffab0 nvdec                  _nv032376rm (GhidraScript)  
+  0xfffffb70 display                _nv032376rm (GhidraScript)  
+  0xfffffbb0 nvdec                  _nv032375rm, _nv032376rm (GhidraScript)  
+  0xfffffc70 display                _nv013370rm, _nv016158rm, _nv032375rm, _nv032376rm (GhidraScript)  
+  0xfffffcb0 nvdec                  _nv032375rm, _nv032376rm (GhidraScript)  
+  0xfffffd70 display                _nv032375rm, _nv032376rm (GhidraScript)  
+  0xfffffdb0 nvdec                  _nv032375rm, _nv032376rm, nvidia_rc_timer_callback (GhidraScript)  
+  0xfffffe70 display                _nv000746rm, _nv032375rm, _nv032376rm, _nv032647rm (GhidraScript)  
+  0xfffffeb0 nvdec                  <no-fn>, _nv010383rm, _nv025977rm, _nv027550rm (GhidraScript)  
+  0xffffff70 display                <no-fn>, FUN_00af1199, _nv010071rm, _nv010090rm (GhidraScript)  
+  0xffffff71 DispSfUser             <no-fn>, FUN_00af1199, _nv010411rm, _nv032655rm (GhidraScript)  
+  0xffffff73 DispCapabilities       _nv032655rm (GhidraScript)  
+  0xffffff7a cursor_channel         <no-fn>, FUN_00af1199, _nv008831rm, _nv010389rm (GhidraScript)  
+  0xffffff7b window_imm_channel     <no-fn>, _nv008831rm, _nv010406rm (GhidraScript)  
+  0xffffff7c window_channel         _nv008831rm, _nv010384rm, _nv010385rm, _nv010386rm (GhidraScript)  
+  0xffffff7d core_channel           _nv008831rm, _nv010394rm, _nv016214rm (GhidraScript)  
+  0xffffff7e overlay_window_channel _nv032655rm (GhidraScript)  
+  0xffffffb0 nvdec                  <no-fn>, _nv000804rm, _nv008833rm, _nv009661rm (GhidraScript)  
+  0xffffffb7 nvenc                  _nv009045rm, _nv009072rm, _nv010357rm, _nv017364rm (GhidraScript)  
+  0x0170 display                <no-fn>, _nv000043rm, _nv000044rm, _nv000099rm (GhidraScript)  
+  0x0171 DispSfUser             <no-fn>, _nv011345rm, _nv011346rm, _nv011351rm (GhidraScript)  
+  0x0173 DispCapabilities       <no-fn>, _nv009418rm, _nv009489rm, _nv009512rm (GhidraScript)  
+  0x017a cursor_channel         <no-fn>, _nv000157rm, _nv003038rm, _nv009406rm (GhidraScript)  
+  0x017b window_imm_channel     _nv000157rm, _nv003038rm, _nv011405rm, _nv011412rm (GhidraScript)  
+  0x017c window_channel         <no-fn>, _nv000605rm, _nv000713rm, _nv003038rm (GhidraScript)  
+  0x017d core_channel           _nv003038rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x017e overlay_window_channel <no-fn>, _nv003038rm, _nv018907rm, _nv018915rm (GhidraScript)  
+  0x01b0 nvdec                  <no-fn>, _nv000109rm, _nv000167rm, _nv000671rm (GhidraScript)  
+  0x0270 display                <no-fn>, _nv000640rm, _nv000705rm, _nv000712rm (GhidraScript)  
+  0x0271 DispSfUser             <no-fn>, _nv019000rm, _nv032744rm, _nv040395rm (GhidraScript)  
+  0x0273 DispCapabilities       _nv014063rm, _nv019000rm, _nv022753rm, _nv032357rm (GhidraScript)  
+  0x027a cursor_channel         _nv003046rm, _nv016541rm, _nv040395rm (GhidraScript)  
+  0x027b window_imm_channel     <no-fn>, _nv018774rm, _nv018999rm, _nv019016rm (GhidraScript)  
+  0x027c window_channel         <no-fn>, _nv000705rm, _nv000712rm, _nv015700rm (GhidraScript)  
+  0x027d core_channel           _nv015167rm, _nv015169rm, _nv015170rm, _nv040395rm (GhidraScript)  
+  0x027e overlay_window_channel _nv032357rm, _nv040395rm (GhidraScript)  
+  0x02b0 nvdec                  <no-fn>, _nv000097rm, _nv000111rm, _nv000112rm (GhidraScript)  
+  0x02b7 nvenc                  _nv000238rm, _nv000240rm, _nv003012rm, _nv023283rm (GhidraScript)  
+  0x0370 display                <no-fn>, _nv000186rm, _nv002787rm, _nv002790rm (GhidraScript)  
+  0x0371 DispSfUser             _nv038936rm (GhidraScript)  
+  0x037a cursor_channel         <no-fn>, _nv011473rm, _nv016766rm, _nv016799rm (GhidraScript)  
+  0x037b window_imm_channel     <no-fn>, _nv018315rm, _nv019283rm, _nv024635rm (GhidraScript)  
+  0x037c window_channel         _nv026187rm, _nv027903rm, _nv030953rm, _nv032247rm (GhidraScript)  
+  0x037d core_channel           _nv003018rm, _nv009953rm, _nv015167rm, _nv015169rm (GhidraScript)  
+  0x037e overlay_window_channel <no-fn>, _nv003018rm, _nv009952rm, _nv009954rm (GhidraScript)  
+  0x03b0 nvdec                  <no-fn>, _nv000109rm, _nv000180rm, _nv000240rm (GhidraScript)  
+  0x03b7 nvenc                  _nv017672rm, _nv017713rm, _nv018524rm (GhidraScript)  
+  0x0470 display                <no-fn>, _nv000059rm, _nv000069rm, _nv000153rm (GhidraScript)  
+  0x0471 DispSfUser             _nv000153rm, _nv008954rm, _nv030534rm (GhidraScript)  
+  0x0473 DispCapabilities       _nv000153rm, _nv008954rm (GhidraScript)  
+  0x047a cursor_channel         _nv003008rm, _nv019646rm (GhidraScript)  
+  0x047b window_imm_channel     _nv003008rm, _nv019771rm, _nv032595rm (GhidraScript)  
+  0x047c window_channel         <no-fn>, _nv000153rm, _nv008954rm, _nv009485rm (GhidraScript)  
+  0x047d core_channel           _nv015167rm, _nv015169rm, _nv019608rm, _nv019650rm (GhidraScript)  
+  0x04b0 nvdec                  <no-fn>, FUN_00791ca4, _nv002783rm, _nv002785rm (GhidraScript)  
+  0x0570 display                <no-fn>, _nv000719rm, _nv002784rm, _nv002793rm (GhidraScript)  
+  0x0571 DispSfUser             <no-fn>, _nv017315rm, _nv017713rm, _nv017931rm (GhidraScript)  
+  0x0573 DispCapabilities       <no-fn>, _nv017672rm, _nv018210rm, _nv018234rm (GhidraScript)  
+  0x057a cursor_channel         _nv000712rm, _nv010102rm, _nv029837rm, _nv029851rm (GhidraScript)  
+  0x057b window_imm_channel     _nv029836rm, _nv035613rm, _nv037102rm (GhidraScript)  
+  0x057c window_channel         <no-fn>, _nv000226rm, _nv002995rm, _nv010688rm (GhidraScript)  
+  0x057d core_channel           _nv014371rm, _nv015167rm, _nv029828rm, _nv035584rm (GhidraScript)  
+  0x057e overlay_window_channel _nv010102rm, _nv014371rm, _nv029851rm, _nv035614rm (GhidraScript)  
+  0x05b0 nvdec                  <no-fn>, _nv002784rm, _nv002793rm, _nv002794rm (GhidraScript)  
+  0x05b7 nvenc                  _nv015700rm (GhidraScript)  
+  0x0670 display                <no-fn>, _nv000037rm, _nv000056rm, _nv000174rm (GhidraScript)  
+  0x0671 DispSfUser             _nv003022rm, _nv027358rm (GhidraScript)  
+  0x0673 DispCapabilities       <no-fn>, _nv022753rm, _nv027325rm (GhidraScript)  
+  0x067a cursor_channel         _nv003016rm, _nv025829rm, _nv027247rm, nv_pci_probe (GhidraScript)  
+  0x067b window_imm_channel     _nv003016rm, _nv025786rm (GhidraScript)  
+  0x067c window_channel         _nv008871rm, _nv010630rm, _nv010653rm, _nv013895rm (GhidraScript)  
+  0x067d core_channel           _nv003016rm, _nv015167rm (GhidraScript)  
+  0x067e overlay_window_channel _nv003016rm, _nv025829rm (GhidraScript)  
+  0x06b0 nvdec                  <no-fn>, _nv000693rm, _nv000712rm, _nv002800rm (GhidraScript)  
+  0x0770 display                <no-fn>, _nv002800rm, _nv002810rm, _nv002918rm (GhidraScript)  
+  0x0771 DispSfUser             _nv003015rm, _nv024073rm, _nv027600rm, _nv030174rm (GhidraScript)  
+  0x0773 DispCapabilities       _nv003015rm, _nv010385rm, _nv024071rm, _nv027600rm (GhidraScript)  
+  0x077a cursor_channel         _nv024094rm, _nv030174rm (GhidraScript)  
+  0x077b window_imm_channel     _nv003015rm, _nv021743rm, _nv024094rm, _nv027600rm (GhidraScript)  
+  0x077c window_channel         _nv003015rm, _nv011214rm, _nv013902rm, _nv014899rm (GhidraScript)  
+  0x077d core_channel           _nv003015rm, _nv015167rm (GhidraScript)  
+  0x077e overlay_window_channel _nv025496rm, _nv025538rm, _nv025539rm, _nv025546rm (GhidraScript)  
+  0x07b0 nvdec                  <no-fn>, _nv000707rm, _nv002117rm, _nv002800rm (GhidraScript)  
+  0x0870 display                <no-fn>, _nv000230rm, _nv000851rm, _nv002800rm (GhidraScript)  
+  0x0871 DispSfUser             _nv000238rm, _nv003013rm, _nv017638rm, _nv017640rm (GhidraScript)  
+  0x0873 DispCapabilities       _nv000177rm, _nv000216rm, _nv000233rm, _nv003013rm (GhidraScript)  
+  0x087a cursor_channel         <no-fn>, _nv018200rm (GhidraScript)  
+  0x087b window_imm_channel     <no-fn>, _nv030388rm, _nv030668rm, _nv037437rm (GhidraScript)  
+  0x087c window_channel         <no-fn>, _nv014932rm, _nv016513rm, _nv016514rm (GhidraScript)  
+  0x087d core_channel           <no-fn>, _nv010384rm, _nv023314rm, _nv027598rm (GhidraScript)  
+  0x087e overlay_window_channel <no-fn>, _nv010384rm, _nv023175rm, _nv037435rm (GhidraScript)  
+  0x08b0 nvdec                  <no-fn>, _nv000040rm, _nv000043rm, _nv000256rm (GhidraScript)  
+  0x08b7 nvenc                  _nv000712rm (GhidraScript)  
+  0x0970 display                <no-fn>, _nv002800rm, _nv002942rm, _nv002943rm (GhidraScript)  
+  0x0971 DispSfUser             _nv022559rm, _nv022575rm, _nv022585rm, _nv040961rm (GhidraScript)  
+  0x0973 DispCapabilities       _nv010383rm, _nv022389rm, _nv022390rm, _nv022408rm (GhidraScript)  
+  0x097a cursor_channel         _nv032596rm, _nv040189rm, _nv040886rm (GhidraScript)  
+  0x097b window_imm_channel     _nv010383rm (GhidraScript)  
+  0x097c window_channel         _nv010383rm, _nv011660rm, _nv013795rm, _nv013796rm (GhidraScript)  
+  0x09b0 nvdec                  <no-fn>, _nv000178rm, _nv000186rm, _nv000212rm (GhidraScript)  
+  0x0a70 display                <no-fn>, _nv002800rm, _nv003047rm, _nv003058rm (GhidraScript)  
+  0x0a71 DispSfUser             _nv013074rm, _nv013199rm, _nv035220rm, _nv035222rm (GhidraScript)  
+  0x0a73 DispCapabilities       _nv012886rm, _nv034069rm, _nv035229rm (GhidraScript)  
+  0x0a7a cursor_channel         _nv002999rm, _nv010952rm, _nv013074rm, _nv034741rm (GhidraScript)  
+  0x0a7b window_imm_channel     _nv010952rm, _nv012827rm, _nv012863rm, _nv012950rm (GhidraScript)  
+  0x0a7c window_channel         <no-fn>, _nv000712rm, _nv009797rm, _nv014602rm (GhidraScript)  
+  0x0a7d core_channel           _nv002999rm, _nv010397rm, _nv014602rm, _nv035220rm (GhidraScript)  
+  0x0a7e overlay_window_channel <no-fn>, _nv010414rm, _nv012863rm, _nv013092rm (GhidraScript)  
+  0x0ab0 nvdec                  <no-fn>, _nv000226rm, _nv000238rm, _nv002800rm (GhidraScript)  
+  0x0ab7 nvenc                  _nv012909rm, _nv012947rm, _nv016799rm, _nv032726rm (GhidraScript)  
+  0x0b70 display                <no-fn>, _nv000183rm, _nv000769rm, _nv002800rm (GhidraScript)  
+  0x0b71 DispSfUser             <no-fn>, _nv024071rm, _nv035231rm, _nv039696rm (GhidraScript)  
+  0x0b73 DispCapabilities       <no-fn>, _nv017713rm, _nv039686rm, _nv039689rm (GhidraScript)  
+  0x0b7a cursor_channel         _nv010236rm, _nv031445rm, _nv039094rm (GhidraScript)  
+  0x0b7b window_imm_channel     _nv031466rm, _nv039095rm (GhidraScript)  
+  0x0b7c window_channel         _nv000769rm, _nv010705rm, _nv010719rm, _nv033401rm (GhidraScript)  
+  0x0b7e overlay_window_channel _nv035218rm, _nv035220rm, _nv035222rm, _nv035229rm (GhidraScript)  
+  0x0bb0 nvdec                  <no-fn>, _nv003047rm, _nv003059rm, _nv003077rm (GhidraScript)  
+  0x0bb7 nvenc                  <no-fn>, _nv035218rm, _nv035222rm, _nv035231rm (GhidraScript)  
+  0x0c70 display                <no-fn>, _nv000061rm, _nv000070rm, _nv000103rm (GhidraScript)  
+  0x0c71 DispSfUser             _nv035220rm, _nv035222rm, _nv035231rm (GhidraScript)  
+  0x0c73 DispCapabilities       _nv035220rm, _nv035222rm, _nv035229rm, _nv035230rm (GhidraScript)  
+  0x0c7a cursor_channel         _nv035223rm, _nv035224rm, _nv035225rm, _nv035226rm (GhidraScript)  
+  0x0c7b window_imm_channel     _nv035225rm (GhidraScript)  
+  0x0c7c window_channel         <no-fn>, _nv035220rm, _nv035231rm (GhidraScript)  
+  0x0c7d core_channel           _nv035222rm, _nv035223rm, _nv035224rm, _nv035225rm (GhidraScript)  
+  0x0cb0 nvdec                  <no-fn>, _nv000746rm, _nv003047rm, _nv003059rm (GhidraScript)  
+  0x0cb7 nvenc                  _nv016180rm, _nv035226rm, _nv035227rm, _nv035229rm (GhidraScript)  
+  0x0d70 display                _nv003047rm, _nv003060rm, _nv003077rm, _nv003097rm (GhidraScript)  
+  0x0d7a cursor_channel         <no-fn>, _nv009797rm (GhidraScript)  
+  0x0d7b window_imm_channel     _nv009797rm, _nv022742rm (GhidraScript)  
+  0x0d7c window_channel         <no-fn>, _nv016635rm, _nv016636rm, _nv016637rm (GhidraScript)  
+  0x0db0 nvdec                  <no-fn>, _nv003047rm, _nv003060rm, _nv003077rm (GhidraScript)  
+  0x0e70 display                <no-fn>, _nv003060rm, _nv003073rm, _nv003098rm (GhidraScript)  
+  0x0e71 DispSfUser             _nv010396rm, _nv015478rm, _nv030985rm (GhidraScript)  
+  0x0e7c window_channel         _nv017066rm, _nv027346rm (GhidraScript)  
+  0x0e7e overlay_window_channel _nv017066rm (GhidraScript)  
+  0x0eb0 nvdec                  <no-fn>, _nv003060rm, _nv003073rm, _nv003098rm (GhidraScript)  
+  0x0f70 display                _nv000632rm, _nv003010rm, _nv003060rm, _nv003073rm (GhidraScript)  
+  0x0f71 DispSfUser             _nv014375rm, _nv020319rm (GhidraScript)  
+  0x0f73 DispCapabilities       _nv008845rm, _nv009785rm, _nv020194rm, _nv020198rm (GhidraScript)  
+  0x0f7a cursor_channel         _nv003010rm, _nv012775rm, _nv012776rm, _nv012777rm (GhidraScript)  
+  0x0f7b window_imm_channel     _nv003010rm, _nv020319rm (GhidraScript)  
+  0x0f7c window_channel         _nv000712rm, _nv003010rm, _nv012792rm, _nv023531rm (GhidraScript)  
+  0x0f7d core_channel           _nv003010rm, _nv012784rm, _nv016262rm, _nv020241rm (GhidraScript)  
+  0x0f7e overlay_window_channel _nv020319rm, _nv037076rm, _nv037080rm, _nv037081rm (GhidraScript)  
+  0x0fb0 nvdec                  <no-fn>, _nv003060rm, _nv003073rm, _nv003098rm (GhidraScript)  
+  0x1070 display                _nv003061rm, _nv003073rm, _nv003098rm, _nv003183rm (GhidraScript)  
+  0x107c window_channel         _nv009565rm, _nv019646rm (GhidraScript)  
+  0x10b0 nvdec                  <no-fn>, _nv003061rm, _nv003073rm, _nv003098rm (GhidraScript)  
+  0x1170 display                _nv003061rm, _nv003073rm, _nv003098rm, _nv003183rm (GhidraScript)  
+  0x117c window_channel         _nv011142rm, _nv032538rm, _nv034819rm, _nv034820rm (GhidraScript)  
+  0x11b0 nvdec                  <no-fn>, _nv003061rm, _nv003073rm, _nv003093rm (GhidraScript)  
+  0x1270 display                _nv003061rm, _nv003073rm, _nv003093rm, _nv003183rm (GhidraScript)  
+  0x127b window_imm_channel     _nv010401rm (GhidraScript)  
+  0x127c window_channel         _nv032538rm (GhidraScript)  
+  0x12b0 nvdec                  <no-fn>, _nv003061rm, _nv003073rm, _nv003093rm (GhidraScript)  
+  0x1370 display                <no-fn>, _nv003054rm, _nv003073rm, _nv003093rm (GhidraScript)  
+  0x137a cursor_channel         _nv000741rm, _nv009455rm, _nv010444rm, _nv016162rm (GhidraScript)  
+  0x137b window_imm_channel     _nv017200rm, _nv018793rm (GhidraScript)  
+  0x137c window_channel         _nv016683rm, _nv016886rm, _nv016985rm, _nv017118rm (GhidraScript)  
+  0x13b0 nvdec                  <no-fn>, _nv003054rm, _nv003073rm, _nv003093rm (GhidraScript)  
+  0x1470 display                <no-fn>, _nv003054rm, _nv003093rm, _nv003183rm (GhidraScript)  
+  0x147c window_channel         _nv016658rm, _nv016738rm, _nv029908rm, _nv029909rm (GhidraScript)  
+  0x14b0 nvdec                  <no-fn>, _nv003054rm, _nv003093rm, _nv003183rm (GhidraScript)  
+  0x1570 display                <no-fn>, _nv003054rm, _nv003093rm, _nv003183rm (GhidraScript)  
+  0x157c window_channel         _nv010119rm, _nv017688rm, _nv028632rm, _nv028666rm (GhidraScript)  
+  0x157d core_channel           _nv032980rm (GhidraScript)  
+  0x15b0 nvdec                  _nv003054rm, _nv003093rm, _nv003183rm, _nv009966rm (GhidraScript)  
+  0x1670 display                _nv002806rm, _nv002924rm, _nv003054rm, _nv003093rm (GhidraScript)  
+  0x16b0 nvdec                  <no-fn>, _nv002806rm, _nv002924rm, _nv003054rm (GhidraScript)  
+  0x1770 display                _nv002806rm, _nv002924rm, _nv003054rm, _nv003093rm (GhidraScript)  
+  0x17b0 nvdec                  _nv002806rm, _nv003054rm, _nv003093rm, _nv003183rm (GhidraScript)  
+  0x1870 display                _nv000851rm, _nv002806rm, _nv003054rm, _nv003093rm (GhidraScript)  
+  0x1871 DispSfUser             _nv015170rm (GhidraScript)  
+  0x187c window_channel         _nv008844rm, _nv010179rm, _nv029737rm (GhidraScript)  
+  0x18b0 nvdec                  _nv002806rm, _nv003054rm, _nv003093rm, _nv003183rm (GhidraScript)  
+  0x1970 display                _nv000851rm, _nv003054rm, _nv003183rm, _nv009798rm (GhidraScript)  
+  0x1971 DispSfUser             _nv000851rm, _nv003006rm, _nv018218rm, _nv018219rm (GhidraScript)  
+  0x1973 DispCapabilities       _nv003006rm, _nv017393rm, _nv017739rm (GhidraScript)  
+  0x197a cursor_channel         _nv016348rm, _nv017169rm (GhidraScript)  
+  0x197b window_imm_channel     _nv003006rm, _nv016348rm, _nv017514rm, _nv017515rm (GhidraScript)  
+  0x197c window_channel         <no-fn>, _nv003006rm, _nv009798rm, _nv010123rm (GhidraScript)  
+  0x197d core_channel           _nv003006rm, _nv017169rm (GhidraScript)  
+  0x197e overlay_window_channel _nv003006rm, _nv018716rm, _nv037896rm (GhidraScript)  
+  0x19b0 nvdec                  _nv003006rm, _nv003054rm, _nv003183rm, _nv009018rm (GhidraScript)  
+  0x19b7 nvenc                  _nv003006rm, _nv017739rm, _nv018753rm (GhidraScript)  
+  0x1a70 display                _nv000741rm, _nv000756rm, _nv002990rm, _nv003183rm (GhidraScript)  
+  0x1a71 DispSfUser             _nv002990rm (GhidraScript)  
+  0x1a73 DispCapabilities       _nv023728rm, _nv023894rm (GhidraScript)  
+  0x1a7a cursor_channel         _nv023894rm, _nv025374rm (GhidraScript)  
+  0x1a7b window_imm_channel     _nv002990rm, _nv025282rm (GhidraScript)  
+  0x1a7c window_channel         _nv002990rm, _nv024765rm (GhidraScript)  
+  0x1a7d core_channel           _nv002990rm, _nv024765rm (GhidraScript)  
+  0x1a7e overlay_window_channel _nv002990rm, _nv024765rm (GhidraScript)  
+  0x1ab0 nvdec                  _nv003183rm, _nv008922rm, _nv014695rm, _nv014696rm (GhidraScript)  
+  0x1b70 display                _nv000241rm, _nv000242rm, _nv003183rm, _nv009156rm (GhidraScript)  
+  0x1b7c window_channel         _nv000241rm, _nv008757rm, _nv010179rm, _nv016513rm (GhidraScript)  
+  0x1bb0 nvdec                  _nv003183rm, _nv015167rm, _nv016513rm, _nv016514rm (GhidraScript)  
+  0x1c70 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv030169rm (GhidraScript)  
+  0x1c71 DispSfUser             _nv008844rm, _nv029679rm, _nv029828rm, _nv029834rm (GhidraScript)  
+  0x1c7c window_channel         _nv022826rm, _nv039328rm, _nv039333rm, _nv039357rm (GhidraScript)  
+  0x1cb0 nvdec                  _nv009798rm, _nv014775rm, _nv015167rm, _nv015169rm (GhidraScript)  
+  0x1d70 display                _nv015035rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x1d7c window_channel         _nv030181rm (GhidraScript)  
+  0x1db0 nvdec                  _nv009798rm, _nv010237rm, _nv010822rm, _nv010951rm (GhidraScript)  
+  0x1e70 display                _nv014444rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x1e7d core_channel           _nv018726rm (GhidraScript)  
+  0x1eb0 nvdec                  _nv000719rm, _nv009466rm, _nv015035rm, _nv015167rm (GhidraScript)  
+  0x1f70 display                _nv015076rm, _nv015169rm, _nv015170rm, _nv016539rm (GhidraScript)  
+  0x1fb0 nvdec                  <no-fn>, _nv000099rm, _nv000106rm, _nv000153rm (GhidraScript)  
+  0x2070 display                <no-fn>, _nv000217rm, _nv000219rm, _nv000220rm (GhidraScript)  
+  0x207a cursor_channel         _nv017672rm, _nv019208rm, _nv019261rm (GhidraScript)  
+  0x207b window_imm_channel     _nv017672rm, _nv019208rm (GhidraScript)  
+  0x207c window_channel         _nv017672rm, _nv019208rm, _nv019261rm (GhidraScript)  
+  0x207d core_channel           _nv017672rm, _nv019208rm, _nv019261rm (GhidraScript)  
+  0x20b0 nvdec                  _nv000869rm, _nv010045rm, _nv015167rm, _nv015169rm (GhidraScript)  
+  0x20b7 nvenc                  _nv022853rm, _nv028469rm, _nv029757rm, _nv038896rm (GhidraScript)  
+  0x2170 display                _nv003488rm, _nv013343rm, _nv013346rm, _nv015167rm (GhidraScript)  
+  0x2171 DispSfUser             _nv015169rm (GhidraScript)  
+  0x21b0 nvdec                  _nv009627rm, _nv009908rm, _nv011352rm, _nv012791rm (GhidraScript)  
+  0x2270 display                _nv010237rm, _nv010979rm, _nv015167rm, _nv015169rm (GhidraScript)  
+  0x227c window_channel         _nv032486rm (GhidraScript)  
+  0x22b0 nvdec                  _nv012909rm, _nv014607rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x2370 display                _nv009780rm, _nv010981rm, _nv013777rm, _nv014518rm (GhidraScript)  
+  0x2373 DispCapabilities       _nv009780rm, _nv021800rm (GhidraScript)  
+  0x237a cursor_channel         _nv023896rm (GhidraScript)  
+  0x237b window_imm_channel     _nv023896rm (GhidraScript)  
+  0x237c window_channel         _nv009759rm, _nv013797rm, _nv019410rm, _nv020645rm (GhidraScript)  
+  0x23b0 nvdec                  _nv003661rm, _nv015169rm, _nv015170rm, _nv022792rm (GhidraScript)  
+  0x2470 display                _nv015167rm, _nv015169rm, _nv030142rm, _nv033389rm (GhidraScript)  
+  0x24b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm, _nv039199rm (GhidraScript)  
+  0x2570 display                _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x25b0 nvdec                  _nv015167rm, _nv015169rm (GhidraScript)  
+  0x2670 display                _nv015169rm, _nv015170rm (GhidraScript)  
+  0x2671 DispSfUser             _nv015169rm (GhidraScript)  
+  0x267c window_channel         _nv024118rm, _nv024268rm (GhidraScript)  
+  0x26b0 nvdec                  _nv010533rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x2770 display                _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x27b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x2870 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv023301rm (GhidraScript)  
+  0x287a cursor_channel         _nv010533rm, _nv010689rm, _nv033871rm, _nv033872rm (GhidraScript)  
+  0x28b0 nvdec                  _nv010614rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x2970 display                _nv010614rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x29b0 nvdec                  _nv013786rm, _nv015167rm, _nv015169rm, _nv023132rm (GhidraScript)  
+  0x2a70 display                _nv008762rm, _nv008765rm, _nv013775rm, _nv013777rm (GhidraScript)  
+  0x2a7c window_channel         _nv009828rm, _nv013734rm, _nv013736rm, _nv021947rm (GhidraScript)  
+  0x2ab0 nvdec                  _nv000053rm, _nv000055rm, _nv013734rm, _nv013736rm (GhidraScript)  
+  0x2b70 display                _nv015167rm, _nv015169rm (GhidraScript)  
+  0x2bb0 nvdec                  _nv015167rm, _nv015170rm, _nv017739rm, _nv031490rm (GhidraScript)  
+  0x2c70 display                _nv000106rm, _nv009386rm, _nv014433rm, _nv014436rm (GhidraScript)  
+  0x2c7c window_channel         _nv018185rm, _nv018219rm (GhidraScript)  
+  0x2cb0 nvdec                  <no-fn>, _nv000851rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x2d70 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv018185rm (GhidraScript)  
+  0x2d71 DispSfUser             _nv023078rm, _nv023275rm (GhidraScript)  
+  0x2d73 DispCapabilities       _nv003014rm, _nv023301rm (GhidraScript)  
+  0x2d7a cursor_channel         _nv003014rm, _nv023383rm, _nv023415rm (GhidraScript)  
+  0x2d7b window_imm_channel     _nv003014rm, _nv023190rm, _nv023280rm (GhidraScript)  
+  0x2d7c window_channel         _nv003014rm, _nv018185rm, _nv018219rm, _nv023195rm (GhidraScript)  
+  0x2d7d core_channel           _nv003014rm, _nv023190rm, _nv023268rm (GhidraScript)  
+  0x2d7e overlay_window_channel _nv003014rm, _nv022874rm, _nv023190rm (GhidraScript)  
+  0x2db0 nvdec                  <no-fn>, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x2e70 display                _nv015167rm, _nv015170rm, _nv018185rm, _nv018219rm (GhidraScript)  
+  0x2e7c window_channel         _nv018185rm, _nv018219rm (GhidraScript)  
+  0x2eb0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm, _nv018185rm (GhidraScript)  
+  0x2f70 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv017147rm (GhidraScript)  
+  0x2f7c window_channel         _nv018185rm, _nv018219rm, _nv018256rm, _nv028721rm (GhidraScript)  
+  0x2fb0 nvdec                  _nv015167rm, _nv015170rm (GhidraScript)  
+  0x3070 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv017718rm (GhidraScript)  
+  0x307c window_channel         _nv017686rm (GhidraScript)  
+  0x30b0 nvdec                  _nv015167rm, _nv015170rm, _nv019613rm, _nv021815rm (GhidraScript)  
+  0x3170 display                _nv014692rm, _nv015167rm, _nv015169rm, _nv035255rm (GhidraScript)  
+  0x31b0 nvdec                  _nv015169rm, _nv015170rm, _nv032646rm (GhidraScript)  
+  0x3270 display                _nv015167rm, _nv015169rm (GhidraScript)  
+  0x32b0 nvdec                  _nv015169rm, _nv015170rm, _nv018194rm, _nv018232rm (GhidraScript)  
+  0x3370 display                _nv015167rm, _nv015169rm (GhidraScript)  
+  0x33b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x3470 display                _nv015167rm, _nv015170rm, _nv032537rm (GhidraScript)  
+  0x34b0 nvdec                  _nv015167rm, _nv015169rm (GhidraScript)  
+  0x3570 display                _nv015170rm (GhidraScript)  
+  0x357c window_channel         _nv015167rm (GhidraScript)  
+  0x35b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm, _nv016165rm (GhidraScript)  
+  0x3670 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv033667rm (GhidraScript)  
+  0x36b0 nvdec                  <no-fn>, _nv010118rm, _nv010626rm, _nv010685rm (GhidraScript)  
+  0x36b7 nvenc                  _nv010418rm (GhidraScript)  
+  0x3770 display                _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x37b0 nvdec                  _nv015169rm, _nv015170rm (GhidraScript)  
+  0x3870 display                _nv015167rm (GhidraScript)  
+  0x38b0 nvdec                  _nv015169rm, _nv015170rm, _nv032646rm (GhidraScript)  
+  0x3970 display                _nv015167rm, _nv015169rm (GhidraScript)  
+  0x39b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x3a70 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv022659rm (GhidraScript)  
+  0x3a71 DispSfUser             _nv022582rm, _nv022663rm (GhidraScript)  
+  0x3a7c window_channel         _nv022609rm, _nv022663rm (GhidraScript)  
+  0x3ab0 nvdec                  _nv009793rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x3b70 display                _nv010789rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x3bb0 nvdec                  _nv015170rm (GhidraScript)  
+  0x3c70 display                _nv010467rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x3cb0 nvdec                  _nv015167rm, _nv015170rm, _nv022428rm, _nv034847rm (GhidraScript)  
+  0x3d70 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv022663rm (GhidraScript)  
+  0x3db0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm, _nv022720rm (GhidraScript)  
+  0x3e70 display                _nv015167rm, _nv015170rm (GhidraScript)  
+  0x3eb0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x3f70 display                _nv015167rm, _nv015169rm (GhidraScript)  
+  0x3fb0 nvdec                  _nv011660rm, _nv015167rm, _nv015169rm, _nv032646rm (GhidraScript)  
+  0x4070 display                _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x4073 DispCapabilities       _nv023271rm (GhidraScript)  
+  0x40b0 nvdec                  _nv015167rm (GhidraScript)  
+  0x4170 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv022168rm (GhidraScript)  
+  0x41b0 nvdec                  _nv015167rm, _nv015170rm, _nv022168rm (GhidraScript)  
+  0x4270 display                _nv010185rm, _nv010397rm, _nv014042rm, _nv014066rm (GhidraScript)  
+  0x42b0 nvdec                  _nv015169rm, _nv015170rm, _nv024917rm, _nv031138rm (GhidraScript)  
+  0x4370 display                _nv010383rm, _nv015169rm, _nv015170rm, _nv029769rm (GhidraScript)  
+  0x437c window_channel         _nv010383rm, _nv030067rm, _nv031029rm, _nv031117rm (GhidraScript)  
+  0x43b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x4470 display                _nv010385rm, _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x447c window_channel         _nv010385rm (GhidraScript)  
+  0x44b0 nvdec                  _nv010385rm, _nv013780rm, _nv013795rm, _nv013896rm (GhidraScript)  
+  0x4570 display                _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x45b0 nvdec                  _nv013780rm, _nv013800rm, _nv013887rm, _nv013888rm (GhidraScript)  
+  0x4670 display                _nv015167rm, _nv015169rm, _nv015170rm, _nv029837rm (GhidraScript)  
+  0x467a cursor_channel         <no-fn>, _nv029921rm (GhidraScript)  
+  0x467b window_imm_channel     _nv029922rm, _nv030743rm, _nv030746rm (GhidraScript)  
+  0x467c window_channel         <no-fn>, _nv029924rm (GhidraScript)  
+  0x46b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm, _nv030834rm (GhidraScript)  
+  0x4770 display                _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x47b0 nvdec                  _nv015169rm, _nv015170rm, _nv031038rm (GhidraScript)  
+  0x4870 display                _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x48b0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x4970 display                _nv015167rm, _nv015170rm (GhidraScript)  
+  0x49b0 nvdec                  _nv015167rm, _nv015170rm (GhidraScript)  
+  0x4a70 display                _nv010401rm, _nv015170rm (GhidraScript)  
+  0x4a71 DispSfUser             _nv010401rm (GhidraScript)  
+  0x4a73 DispCapabilities       _nv010401rm (GhidraScript)  
+  0x4a7a cursor_channel         _nv010402rm (GhidraScript)  
+  0x4a7b window_imm_channel     _nv010403rm (GhidraScript)  
+  0x4a7c window_channel         _nv010403rm, _nv027345rm (GhidraScript)  
+  0x4a7d core_channel           _nv010402rm (GhidraScript)  
+  0x4a7e overlay_window_channel _nv010402rm (GhidraScript)  
+  0x4ab0 nvdec                  _nv015167rm, _nv015170rm (GhidraScript)  
+  0x4b70 display                _nv015167rm, _nv015170rm, _nv032646rm (GhidraScript)  
+  0x4bb0 nvdec                  _nv015167rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x4c70 display                _nv015170rm (GhidraScript)  
+  0x4c7c window_channel         _nv026845rm, _nv026850rm, _nv026859rm (GhidraScript)  
+  0x4cb0 nvdec                  _nv015167rm, _nv015170rm (GhidraScript)  
+  0x4d70 display                _nv010873rm, _nv015167rm, _nv015170rm, _nv034139rm (GhidraScript)  
+  0x4db0 nvdec                  <no-fn>, _nv015167rm, _nv015170rm (GhidraScript)  
+  0x4e70 display                _nv009485rm, _nv009486rm, _nv015167rm, _nv015170rm (GhidraScript)  
+  0x4e7c window_channel         _nv009485rm, _nv009486rm (GhidraScript)  
+  0x4eb0 nvdec                  _nv015167rm, _nv015170rm (GhidraScript)  
+  0x4f70 display                _nv009485rm, _nv009486rm, _nv015167rm, _nv015170rm (GhidraScript)  
+  0x4f7c window_channel         _nv009485rm, _nv009486rm (GhidraScript)  
+  0x4fb0 nvdec                  _nv009485rm, _nv009486rm, _nv015167rm, _nv015169rm (GhidraScript)  
+  0x5070 display                _nv009485rm, _nv009486rm (GhidraScript)  
+  0x5073 DispCapabilities       <no-fn> (GhidraScript)  
+  0x507d core_channel           <no-fn> (GhidraScript)  
+  0x50b0 nvdec                  _nv009485rm, _nv009486rm, _nv015169rm, _nv015170rm (GhidraScript)  
+  0x5170 display                _nv009485rm, _nv009486rm, _nv015169rm (GhidraScript)  
+  0x517c window_channel         _nv009485rm, _nv009486rm (GhidraScript)  
+  0x51b0 nvdec                  _nv015169rm, _nv015170rm (GhidraScript)  
+  0x5270 display                _nv015169rm, _nv015170rm (GhidraScript)  
+  0x52b0 nvdec                  _nv015169rm, _nv015170rm (GhidraScript)  
+  0x5370 display                _nv015169rm (GhidraScript)  
+  0x537c window_channel         _nv017129rm (GhidraScript)  
+  0x53b0 nvdec                  _nv015169rm, _nv015170rm (GhidraScript)  
+  0x5470 display                _nv015169rm, _nv032537rm (GhidraScript)  
+  0x54b0 nvdec                  _nv015169rm (GhidraScript)  
+  0x5570 display                _nv015169rm (GhidraScript)  
+  0x55b0 nvdec                  _nv015169rm (GhidraScript)  
+  0x5670 display                _nv015167rm, _nv015169rm (GhidraScript)  
+  0x56b0 nvdec                  _nv015167rm, _nv015169rm (GhidraScript)  
+  0x5770 display                _nv015172rm, _nv015748rm (GhidraScript)  
+  0x57b0 nvdec                  <no-fn>, _nv032538rm, _nv032647rm (GhidraScript)  
+  0x5873 DispCapabilities       _nv013360rm (GhidraScript)  
+  0x5bb0 nvdec                  _nv032646rm (GhidraScript)  
+  0x5c70 display                _nv022418rm, _nv022541rm, _nv027367rm, _nv027380rm (GhidraScript)  
+  0x5c7c window_channel         _nv027367rm, _nv027380rm (GhidraScript)  
+  0x5f7e overlay_window_channel _nv003093rm (GhidraScript)  
+  0x61b0 nvdec                  _nv032595rm (GhidraScript)  
+  0x6270 display                _nv026769rm, _nv026793rm (GhidraScript)  
+  0x6470 display                _nv032537rm (GhidraScript)  
+  0x68b0 nvdec                  _nv011561rm (GhidraScript)  
+  0x697a cursor_channel         _nv032507rm (GhidraScript)  
+  0x6fb0 nvdec                  _nv032646rm (GhidraScript)  
+  0x757c window_channel         _nv011660rm (GhidraScript)  
+  0x75b0 nvdec                  _nv011480rm, _nv011660rm, _nv039430rm, _nv039820rm (GhidraScript)  
+  0x7670 display                _nv011510rm, _nv011564rm, _nv011565rm, _nv011575rm (GhidraScript)  
+  0x76b0 nvdec                  _nv011660rm, _nv039521rm, _nv039523rm, _nv039524rm (GhidraScript)  
+  0x7770 display                _nv039580rm (GhidraScript)  
+  0x79b0 nvdec                  _nv039581rm (GhidraScript)  
+  0x7b70 display                _nv039611rm (GhidraScript)  
+  0x7c70 display                _nv039611rm (GhidraScript)  
+  0x7db0 nvdec                  _nv039308rm, _nv039309rm, _nv039561rm, _nv039577rm (GhidraScript)  
+  0x7fb0 nvdec                  _nv015046rm (GhidraScript)  
+  0x88b0 nvdec                  _nv039151rm (GhidraScript)  
+  0x88b7 nvenc                  _nv039151rm (GhidraScript)  
+  0x8d7c window_channel         _nv040650rm, _nv040664rm, _nv040707rm (GhidraScript)  
+  0x90b7 nvenc                  _nv031254rm (GhidraScript)  
+  0x9170 display                _nv028841rm (GhidraScript)  
+  0x917a cursor_channel         _nv028833rm (GhidraScript)  
+  0x917b window_imm_channel     _nv028833rm (GhidraScript)  
+  0x917c window_channel         _nv028833rm (GhidraScript)  
+  0x917d core_channel           _nv000741rm, _nv000756rm, _nv028833rm (GhidraScript)  
+  0x917e overlay_window_channel _nv028833rm (GhidraScript)  
+  0x9270 display                _nv028841rm (GhidraScript)  
+  0x927c window_channel         _nv028833rm (GhidraScript)  
+  0x927d core_channel           _nv000741rm, _nv000756rm, _nv028833rm (GhidraScript)  
+  0x9470 display                _nv028841rm (GhidraScript)  
+  0x947d core_channel           _nv000741rm, _nv000756rm, _nv028833rm (GhidraScript)  
+  0x9570 display                _nv028841rm (GhidraScript)  
+  0x957d core_channel           _nv000741rm, _nv000756rm, _nv028833rm (GhidraScript)  
+  0x9770 display                _nv028841rm (GhidraScript)  
+  0x977d core_channel           _nv000741rm, _nv000756rm, _nv028833rm (GhidraScript)  
+  0x97b0 nvdec                  _nv038778rm (GhidraScript)  
+  0x9870 display                _nv028841rm, _nv030739rm, _nv031089rm, _nv032527rm (GhidraScript)  
+  0x987c window_channel         _nv032542rm, _nv032592rm, _nv032595rm (GhidraScript)  
+  0x987d core_channel           _nv000741rm, _nv000756rm, _nv028833rm (GhidraScript)  
+  0x9970 display                _nv031048rm, _nv031052rm (GhidraScript)  
+  0x9971 DispSfUser             _nv015700rm, _nv030384rm, _nv031042rm, _nv031048rm (GhidraScript)  
+  0x9973 DispCapabilities       _nv002996rm, _nv030057rm (GhidraScript)  
+  0x997a cursor_channel         _nv029973rm, _nv030320rm (GhidraScript)  
+  0x997b window_imm_channel     _nv029628rm, _nv029696rm, _nv029973rm, _nv030097rm (GhidraScript)  
+  0x997c window_channel         _nv002996rm, _nv009782rm, _nv018999rm, _nv019008rm (GhidraScript)  
+  0x997d core_channel           _nv022137rm (GhidraScript)  
+  0x997e overlay_window_channel _nv002996rm, _nv031066rm (GhidraScript)  
+  0x99b0 nvdec                  _nv014343rm, _nv014345rm, _nv022810rm, _nv025027rm (GhidraScript)  
+  0xa0b0 nvdec                  _nv011384rm, _nv031644rm (GhidraScript)  
+  0xa0b7 nvenc                  _nv031254rm (GhidraScript)  
+  0xb0b0 nvdec                  _nv011384rm, _nv031644rm (GhidraScript)  
+  0xb170 display                _nv010686rm, _nv033659rm, _nv033661rm, _nv033662rm (GhidraScript)  
+  0xb4b7 nvenc                  _nv031254rm (GhidraScript)  
+  0xb6b0 nvdec                  _nv031644rm (GhidraScript)  
+  0xb870 display                <no-fn>, _nv009374rm, _nv023465rm, _nv023473rm (GhidraScript)  
+  0xb8b0 nvdec                  _nv010689rm, _nv011390rm, _nv031644rm, _nv033553rm (GhidraScript)  
+  0xc0b7 nvenc                  _nv031254rm (GhidraScript)  
+  0xc1b0 nvdec                  _nv011384rm, _nv031644rm (GhidraScript)  
+  0xc1b7 nvenc                  _nv011384rm, _nv031254rm (GhidraScript)  
+  0xc2b0 nvdec                  _nv011384rm, _nv031644rm (GhidraScript)  
+  0xc2b7 nvenc                  _nv011384rm, _nv031254rm (GhidraScript)  
+  0xc37a cursor_channel         _nv028833rm (GhidraScript)  
+  0xc37b window_imm_channel     _nv028833rm (GhidraScript)  
+  0xc37d core_channel           _nv018309rm, _nv028833rm (GhidraScript)  
+  0xc37e overlay_window_channel _nv028833rm (GhidraScript)  
+  0xc3b0 nvdec                  _nv011384rm, _nv031644rm (GhidraScript)  
+  0xc3b7 nvenc                  _nv011384rm, _nv031254rm (GhidraScript)  
+  0xc4b0 nvdec                  _nv011384rm, _nv031644rm (GhidraScript)  
+  0xc4b7 nvenc                  _nv011384rm, _nv031254rm (GhidraScript)  
+  0xc57a cursor_channel         _nv028833rm (GhidraScript)  
+  0xc57b window_imm_channel     _nv028833rm (GhidraScript)  
+  0xc57d core_channel           _nv028833rm (GhidraScript)  
+  0xc57e overlay_window_channel _nv028833rm (GhidraScript)  
+  0xc67a cursor_channel         _nv028833rm (GhidraScript)  
+  0xc67b window_imm_channel     _nv028833rm (GhidraScript)  
+  0xc67d core_channel           _nv011329rm, _nv028833rm (GhidraScript)  
+  0xc67e overlay_window_channel _nv028833rm (GhidraScript)  
+  0xc6b0 nvdec                  _nv011384rm, _nv031644rm (GhidraScript)  
+  0xc7b0 nvdec                  _nv011384rm, _nv011390rm, _nv031644rm (GhidraScript)  
+  0xc7b7 nvenc                  _nv011384rm, _nv031254rm (GhidraScript)  
+  0xc8b0 nvdec                  _nv010683rm, _nv033783rm, _nv034065rm (GhidraScript)  
+  0xc970 display                _nv003648rm (GhidraScript)  
+  0xc9b7 nvenc                  _nv031254rm (GhidraScript)  
+  0xccb0 nvdec                  _nv038766rm (GhidraScript)  
+  0xd0b0 nvdec                  _nv033773rm (GhidraScript)  
+  0xd0b7 nvenc                  _nv011384rm, _nv031254rm (GhidraScript)  
+  0xd670 display                _nv017068rm, _nv017070rm, _nv018223rm, _nv018502rm (GhidraScript)  
+  0xd67c window_channel         _nv017068rm (GhidraScript)  
+  0xd770 display                _nv032270rm (GhidraScript)  
+  0xd7b0 nvdec                  _nv028517rm (GhidraScript)  
+  0xd970 display                _nv019130rm, _nv019136rm, _nv019139rm, _nv019177rm (GhidraScript)  
+  0xd97c window_channel         _nv019098rm, _nv019149rm, _nv019152rm, _nv019159rm (GhidraScript)  
+  0xf0b0 nvdec                  _nv021449rm, _nv027656rm (GhidraScript)  
+  0xf270 display                _nv008920rm, _nv011139rm, _nv011144rm (GhidraScript)  

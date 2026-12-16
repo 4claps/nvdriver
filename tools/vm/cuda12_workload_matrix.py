@@ -60,6 +60,13 @@ def _require(condition, message):
         raise AssertionError(message)
 
 
+def _check_copy(label, output, base, step=1):
+    for i, actual in enumerate(output):
+        expected = base + i * step
+        if actual != expected:
+            raise AssertionError(f"{label}[{i}]={actual:#x}, expected {expected:#x}")
+
+
 def _check_gemm(label, output, expected_at, tolerance=1e-2):
     largest_error = 0.0
     for i, actual in enumerate(output):
@@ -170,7 +177,7 @@ def _ipc_child(mbytes, ebytes, q):
 
             out = (ctypes.c_uint32 * 1024)()
             _checked_call(cu.cuMemcpyDtoH_v2, out, dptr, 4096)
-            _require(out[0] == 0xBEEF0000 and out[1023] == 0xBEEF03FF, f"ipc read={hex(out[0])}")
+            _check_copy("IPC producer", out, 0xBEEF0000)
             src = (ctypes.c_uint32 * 1024)(*[0xFEED0000 + i for i in range(1024)])
             _checked_call(cu.cuMemcpyHtoD_v2, dptr, src, 4096)
             # A pageable upload may return after staging. Finish it before releasing the mapping.
@@ -299,7 +306,6 @@ def main():
         _checked_call(rt.cudaEventSynchronize, e2)
         ms = ctypes.c_float()
         _checked_call(rt.cudaEventElapsedTime, ctypes.byref(ms), e1, e2)
-        _require(out[0] == 0x5A000000 and out[n - 1] == 0x5A000000 + n - 1, "pinned stream copy data mismatch")
         rt.cudaEventDestroy(e1)
         rt.cudaEventDestroy(e2)
         rt.cudaStreamDestroy(s1)
@@ -307,6 +313,7 @@ def main():
         rt.cudaFree(d1)
         rt.cudaFree(d2)
         rt.cudaFreeHost(hp)
+        _check_copy("pinned stream", out, 0x5A000000)
         return f"elapsed_ms={ms.value:.3f}"
 
     def test_cuda_graphs():
@@ -370,8 +377,8 @@ def main():
         _checked_call(rt.cudaMemcpyAsync, out, p, 4096, 2, s)
         _checked_call(rt.cudaFreeAsync, p, s)
         _checked_call(rt.cudaStreamSynchronize, s)
-        _require(out[0] == 0xAB and out[4095] == 0xAB, "stream-ordered allocation data mismatch")
         rt.cudaStreamDestroy(s)
+        _check_copy("stream-ordered allocation", out, 0xAB, step=0)
         return "bytes=1MiB"
 
     def test_vmm():
@@ -395,10 +402,10 @@ def main():
         dst = (ctypes.c_uint32 * 1024)()
         _checked_call(cu.cuMemcpyHtoD_v2, ptr, src, 4096)
         _checked_call(cu.cuMemcpyDtoH_v2, dst, ptr, 4096)
-        _require(dst[0] == 0xCAFE0000 and dst[1023] == 0xCAFE03FF, "virtual memory copy data mismatch")
         _checked_call(cu.cuMemUnmap, ptr, sz)
         _checked_call(cu.cuMemRelease, handle)
         _checked_call(cu.cuMemAddressFree, ptr, sz)
+        _check_copy("virtual memory", dst, 0xCAFE0000)
         return f"gran={sz}"
 
     def test_managed_memory_attach_and_kernel():
@@ -474,9 +481,9 @@ def main():
         _checked_call(rt.cudaMemcpy, d, dptr, 4096, 3)
         out = (ctypes.c_uint32 * 1024)()
         _checked_call(rt.cudaMemcpy, out, d, 4096, 2)
-        _require(out[0] == 0xA5A50000 and out[1023] == 0xA5A503FF, "host-registered copy data mismatch")
         rt.cudaFree(d)
         rt.cudaHostUnregister(buf)
+        _check_copy("host-registered", out, 0xA5A50000)
         return f"pitch={pitch.value} host_register_ok"
 
     def _reap_children(procs):
@@ -536,7 +543,7 @@ def main():
             _require(st == "OK", info)
             dst = (ctypes.c_uint32 * 1024)()
             _checked_call(cu.cuMemcpyDtoH_v2, dst, dptr, 4096)
-            _require(dst[0] == 0xFEED0000 and dst[1023] == 0xFEED03FF, "IPC child write data mismatch")
+            _check_copy("IPC child", dst, 0xFEED0000)
             return info
         finally:
             _reap_children(procs)

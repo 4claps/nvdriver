@@ -28,7 +28,12 @@ pub trait VecStorage<T>: Sized {
     fn as_slice(&self) -> &[T];
     fn as_mut_slice(&mut self) -> &mut [T];
     fn clear(&mut self);
+    fn clear_and_free(&mut self) {
+        self.clear();
+    }
     fn try_push(&mut self, value: T) -> bool;
+    fn pop(&mut self) -> Option<T>;
+    fn reserve_total(&mut self, min_cap: usize) -> bool;
 }
 
 /// Pluggable allocator family providing dynamic storage for all RM tables.
@@ -81,6 +86,14 @@ impl<T> VecStorage<T> for EmptyVec<T> {
     fn try_push(&mut self, _value: T) -> bool {
         false
     }
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        None
+    }
+    #[inline]
+    fn reserve_total(&mut self, min_cap: usize) -> bool {
+        min_cap == 0
+    }
 }
 
 #[cfg(not(test))]
@@ -91,6 +104,37 @@ impl RmAlloc for NoAlloc {
 
 #[cfg(test)]
 pub struct HostAlloc;
+
+/// Host allocation failure on demand: every `HostAlloc` storage whose type name contains the pattern refuses to grow,
+/// and counts the refusal, until cleared.
+#[cfg(test)]
+pub mod fail {
+    use core::cell::Cell;
+    extern crate std;
+
+    std::thread_local! {
+        static FAIL: Cell<Option<(&'static str, u32)>> = const { Cell::new(None) };
+    }
+
+    pub fn set(pattern: Option<&'static str>) {
+        FAIL.with(|fail| fail.set(pattern.map(|pattern| (pattern, 0))));
+    }
+
+    /// The refusals since [`set`].
+    pub fn hits() -> u32 {
+        FAIL.with(|fail| fail.get().map_or(0, |(_, hits)| hits))
+    }
+
+    pub(super) fn refused<S>() -> bool {
+        FAIL.with(|fail| match fail.get() {
+            Some((pattern, hits)) if core::any::type_name::<S>().contains(pattern) => {
+                fail.set(Some((pattern, hits + 1)));
+                true
+            }
+            _ => false,
+        })
+    }
+}
 
 #[cfg(test)]
 impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
@@ -105,6 +149,9 @@ impl<T> SlotStorage<T> for std::vec::Vec<Option<T>> {
     }
     #[inline]
     fn push_none(&mut self) -> Option<usize> {
+        if fail::refused::<Self>() {
+            return None;
+        }
         self.try_reserve(1).ok()?;
         let idx = self.len();
         self.push(None);
@@ -128,12 +175,28 @@ impl<T> VecStorage<T> for std::vec::Vec<T> {
         std::vec::Vec::clear(self);
     }
     #[inline]
+    fn clear_and_free(&mut self) {
+        std::vec::Vec::clear(self);
+        std::vec::Vec::shrink_to_fit(self);
+    }
+    #[inline]
     fn try_push(&mut self, value: T) -> bool {
-        if self.try_reserve(1).is_err() {
+        if fail::refused::<Self>() || self.try_reserve(1).is_err() {
             return false;
         }
         self.push(value);
         true
+    }
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        std::vec::Vec::pop(self)
+    }
+    #[inline]
+    fn reserve_total(&mut self, min_cap: usize) -> bool {
+        if self.capacity() >= min_cap {
+            return true;
+        }
+        self.try_reserve(min_cap - self.len()).is_ok()
     }
 }
 
@@ -145,6 +208,40 @@ impl RmAlloc for HostAlloc {
 
 #[cfg(test)]
 pub type DefaultAlloc = HostAlloc;
+
+/// Host test allocator with at most N slots per slab.
+#[cfg(test)]
+pub(crate) struct LimitedAlloc<const N: usize>;
+
+#[cfg(test)]
+pub(crate) struct LimitedSlots<T, const N: usize>(std::vec::Vec<Option<T>>);
+
+#[cfg(test)]
+impl<T, const N: usize> SlotStorage<T> for LimitedSlots<T, N> {
+    const EMPTY: Self = Self(std::vec::Vec::new());
+
+    fn as_slice(&self) -> &[Option<T>] {
+        self.0.as_slice()
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Option<T>] {
+        self.0.as_mut_slice()
+    }
+
+    fn push_none(&mut self) -> Option<usize> {
+        if self.0.len() == N {
+            return None;
+        }
+        self.0.push_none()
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> RmAlloc for LimitedAlloc<N> {
+    type Slots<T> = LimitedSlots<T, N>;
+    type Vec<T> = std::vec::Vec<T>;
+}
+
 #[cfg(not(test))]
 pub type DefaultAlloc = NoAlloc;
 
@@ -397,6 +494,11 @@ impl<T, A: RmAlloc> DynVec<T, A> {
     }
 
     #[inline]
+    pub fn clear_and_free(&mut self) {
+        self.items.clear_and_free();
+    }
+
+    #[inline]
     pub fn as_slice(&self) -> &[T] {
         self.items.as_slice()
     }
@@ -418,6 +520,16 @@ impl<T, A: RmAlloc> DynVec<T, A> {
 
     pub fn try_push(&mut self, value: T) -> bool {
         self.items.try_push(value)
+    }
+
+    #[inline]
+    pub fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+
+    #[inline]
+    pub fn reserve_total(&mut self, min_cap: usize) -> bool {
+        self.items.reserve_total(min_cap)
     }
 }
 

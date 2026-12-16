@@ -207,6 +207,54 @@ pub const fn idle_gpc_ndiv_for_khz(khz: u32) -> u16 {
     }
 }
 
+/// Converts `idle_pstate_gpc_khz` when dynamic PMU V/F is active: defaults to P8 `300 MHz`
+/// (`DEFAULT_IDLE_P8_GPC_NDIV = 40`) and allows down to `135 MHz` (`MIN_IDLE_GPC_NDIV = 18`);
+/// when V/F is inactive, preserves the boot-rail `555 MHz` (`74`) floor.
+#[inline]
+pub const fn idle_gpc_ndiv_for_khz_with_vf(khz: u32, vf_active: bool) -> u16 {
+    if !vf_active {
+        return idle_gpc_ndiv_for_khz(khz);
+    }
+    if khz == 0 {
+        return crate::gpu::gv100_p0_boost::DEFAULT_IDLE_P8_GPC_NDIV;
+    }
+    let min_ndiv = crate::gpu::gv100_p0_boost::MIN_IDLE_GPC_NDIV;
+    let ndiv = khz.saturating_add(3_750) / 7_500;
+    if ndiv < min_ndiv as u32 {
+        min_ndiv
+    } else if ndiv > IDLE_PSTATE_MAX_NDIV as u32 {
+        IDLE_PSTATE_MAX_NDIV
+    } else {
+        ndiv as u16
+    }
+}
+
+/// Returns the safe LOGIC rail voltage (uV) for an idle target `target_ndiv`:
+/// - When `target_ndiv <= MIN_SAFE_GPC_NDIV` (verified P8 low-power idle clocks where
+///   `XBAR/NVD/SYS` are also stepped down to `555 MHz` via `set_gv100_idle_clocks`),
+///   returns `IDLE_VOLT_UV` (`650 mV`, respecting `vbios_min_uv`).
+/// - When an explicit `idle_pstate_gpc_khz` override exceeds `MIN_SAFE_GPC_NDIV`
+///   (e.g. `1290 MHz` / NDIV `172` with P0 fabric clocks), returns the calibrated
+///   V/F voltage for `target_ndiv` instead of dropping the rail to `650 mV`.
+#[inline]
+pub const fn idle_target_volt_uv(target_ndiv: u16, vbios_min_uv: u32, vbios_max_uv: u32) -> u32 {
+    if target_ndiv <= crate::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV {
+        let lo = crate::gpu::pmu_volt::clamp_safe_volt_uv(vbios_min_uv);
+        let idle = crate::gpu::pmu_volt::IDLE_VOLT_UV;
+        if idle < lo {
+            lo
+        } else {
+            idle
+        }
+    } else {
+        crate::gpu::pmu_volt::target_volt_uv_for_ndiv_bounded(
+            target_ndiv,
+            vbios_min_uv,
+            vbios_max_uv,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdlePstateGovernor {
     mode: IdlePstateMode,
@@ -290,6 +338,35 @@ impl IdlePstateGovernor {
         activity_seen: bool,
         idle_ndiv: u16,
         active_ndiv: u16,
+        apply_clock: F,
+    ) -> Option<IdlePstateMode> {
+        self.tick_with_clock_paced(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            idle_ndiv,
+            active_ndiv,
+            true,
+            apply_clock,
+        )
+    }
+
+    /// Variant of [`Self::tick_with_clock`] that separates immediate lock/wake reconciliation
+    /// from 1 Hz elapsed-second accounting. When `advance_elapsed_sec` is `false` (e.g. an
+    /// out-of-cadence clock-lock update on a 200 ms tick), wakes from `LowPower` and live
+    /// `idle_ndiv` updates while already in `LowPower` apply immediately, but `idle_secs`
+    /// and `total_idle_secs` do not advance and an `Active` GPU does not enter `LowPower` early.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_with_clock_paced<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        advance_elapsed_sec: bool,
         mut apply_clock: F,
     ) -> Option<IdlePstateMode> {
         if !enabled || gpu_util_pct > 0 || activity_seen {
@@ -305,17 +382,28 @@ impl IdlePstateGovernor {
             }
             return None;
         }
-        let threshold = if delay_secs == 0 { 1 } else { delay_secs };
-        self.idle_secs = self.idle_secs.saturating_add(1);
         if self.mode == IdlePstateMode::LowPower {
-            self.total_idle_secs = self.total_idle_secs.saturating_add(1);
-            if self.applied_idle_ndiv != Some(idle_ndiv)
-                && apply_clock(IdlePstateMode::LowPower, idle_ndiv)
-            {
-                self.applied_idle_ndiv = Some(idle_ndiv);
+            if advance_elapsed_sec {
+                self.idle_secs = self.idle_secs.saturating_add(1);
+                self.total_idle_secs = self.total_idle_secs.saturating_add(1);
+            }
+            if self.applied_idle_ndiv != Some(idle_ndiv) {
+                if apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
+                    self.applied_idle_ndiv = Some(idle_ndiv);
+                } else {
+                    // A failed live reconfiguration may have partially mutated hardware
+                    // (e.g. rail or fabric clocks before GPC readback failed); clear the
+                    // cached NDIV so even reverting to the previous target reapplies.
+                    self.applied_idle_ndiv = None;
+                }
             }
             return None;
         }
+        if !advance_elapsed_sec {
+            return None;
+        }
+        let threshold = if delay_secs == 0 { 1 } else { delay_secs };
+        self.idle_secs = self.idle_secs.saturating_add(1);
         if self.idle_secs >= threshold {
             if !apply_clock(IdlePstateMode::LowPower, idle_ndiv) {
                 return None;
@@ -345,16 +433,45 @@ impl IdlePstateGovernor {
         idle_ndiv: u16,
         active_ndiv: u16,
         live_ndiv: Option<&mut u16>,
-        mut apply_clock: F,
+        apply_clock: F,
     ) -> Option<IdlePstateMode> {
-        let mut written = None;
-        let transition = self.tick_with_clock(
+        self.tick_tracking_live_ndiv_paced(
             enabled,
             delay_secs,
             gpu_util_pct,
             activity_seen,
             idle_ndiv,
             active_ndiv,
+            true,
+            live_ndiv,
+            apply_clock,
+        )
+    }
+
+    /// [`Self::tick_tracking_live_ndiv`] with explicit 1 Hz elapsed-second pacing
+    /// (`advance_elapsed_sec`), delegating to [`Self::tick_with_clock_paced`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_tracking_live_ndiv_paced<F: FnMut(IdlePstateMode, u16) -> bool>(
+        &mut self,
+        enabled: bool,
+        delay_secs: u32,
+        gpu_util_pct: u32,
+        activity_seen: bool,
+        idle_ndiv: u16,
+        active_ndiv: u16,
+        advance_elapsed_sec: bool,
+        live_ndiv: Option<&mut u16>,
+        mut apply_clock: F,
+    ) -> Option<IdlePstateMode> {
+        let mut written = None;
+        let transition = self.tick_with_clock_paced(
+            enabled,
+            delay_secs,
+            gpu_util_pct,
+            activity_seen,
+            idle_ndiv,
+            active_ndiv,
+            advance_elapsed_sec,
             |mode, ndiv| {
                 let ok = apply_clock(mode, ndiv);
                 if ok {
@@ -377,12 +494,14 @@ impl Default for IdlePstateGovernor {
 }
 
 /// Writes the 12-byte `RM_PMU_BOARDOBJGRP_E32` super-header (`_nv017941rm` / `_nv017939rm`).
+/// Stock 580.178.04 writes `[0x01, 0xff, class_id, 0x00]` at `+0..+4` (verified in
+/// `gv100_pmu_tables::e32_header`; writing `32` at `+1` caused PMU `EXCI 0x11` halt `#353`).
 pub fn write_boardobjgrp_e32_header(buf: &mut [u8], class_id: u8, obj_slots: u8, obj_mask: u32) {
     if buf.len() < 12 {
         return;
     }
     buf[0] = 0x01; // RM_PMU_BOARDOBJGRP_TYPE_E32
-    buf[1] = 32; // E32 slot capacity (32)
+    buf[1] = 0xff; // NV2080_CTRL_BOARDOBJGRP_CLASS_ID_INVALID (stock 580.178.04)
     buf[2] = class_id;
     buf[3] = 0x00;
     let slots16 = u16::from(obj_slots).to_le_bytes();
@@ -490,11 +609,29 @@ const fn is_bad_read(val: u32) -> bool {
     val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
 }
 
-/// Samples GV100 hardware PMU idle counters and resets them for the next interval.
-///
-/// Returns `Some((gpu_util_pct, mem_util_pct))` in `0..=100` when the total reference counter
-/// has advanced (`>= 100` cycles), or `None` if counters are uninitialized/inaccessible.
-pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+/// Raw + percentage sample of GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HwIdleSample {
+    pub gpu_pct: u32,
+    pub mem_pct: u32,
+    pub raw_gr_busy: u32,
+    pub raw_fb_busy: u32,
+}
+
+impl HwIdleSample {
+    /// True only when both raw hardware busy cycle counters were strictly zero across the
+    /// entire sampling window (never relying on `< 1%` integer truncation).
+    #[inline]
+    pub const fn is_strictly_idle(self) -> bool {
+        self.raw_gr_busy == 0 && self.raw_fb_busy == 0
+    }
+}
+
+/// Reads GV100 hardware PMU idle counters (raw busy counts and rounded percentages)
+/// **without** resetting them. Callers performing a quiescence-gated operation can defer
+/// [`reset_hw_idle_counters`] until after the gated write so no busy cycles are lost in
+/// a read-to-reset blind window.
+pub fn peek_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
     let raw_total = regs.read32(PMU_IDLE_COUNT_BASE).ok()?;
     let raw_gr = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE).ok()?;
     let raw_fb = regs
@@ -503,23 +640,64 @@ pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u
     if is_bad_read(raw_total) || is_bad_read(raw_gr) || is_bad_read(raw_fb) {
         return None;
     }
+    let total = raw_total & PMU_IDLE_COUNT_MASK;
+    let denom = total / 100;
+    if denom == 0 {
+        return None;
+    }
+    let raw_gr_busy = raw_gr & PMU_IDLE_COUNT_MASK;
+    let raw_fb_busy = raw_fb & PMU_IDLE_COUNT_MASK;
+    let gpu_pct = (raw_gr_busy / denom).min(100);
+    let mem_pct = (raw_fb_busy / denom).min(100);
+    Some(HwIdleSample {
+        gpu_pct,
+        mem_pct,
+        raw_gr_busy,
+        raw_fb_busy,
+    })
+}
 
-    // Reset all three counters for the next 1 Hz window (`_nv050960rm`).
+/// Resets GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB) for the next 1 Hz window.
+pub fn reset_hw_idle_counters<R: RegisterIo>(regs: &mut R) {
     let _ = regs.write32(PMU_IDLE_COUNT_BASE, PMU_IDLE_COUNT_RESET);
     let _ = regs.write32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, PMU_IDLE_COUNT_RESET);
     let _ = regs.write32(
         PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE,
         PMU_IDLE_COUNT_RESET,
     );
+}
 
-    let total = raw_total & PMU_IDLE_COUNT_MASK;
-    let denom = total / 100;
-    if denom == 0 {
-        return None;
+/// Samples GV100 hardware PMU idle counters (both raw busy counts and rounded percentages)
+/// and resets them for the next interval.
+///
+/// Returns `None` if counters are uninitialized/inaccessible or total cycles `< 100`.
+pub fn sample_hw_idle_counters<R: RegisterIo>(regs: &mut R) -> Option<HwIdleSample> {
+    let sample = peek_hw_idle_counters(regs)?;
+    reset_hw_idle_counters(regs);
+    Some(sample)
+}
+
+/// Non-destructive check that both live GR and FB/LTC hardware busy counters have recorded
+/// zero busy cycles since the last counter reset.
+pub fn hw_idle_counters_zero<R: RegisterIo>(regs: &mut R) -> bool {
+    let Ok(raw_gr) = regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) else {
+        return false;
+    };
+    let Ok(raw_fb) = regs.read32(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE) else {
+        return false;
+    };
+    if is_bad_read(raw_gr) || is_bad_read(raw_fb) {
+        return false;
     }
-    let gr_pct = ((raw_gr & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    let fb_pct = ((raw_fb & PMU_IDLE_COUNT_MASK) / denom).min(100);
-    Some((gr_pct, fb_pct))
+    (raw_gr & PMU_IDLE_COUNT_MASK) == 0 && (raw_fb & PMU_IDLE_COUNT_MASK) == 0
+}
+
+/// Samples GV100 hardware PMU idle counters and resets them for the next interval.
+///
+/// Returns `Some((gpu_util_pct, mem_util_pct))` in `0..=100` when the total reference counter
+/// has advanced (`>= 100` cycles), or `None` if counters are uninitialized/inaccessible.
+pub fn sample_hw_idle_utilization<R: RegisterIo>(regs: &mut R) -> Option<(u32, u32)> {
+    sample_hw_idle_counters(regs).map(|s| (s.gpu_pct, s.mem_pct))
 }
 
 #[cfg(test)]
@@ -730,6 +908,132 @@ mod tests {
             &[
                 (IdlePstateMode::LowPower, 74),
                 (IdlePstateMode::LowPower, 100)
+            ]
+        );
+    }
+
+    #[test]
+    fn idle_target_volt_uses_p8_only_for_p8_clocks() {
+        // Default 300 MHz (40) and 555 MHz (74) use 650 mV P8 rail.
+        assert_eq!(idle_target_volt_uv(40, 625_000, 950_000), 650_000);
+        assert_eq!(idle_target_volt_uv(74, 625_000, 950_000), 650_000);
+        // High explicit idle override (1290 MHz / 172) keeps its calibrated 750 mV rail.
+        assert_eq!(idle_target_volt_uv(172, 625_000, 950_000), 750_000);
+    }
+
+    #[test]
+    fn lock_reconcile_without_elapsed_second_does_not_inflate_idle_counters() {
+        let mut gov = IdlePstateGovernor::new();
+        let mut live = 190u16;
+        let mut applied = std::vec::Vec::new();
+
+        // Repeated out-of-cadence lock updates while Active must NOT advance idle_secs or enter LowPower.
+        for _ in 0..10 {
+            assert_eq!(
+                gov.tick_tracking_live_ndiv_paced(
+                    true,
+                    5,
+                    0,
+                    false,
+                    40,
+                    190,
+                    false,
+                    Some(&mut live),
+                    |m, n| {
+                        applied.push((m, n));
+                        true
+                    },
+                ),
+                None
+            );
+        }
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
+        assert_eq!(gov.current_idle_secs(), 0);
+        assert_eq!(gov.total_idle_secs(), 0);
+        assert!(applied.is_empty());
+
+        // True 1 Hz ticks enter LowPower after 5 seconds.
+        for s in 1..=5 {
+            let res = gov.tick_tracking_live_ndiv_paced(
+                true,
+                5,
+                0,
+                false,
+                40,
+                190,
+                true,
+                Some(&mut live),
+                |m, n| {
+                    applied.push((m, n));
+                    true
+                },
+            );
+            assert_eq!(
+                res,
+                if s == 5 {
+                    Some(IdlePstateMode::LowPower)
+                } else {
+                    None
+                }
+            );
+        }
+        assert_eq!(gov.mode(), IdlePstateMode::LowPower);
+        assert_eq!(gov.total_idle_secs(), 1);
+        assert_eq!(live, 40);
+
+        // Out-of-cadence lock updates in LowPower re-apply changed idle_ndiv without inflating counters.
+        for target in [60u16, 48, 60] {
+            assert_eq!(
+                gov.tick_tracking_live_ndiv_paced(
+                    true,
+                    5,
+                    0,
+                    false,
+                    target,
+                    190,
+                    false,
+                    Some(&mut live),
+                    |m, n| {
+                        applied.push((m, n));
+                        true
+                    },
+                ),
+                None
+            );
+        }
+        assert_eq!(gov.total_idle_secs(), 1);
+        assert_eq!(gov.current_idle_secs(), 5);
+        assert_eq!(live, 60);
+
+        // A high-floor lock (`enabled = false`) still wakes immediately off-cadence.
+        assert_eq!(
+            gov.tick_tracking_live_ndiv_paced(
+                false,
+                5,
+                0,
+                false,
+                60,
+                160,
+                false,
+                Some(&mut live),
+                |m, n| {
+                    applied.push((m, n));
+                    true
+                },
+            ),
+            Some(IdlePstateMode::Active)
+        );
+        assert_eq!(gov.mode(), IdlePstateMode::Active);
+        assert_eq!(gov.current_idle_secs(), 0);
+        assert_eq!(live, 160);
+        assert_eq!(
+            applied.as_slice(),
+            &[
+                (IdlePstateMode::LowPower, 40),
+                (IdlePstateMode::LowPower, 60),
+                (IdlePstateMode::LowPower, 48),
+                (IdlePstateMode::LowPower, 60),
+                (IdlePstateMode::Active, 160),
             ]
         );
     }

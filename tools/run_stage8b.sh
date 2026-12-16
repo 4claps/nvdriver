@@ -23,7 +23,7 @@ STRACE_OUT="$OUT_DIR/stage8b-${TAG}.strace"
 echo "=== HEALTH CHECK ==="
 TAINT_BEFORE=$(cat /proc/sys/kernel/tainted)
 echo "tainted=$TAINT_BEFORE"
-if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
+if ps -eLo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
     echo "ABORT: D-state nvidia/nv_open_q task detected; refusing to touch GPUs."
     exit 1
 fi
@@ -102,7 +102,7 @@ sudo python3 tools/gpu_binding.py restore "$BDF" >/dev/null
 timeout 20 target/hardware-hello/native-hello target/hardware-hello/native_hello.sm70.cubin "$BDF" "$SEED"
 TAINT_AFTER=$(cat /proc/sys/kernel/tainted)
 echo "tainted=$TAINT_AFTER"
-if ps -eo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
+if ps -eLo stat,comm | grep -qE '^D.*(nv_open_q|nvidia)'; then
     echo "WARNING: D-state nvidia/nv_open_q task detected after restore!"
     exit 3
 fi

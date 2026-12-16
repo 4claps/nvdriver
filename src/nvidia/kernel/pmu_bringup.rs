@@ -78,12 +78,18 @@ use nv_rs_core::{
 };
 // #136 power path: only built outside the EDU guest, like the code that uses it.
 #[cfg(not(nv_rs_edu_guest))]
-use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, rom_descriptors, RuntimeVariant};
+use nv_rs_core::gpu::{gv100_pmu_tables, rom, rom_bit, RuntimeVariant};
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_engines() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_trylock() -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_node_unlock();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -97,6 +103,13 @@ unsafe extern "C" {
         lock_us: u32,
         reason_mask: u32,
     );
+    fn nv_rs_ecc_dbe_xid_log(
+        gpu_id: u32,
+        delta_dbe: u64,
+        total_dbe: u64,
+        total_sbe: u64,
+        active_ndiv: u32,
+    );
     fn nv_rs_hbm_clock_outcome_log(
         outcome: u32,
         requested_ndiv: u32,
@@ -108,9 +121,12 @@ unsafe extern "C" {
     fn nv_rs_v100_p0_gpc_ndiv() -> u32;
     fn nv_rs_v100_p0_gpc_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_v100_p0_volt_uv() -> u32;
+    fn nv_rs_v100_pmu_volt() -> bool;
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_idle_pstate_gpc_khz() -> u32;
+    fn nv_rs_idle_pcie_gen() -> bool;
+    fn nv_rs_pci_upstream_max_gen(pci: *mut c_void) -> u32;
     fn nv_rs_rmapi_update_power_telemetry(
         gpu_id: u32,
         idle_mode: u8,
@@ -201,6 +217,67 @@ const NOTE_MAP_STATUS: u32 = 0x504d_001a;
 const NOTE_CLOCK_KHZ: u32 = 0x504d_001b;
 /// OBJFUSE+150: status in bits 15:0, its byte in bit 16.
 const NOTE_FUSE_150: u32 = 0x504d_001c;
+/// Failed to restore `NV_PFIFO_SCHED_DISABLE` (`0x2630`) after pausing it for an HBM step.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
+/// All 16 GV100 runlists (`0..=15`) in `NV_PFIFO_SCHED_DISABLE` (`0x2630`). Keeping bits
+/// `31:16` clear avoids colliding with the PCI bus-error sentinel `u32::MAX` checked by
+/// `LiveEngine::deactivate`.
+#[cfg(not(nv_rs_edu_guest))]
+const GV100_HBM_PAUSE_SCHED_MASK: u32 = 0x0000_ffff;
+
+#[cfg(not(nv_rs_edu_guest))]
+fn restore_hbm_pfifo_sched(
+    io: &mut impl RegisterIo,
+    pci_token: *mut c_void,
+    gpu_id: u32,
+    max_attempts: u32,
+) {
+    // Caller only invokes this once the HBM clock is verified under `nv_rs_rmapi_lock`:
+    // release the unknown-clock guard first so bits owned by RC/CE can resume cleanly,
+    // while keeping any still-unrestored HBM-added bits protected in `sched_pause_mask`.
+    crate::rmapi_node::set_hbm_sched_guard_mask(gpu_id, 0);
+    let owned = crate::rmapi_node::hbm_sched_pause_mask(gpu_id);
+    if owned == 0 {
+        return;
+    }
+    // Caller holds `nv_rs_rmapi_lock`: exclude any bits now also owned by RMAPI/CE
+    // recovery so releasing HBM's pause never clears another subsystem's hold.
+    let other_held = unsafe { crate::rmapi_node::hbm_other_sched_held_mask(gpu_id) };
+    let mut remaining = owned & !other_held;
+    for attempt in 0..max_attempts {
+        if remaining == 0 {
+            break;
+        }
+        if attempt > 0 {
+            unsafe { nv_rs_os_busy_us(50) };
+        }
+        let Ok(cur) = io.read32(0x2630) else {
+            continue;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(cur) {
+            continue;
+        }
+        let still_set = cur & remaining;
+        if still_set == 0 {
+            remaining = 0;
+            break;
+        }
+        let want = cur & !still_set;
+        if io.write32(0x2630, want).is_ok() {
+            if let Ok(after) = io.read32(0x2630) {
+                if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(after) {
+                    // Retain only HBM-owned bits that actually remained set in hardware.
+                    remaining &= after;
+                }
+            }
+        }
+    }
+    crate::rmapi_node::set_hbm_sched_pause_mask(gpu_id, remaining);
+    if remaining != 0 {
+        unsafe { nv_rs_bringup_note(pci_token, NOTE_HBM_PFIFO_RESTORE_FAIL, remaining) };
+    }
+}
 /// PMU Load: status, state word, and argument words +0 and +0x28.
 const NOTE_LOAD_STATUS: u32 = 0x504d_0020;
 const NOTE_LOAD_STATE: u32 = 0x504d_0021;
@@ -521,6 +598,9 @@ struct Persist {
     /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    /// Heap-backed runtime tick state so `run_runtime_engines` stays strictly <= 1,024 bytes.
+    #[cfg(not(nv_rs_edu_guest))]
+    tick_aux: core::mem::MaybeUninit<TickAux>,
 }
 
 impl Persist {
@@ -2716,11 +2796,50 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                             self.steps |= STEP_FECS;
                             #[cfg(not(nv_rs_edu_guest))]
                             if unsafe { nv_rs_runtime_engines() } {
-                                if let Some(nvdec_wpr_addr) = self.nvdec_wpr_addr {
-                                    runtime_nvdec_boot(&mut io, nvdec_wpr_addr);
+                                run_runtime_engines(
+                                    &mut io,
+                                    self.nvdec_wpr_addr,
+                                    self.firmware,
+                                    loaded,
+                                    reload,
+                                    &mut self.runtime_result,
+                                );
+                            }
+                        }
+                    }
+                }
+                drain(&mut io);
+            }
+        }
+        *field!(io, budget) = None;
+        notes.registers(io.registers, &READBACK, NOTE_READBACK);
+        // OBJSEC2 Unload precedes Graphics StateUnload in the original's
+        // unload order (SEC2 is loaded after Graphics).
+        if field!(io, sec2).started() || sec2_attempted {
+            if sec2_unload(&mut io) {
+                self.steps |= STEP_SEC2_UNLOAD;
+            }
+        } else {
+            self.steps |= STEP_SEC2_UNLOAD;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn run_runtime_engines(
+    io: &mut PmuIo<'_, '_>,
+    nvdec_wpr_addr: Option<u64>,
+    firmware: Option<&LoadedPack>,
+    loaded: &gr_bringup::Loaded<'_>,
+    reload: &mut gr_bringup::GrReloadState<'_>,
+    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
+) {
+                                if let Some(nvdec_wpr_addr) = nvdec_wpr_addr {
+                                    runtime_nvdec_boot(io, nvdec_wpr_addr);
                                 }
                                 let mut nvlink_ready = false;
-                                if let Some(firmware) = self.firmware {
+                                if let Some(firmware) = firmware {
                                     runtime_nvenc_boot_all(
                                         io.registers,
                                         firmware,
@@ -2749,117 +2868,27 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                 // GV100 recovery record waited for this die, claim it now.
                                 io.registers.try_claim_retained_gv100_recovery();
 
-                                // 2) Optional RM_PMU_UNIT_VOLT (0x0e) Level-3 HS voltage scaling
-                                //    when `v100_p0_volt_uv` is explicitly requested. By default
-                                //    (0), keep the PMU untouched for clean detach and cap GPC
-                                //    NDIV to 172 (1290 MHz) so all 8 silicon bins stay 100% stable.
-                                //    Any pending PMU VOLT rollback from an earlier session whose P0
-                                //    restore stayed incomplete is preserved until teardown confirms
-                                //    both P0 clocks and PMU voltage have been restored.
-                                let mut pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
-                                let mut pmu_volt_loaded = false;
-                                let req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token());
-                                let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
-                                let (volt_raised, live_volt_uv) =
-                                    if override_uv != 0 && io.registers.reserve_gv100_recovery_slot()
-                                    {
-                                        if pending_pmu_volt.is_none() {
-                                            pending_pmu_volt =
-                                                io.registers.retained_gv100_pmu_volt();
-                                        }
-                                        let req_volt_uv = pmu_volt::clamp_safe_volt_uv(override_uv);
-                                        let outcome =
-                                            runtime_pmu_volt_init_and_scale(&mut io, req_volt_uv);
-                                        pmu_volt_loaded = outcome.loaded;
-                                        if outcome.volt_ambig_or_changed {
-                                            let target_uv = pending_pmu_volt
-                                                .map_or(outcome.orig_uv, |prev| prev.target_uv);
-                                            let next_cur_uv = pending_pmu_volt.map_or(
-                                                outcome.rollback_uv,
-                                                |prev| outcome.rollback_uv.max(prev.cur_uv),
-                                            );
-                                            let pending = crate::gpu::PendingPmuVoltRestore {
-                                                cur_uv: next_cur_uv,
-                                                target_uv,
-                                            };
-                                            pending_pmu_volt = Some(pending);
-                                            io.registers.retain_gv100_pmu_volt(pending);
-                                        } else if pending_pmu_volt.is_none() {
-                                            // No voltage change occurred and no pending recovery
-                                            // was inherited; release any empty reservation/pin now.
-                                            io.registers.release_clean_gv100_recovery_slot();
-                                        }
-                                        // Keep `outcome.rollback_uv` (`last_submitted_uv`) for
-                                        // recovery only; publish only the last verified reading
-                                        // to hwmon when a SET outcome is unknown.
-                                        (
-                                            outcome.raised,
-                                            pmu_volt::startup_hwmon_volt_uv(
-                                                outcome.verified_uv,
-                                                pending_pmu_volt.is_some(),
-                                            ),
-                                        )
-                                    } else {
-                                        // When an earlier session retained `pending_pmu_volt`,
-                                        // its `cur_uv` may be an unverified rollback estimate;
-                                        // avoid publishing it as a live hwmon reading.
-                                        (
-                                            false,
-                                            pmu_volt::startup_hwmon_volt_uv(
-                                                None,
-                                                pending_pmu_volt.is_some(),
-                                            ),
-                                        )
-                                    };
-
-                                // 3) Probe live hardware board power via GV100 PMGR HW I2C INA3221
-                                //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43).
+                                // 2) Probe live hardware board power via GV100 PMGR HW I2C INA3221
+                                //    (scan active pull-up ports 0 & 2, 7-bit addrs 0x40..=0x43) and
+                                //    upload VFE + PMGR BOARDOBJGRP tables (`runtime_pmu_power_bringup`)
+                                //    BEFORE `RM_PMU_UNIT_VOLT` so PMU prerequisites load in stock order
+                                //    (`VFE -> PMGR -> VOLT`, `#543`, `#353`).
                                 let ina3221_loc = runtime_ina3221_init(io.registers);
-                                // #136 / #484: PMU-owned board power — runs when opted in via
-                                // `v100_pmu_power=1` or automatically as fallback when no
-                                // baseboard INA3221 shunt is present (e.g. V100-SXM2 on PCIe
-                                // carrier or V100-PCIe-32GB).
+                                #[cfg(nv_rs_edu_guest)]
+                                let vbios_vf: Option<
+                                    nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile,
+                                > = None;
                                 #[cfg(not(nv_rs_edu_guest))]
-                                {
-                                    // Publish VBIOS PWR_POLICY TGP limits only after PMU boot
-                                    // succeeds (and before `pmu_vbios` is consumed/dropped).
-                                    let pwr_gpu_id =
-                                        unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                                    let vbios_limits =
-                                        field!(io, pmu_vbios).as_ref().and_then(|cap| {
-                                            let vb = gv100_pmu_tables::Vbios::new(
-                                                cap.bytes(),
-                                                cap.bit,
-                                                cap.base,
-                                                cap.expansion,
-                                            )?;
-                                            gv100_pmu_tables::pwr_policy_tgp_limits(&vb)
-                                        });
-                                    if let Some((min_mw, default_mw, max_mw)) = vbios_limits {
-                                        crate::rmapi_node::set_gpu_vbios_power_limits(
-                                            pwr_gpu_id,
-                                            min_mw,
-                                            default_mw,
-                                            max_mw,
-                                        );
-                                    } else {
-                                        let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
-                                        crate::rmapi_node::clear_gpu_vbios_power_limits(
-                                            pwr_gpu_id,
-                                            [0x140, 0, 0],
-                                            xve_id,
-                                        );
-                                    }
-                                    if unsafe { nv_rs_v100_pmu_power() } || ina3221_loc.is_none() {
-                                        runtime_pmu_power_bringup(&mut io);
-                                    } else {
-                                        drop(field!(io, pmu_vbios).take());
-                                    }
-                                }
-                                // The cap is driver policy; when it lowers the operator's
-                                // request and the capped clock is in effect, say so next to
-                                // the boost line instead of letting that line look like the
-                                // outcome of the request (#367).
+                                let vbios_vf = publish_vbios_limits_and_vf(io);
+
+                                // 3) RM_PMU_UNIT_VOLT (0x0e) Level-3 HS dynamic V/F scaling
+                                //    (enabled by default via `v100_pmu_volt=1` using each card's
+                                //    own VBIOS V/F profile, or explicit `v100_p0_volt_uv`). Run
+                                //    VOLT startup BEFORE optional PMGR table upload/polling so a
+                                //    PMGR timeout cannot poison VOLT's shared FBQ transport. If
+                                //    PMU VOLT load or the mandatory pre-SET `VOLT_RAIL`
+                                //    `GET_STATUS` gate fails, falls back safely to the boot-rail
+                                //    GPC cap (`1290 MHz` / `172`) so all silicon bins stay stable.
                                 let boot_volt_cap = {
                                     let pwm0 = io
                                         .registers
@@ -2873,90 +2902,61 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         pwm0, pwm1,
                                     )
                                 };
-                                let mut gpc_clamp_notice =
-                                    nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new();
-                                let mut p0_baseline = io.registers.retained_gv100_p0();
-                                let mut p0_touched = p0_baseline.is_some();
-                                let mut p0_restore = None;
-                                let mut p0_boost_khz = None;
-                                let mut boost_dirty = p0_baseline.is_some();
-                                let gpc_step = {
-                                    let registers = &mut *io.registers;
-                                    gpc_clamp_notice.retune_with_cap(
-                                        req_gpc,
-                                        volt_raised,
-                                        boot_volt_cap,
-                                        0,
-                                        false,
-                                        |ndiv| {
-                                            if !registers.reserve_gv100_recovery_slot() {
-                                                return None;
-                                            }
-                                            if p0_baseline.is_none() {
-                                                p0_baseline = registers.retained_gv100_p0().or_else(|| {
-                                                    nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
-                                                        registers,
-                                                    )
-                                                });
-                                            }
-                                            if p0_baseline.is_none() {
-                                                boost_dirty = true;
-                                                if !p0_touched && pending_pmu_volt.is_none() {
-                                                    registers.release_clean_gv100_recovery_slot();
-                                                }
-                                                return None;
-                                            }
-                                            let was_p0_touched = p0_touched;
-                                            p0_touched = true;
-                                            match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                                registers,
-                                                ndiv,
-                                                |us| unsafe { nv_rs_os_busy_us(us) },
-                                            ) {
-                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
-                                                    saved,
-                                                    gpc_from_khz,
-                                                    gpc_to_khz,
-                                                    xbar_to_khz,
-                                                } => {
-                                                    let eff_ndiv = saved.cur_gpc_ndiv;
-                                                    let saved = match p0_baseline {
-                                                        Some(base) => saved.with_baseline(base),
-                                                        None => saved,
-                                                    };
-                                                    p0_restore = Some(saved);
-                                                    boost_dirty = false;
-                                                    p0_boost_khz = Some((
-                                                        gpc_from_khz,
-                                                        gpc_to_khz,
-                                                        xbar_to_khz,
-                                                    ));
-                                                    Some(eff_ndiv)
-                                                }
-                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Disabled
-                                                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NotGv100(_)
-                                                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::InvalidTarget(_) => {
-                                                    boost_dirty = true;
-                                                    if !was_p0_touched && pending_pmu_volt.is_none() {
-                                                        p0_touched = false;
-                                                        registers.release_clean_gv100_recovery_slot();
-                                                    }
-                                                    None
-                                                }
-                                                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NafllNotReady(_) => {
-                                                    boost_dirty = true;
-                                                    None
-                                                }
-                                            }
-                                        },
-                                    )
+                                let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
+                                let auto_volt_enabled = unsafe { nv_rs_v100_pmu_volt() };
+                                let (req_gpc, startup_volt_uv) = compute_startup_gpc_and_volt(
+                                    io.registers.pci_token(),
+                                    vbios_vf,
+                                    override_uv,
+                                    auto_volt_enabled,
+                                    boot_volt_cap,
+                                );
+                                // Snapshot hardware P0 baseline (clocks + boot `VID0_PWM_1` 0x43)
+                                // BEFORE PMU VOLT modifies `VID0_PWM_1` so teardown restores the
+                                // true boot rail and `restore_gv100_p0` matches it cleanly.
+                                let retained_p0 = io.registers.retained_gv100_p0();
+                                let mut p0_state = RuntimeP0State {
+                                    baseline: retained_p0.or_else(|| {
+                                        nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
+                                            io.registers,
+                                        )
+                                    }),
+                                    touched: retained_p0.is_some(),
+                                    boost_dirty: retained_p0.is_some(),
+                                    pending_pmu_volt: io.registers.retained_gv100_pmu_volt(),
+                                    pmu_volt_loaded: false,
+                                    restore: None,
+                                    clamp_notice:
+                                        nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice::new(),
                                 };
+                                let (volt_raised, live_volt_uv) =
+                                    runtime_startup_pmu_volt_and_pmgr(
+                                        io,
+                                        startup_volt_uv,
+                                        ina3221_loc.is_some(),
+                                        &mut p0_state,
+                                    );
+                                // Gate the initial boost above `boot_volt_cap` on the verified
+                                // live voltage meeting `req_gpc`'s full V/F requirement, matching
+                                // the slow retune path so a lower voltage override cannot admit
+                                // an unsupported high NDIV at startup.
+                                let startup_volt_supports_req =
+                                    rail_supports_ndiv(volt_raised, live_volt_uv, req_gpc);
+                                let mut p0_boost_khz = None;
+                                let gpc_step = runtime_startup_p0_boost(
+                                    io.registers,
+                                    req_gpc,
+                                    startup_volt_supports_req,
+                                    boot_volt_cap,
+                                    &mut p0_state,
+                                    &mut p0_boost_khz,
+                                );
                                 if gpc_step.report_clamp {
                                     log_p0_gpc_clamp(
                                         io.registers.pci_token(),
                                         req_gpc,
                                         gpc_step.notice_ndiv(
-                                            p0_restore.as_ref().map(|st| st.cur_gpc_ndiv),
+                                            p0_state.restore.as_ref().map(|st| st.cur_gpc_ndiv),
                                         ),
                                     );
                                 }
@@ -2966,109 +2966,86 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         nv_rs_p0_boost_log(gpc_from_khz, gpc_to_khz, xbar_to_khz);
                                     }
                                 }
-                                // Keep `applied_gpc_ndiv` at 0 if initial boost failed so the
-                                // 1 Hz tick retries once VID0_PWM becomes readable.
-                                let mut applied_gpc_ndiv = gpc_step.applied;
-                                let init_hbm_snap =
-                                    effective_v100_hbm_ndiv(io.registers.pci_token());
-                                let (mut hbm_session, init_hbm_st) =
-                                    nv_rs_core::gpu::hbm_clock::HbmSession::begin(
-                                        io.registers,
-                                        init_hbm_snap.ndiv,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    );
-                                if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
-                                    from,
-                                    to,
-                                    lock_us,
-                                } = init_hbm_st
-                                {
-                                    unsafe {
-                                        nv_rs_hbm_clock_log(
-                                            from.khz(),
-                                            to.khz(),
-                                            u32::from(from.ndiv()),
-                                            u32::from(to.ndiv()),
-                                            lock_us,
-                                        );
-                                    }
-                                } else {
-                                    // Every other start outcome used to be silent (#399).
-                                    log_hbm_outcome(
-                                        &hbm_session,
-                                        hbm_session.outcome(init_hbm_st),
-                                        init_hbm_snap.ndiv,
-                                    );
-                                }
-                                let mut hbm_write_tracker =
-                                    nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(
-                                        init_hbm_snap,
-                                    );
-                                let mut seen_instability_epoch =
-                                    crate::rmapi_node::hbm_instability_epoch(unsafe {
-                                        nv_rs_pci_gpu_id(io.registers.pci_token())
-                                    });
-                                let mut live_mclk_khz = hbm_session.current_khz;
-                                let init_ecc =
-                                    nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(io.registers);
-                                let mut prev_ecc_sbe = init_ecc.total_sbe;
-                                let mut prev_ecc_dbe = init_ecc.total_dbe;
-                                unsafe {
-                                    crate::rmapi_node::update_live_ecc(
-                                        io.registers.pci_token(),
-                                        &init_ecc,
-                                    );
-                                }
-                                let init_power_mw = ina3221_loc
-                                    .and_then(|(port, addr)| {
-                                        runtime_ina3221_poll(io.registers, port, addr)
-                                    })
-                                    .or_else(|| {
-                                        #[cfg(not(nv_rs_edu_guest))]
-                                        {
-                                            pmu_power_read(&mut io)
-                                        }
-                                        #[cfg(nv_rs_edu_guest)]
-                                        None
-                                    });
-                                unsafe {
-                                    crate::rmapi_node::update_live_telemetry(
-                                        io.registers.pci_token(),
-                                        live_mclk_khz,
-                                        None,
-                                        init_power_mw,
-                                        live_volt_uv,
-                                    );
-                                }
-                                let mut idle_gov = pmu_pmgr::IdlePstateGovernor::new();
-                                let init_gpu_id =
-                                    unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                                let mut last_activity_epoch =
-                                    crate::rmapi_node::gpu_activity_epoch(init_gpu_id);
                                 let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
-                                let default_pl_mw = crate::rmapi_node::gpu_default_power_limit_mw(
-                                    init_gpu_id,
-                                    [0x140, 0, 0],
+                                runtime_init_tick_aux(
+                                    io,
+                                    ina3221_loc,
+                                    vbios_vf,
                                     xve_id,
+                                    gpc_step.applied,
+                                    live_volt_uv,
                                 );
-                                let mut power_cap_gov =
-                                    nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
-                                        default_pl_mw,
-                                        74,
-                                        applied_gpc_ndiv,
-                                    );
+                                // SAFETY: `Persist.tick_aux` was initialized by
+                                // `runtime_init_tick_aux` above and is accessed exclusively
+                                // through `tick_aux` for the remainder of `run_runtime_engines`.
+                                let tick_aux: &mut TickAux =
+                                    unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
+                                    let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+                                    let (gpc_lock, cur_lock_epoch) =
+                                        crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
+                                    let lock_changed =
+                                        cur_lock_epoch != tick_aux.last_clock_lock_epoch;
+                                    if lock_changed {
+                                        tick_aux.last_clock_lock_epoch = cur_lock_epoch;
+                                    }
+                                    let is_1hz_tick = tick_aux.slow_tick_div == 0;
+                                    tick_aux.slow_tick_div = (tick_aux.slow_tick_div + 1) % 5;
+                                    let target_pl_mw =
+                                        crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
+                                    let reported_pl_mw =
+                                        crate::rmapi_node::gpu_reported_power_cap_mw(
+                                            this_gpu_id,
+                                            [0x140, 0, 0],
+                                            xve_id,
+                                        );
+                                    let effective_pl_mw = if target_pl_mw != 0 {
+                                        target_pl_mw
+                                    } else {
+                                        reported_pl_mw
+                                    };
+                                    if is_1hz_tick || lock_changed {
                                     // Live sysfs & voltage-cap P0 retuning: only run while the
                                     // idle governor is Active so a LowPower idle GPU (555 MHz /
                                     // NDIV 74) is never woken or ramped by a derated PWM cap or
                                     // deferred sysfs/nvidia-smi request; any changed request is
                                     // picked up on the first Active tick after activity resumes.
-                                    let new_gpc = if idle_gov.mode()
+                                    let new_gpc = if tick_aux.idle_gov.mode()
                                         == pmu_pmgr::IdlePstateMode::Active
                                     {
-                                        let new_req_gpc =
-                                            effective_v100_p0_gpc_ndiv(regs.pci_token());
-                                        let boost_active = p0_restore.is_some();
+                                        let (vbios_vmin, vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
+                                        // An explicit `CAP_SYS_ADMIN` RMAPI clock-lock floor above
+                                        // `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g. `nvidia-smi -lgc
+                                        // 1425,1425` or `1530,1530`) acts as an explicit root
+                                        // opt-in (matching `v100_p0_gpc_ndiv=190`/`204`), while
+                                        // ranges with floor <= `AUTO_OPEN_LOOP_MAX_GPC_NDIV` (e.g.
+                                        // `1290,1530`) preserve the automatic open-loop ceiling.
+                                        // All targets remain bounded below by live V/F rail
+                                        // voltage, thermal tier, and `-pl`.
+                                        let raw_new_req_gpc = gpc_lock.clamp_active_ndiv(
+                                            effective_v100_p0_gpc_ndiv(regs.pci_token(), vbios_vf),
+                                        );
+                                        let new_req_gpc = if volt_raised && p0_state.pmu_volt_loaded {
+                                            cap_ndiv_for_pmu_volt_ceiling(
+                                                raw_new_req_gpc,
+                                                override_uv,
+                                                vbios_vmax,
+                                                boot_volt_cap,
+                                            )
+                                            .min(tick_aux.wake_fallback_cap)
+                                        } else {
+                                            raw_new_req_gpc.min(tick_aux.wake_fallback_cap)
+                                        };
+                                        let pl_capping = effective_pl_mw != 0
+                                            && tick_aux.applied_gpc_ndiv < tick_aux.last_target_gpc;
+                                        if pl_capping
+                                            && new_req_gpc == tick_aux.last_req_gpc
+                                            && !p0_state.boost_dirty
+                                        {
+                                            tick_aux.last_target_gpc
+                                        } else {
+                                        tick_aux.last_req_gpc = new_req_gpc;
+                                        let boost_active = p0_state.restore.is_some();
                                         let tick_volt_cap = {
                                             let pwm0 = regs
                                                 .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_0)
@@ -3084,33 +3061,81 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         let mut retune_khz = None;
                                         let mut retune_saved = None;
                                         let mut retune_failed = false;
-                                        let gpc_step = gpc_clamp_notice.retune_with_cap_dirty(
-                                            new_req_gpc,
+                                        // Never write above the active board-power governor cap or
+                                        // saved software thermal tier ceiling on a direct retune
+                                        // (e.g. a lock-floor raise while `-pl` / TDP capping or
+                                        // Warm/Hot thermal throttling is active): keep `new_req_gpc`
+                                        // separately so the governor/thermal loops recover once
+                                        // power and thermal headroom allow.
+                                        let immediate_cap = active_safety_ndiv_cap(
+                                            effective_pl_mw,
+                                            tick_aux.power_cap_gov.closed_loop_cap(),
+                                            p0_state.restore.as_ref(),
+                                        );
+                                        let safety_capped_up = new_req_gpc > immediate_cap;
+                                        let immediate_req_gpc = if safety_capped_up {
+                                            immediate_cap
+                                        } else {
+                                            new_req_gpc
+                                        };
+                                        // Gate clocks above the boot-voltage clamp on the rail
+                                        // actually applied now, not solely the startup flag, so
+                                        // a sysfs write after a power-cap voltage downstep cannot
+                                        // apply a clock above what the live rail supports.
+                                        let live_volt_supports_req = rail_supports_ndiv(
                                             volt_raised,
+                                            tick_aux.live_volt_uv,
+                                            immediate_req_gpc,
+                                        );
+                                        let gpc_step = p0_state.clamp_notice.retune_with_cap_dirty(
+                                            immediate_req_gpc,
+                                            live_volt_supports_req,
                                             tick_volt_cap,
-                                            applied_gpc_ndiv,
+                                            tick_aux.applied_gpc_ndiv,
                                             boost_active,
-                                            boost_dirty,
+                                            p0_state.boost_dirty,
                                             |ndiv| {
                                                 if !regs.reserve_gv100_recovery_slot() {
                                                     return None;
                                                 }
-                                                if p0_baseline.is_none() {
-                                                    p0_baseline = regs.retained_gv100_p0().or_else(|| {
+                                                if p0_state.baseline.is_none() {
+                                                    p0_state.baseline = regs.retained_gv100_p0().or_else(|| {
                                                         nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
                                                             regs,
                                                         )
                                                     });
                                                 }
-                                                if p0_baseline.is_none() {
+                                                if p0_state.baseline.is_none() {
                                                     retune_failed = true;
-                                                    if !p0_touched && pending_pmu_volt.is_none() {
+                                                    if !p0_state.touched && p0_state.pending_pmu_volt.is_none() {
                                                         regs.release_clean_gv100_recovery_slot();
                                                     }
                                                     return None;
                                                 }
-                                                let was_p0_touched = p0_touched;
-                                                p0_touched = true;
+                                                // Apply the live V/F voltage prerequisite before
+                                                // any clock increase on PMU-managed hardware.
+                                                #[cfg(not(nv_rs_edu_guest))]
+                                                if volt_raised
+                                                    && p0_state.pmu_volt_loaded
+                                                    && ndiv > tick_aux.applied_gpc_ndiv
+                                                {
+                                                    let ok = runtime_pmu_volt_ensure_for_ndiv(
+                                                        regs,
+                                                        parts_ptr,
+                                                        (u64::from(vbios_vmin) << 32)
+                                                            | u64::from(vbios_vmax),
+                                                        (u64::from(override_uv) << 32)
+                                                            | u64::from(ndiv),
+                                                        &mut p0_state.pending_pmu_volt,
+                                                        &mut tick_aux.live_volt_uv,
+                                                    );
+                                                    if !ok {
+                                                        retune_failed = true;
+                                                        return None;
+                                                    }
+                                                }
+                                                let was_p0_touched = p0_state.touched;
+                                                p0_state.touched = true;
                                                 match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                     regs,
                                                     ndiv,
@@ -3136,9 +3161,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                     | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::InvalidTarget(_) => {
                                                         retune_failed = true;
                                                         if !was_p0_touched
-                                                            && pending_pmu_volt.is_none()
+                                                            && p0_state.pending_pmu_volt.is_none()
                                                         {
-                                                            p0_touched = false;
+                                                            p0_state.touched = false;
                                                             regs.release_clean_gv100_recovery_slot();
                                                         }
                                                         None
@@ -3151,23 +3176,23 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             },
                                         );
                                         if gpc_step.retuned {
-                                            applied_gpc_ndiv = gpc_step.applied;
-                                            boost_dirty = false;
-                                            if let Some(ref mut st) = p0_restore {
+                                            tick_aux.applied_gpc_ndiv = gpc_step.applied;
+                                            p0_state.boost_dirty = false;
+                                            if let Some(ref mut st) = p0_state.restore {
                                                 st.max_gpc_ndiv = gpc_step.applied;
                                                 st.cur_gpc_ndiv = gpc_step.applied;
                                                 if let Some(saved) = retune_saved {
                                                     st.cur_vid_duty = saved.cur_vid_duty;
                                                 }
                                             } else if let Some(saved) = retune_saved {
-                                                p0_restore = Some(match p0_baseline {
+                                                p0_state.restore = Some(match p0_state.baseline {
                                                     Some(base) => saved.with_baseline(base),
                                                     None => saved,
                                                 });
                                             }
                                         } else if retune_failed {
-                                            boost_dirty = true;
-                                            if let Some(ref mut st) = p0_restore {
+                                            p0_state.boost_dirty = true;
+                                            if let Some(ref mut st) = p0_state.restore {
                                                 st.sync_after_failed_boost(regs);
                                             }
                                         }
@@ -3178,9 +3203,9 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         if gpc_step.report_clamp {
                                             log_p0_gpc_clamp(
                                                 regs.pci_token(),
-                                                new_req_gpc,
+                                                immediate_req_gpc,
                                                 gpc_step.notice_ndiv(
-                                                    p0_restore.as_ref().map(|st| st.cur_gpc_ndiv),
+                                                    p0_state.restore.as_ref().map(|st| st.cur_gpc_ndiv),
                                                 ),
                                             );
                                         }
@@ -3195,34 +3220,69 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                 );
                                             }
                                         }
-                                        if gpc_step.retuned {
+                                        if safety_capped_up
+                                            || (volt_raised
+                                                && p0_state.pmu_volt_loaded
+                                                && !live_volt_supports_req)
+                                        {
+                                            // Keep the board-power / thermal-tier / live-voltage
+                                            // safety clamp on the immediate retune above, but
+                                            // preserve the configured target so the governor and
+                                            // thermal loops can ramp up once headroom allows.
+                                            new_req_gpc
+                                        } else if gpc_step.retuned {
                                             gpc_step.applied
                                         } else {
                                             gpc_step.target
                                         }
+                                        }
                                     } else {
-                                        applied_gpc_ndiv
+                                        tick_aux.last_target_gpc
                                     };
+                                    tick_aux.last_target_gpc = new_gpc;
+                                    // Peek hardware idle counters WITHOUT resetting them yet so
+                                    // the HBM pre-write check observes every busy cycle from the
+                                    // previous 1 Hz boundary straight through the PLL write with
+                                    // no read-to-reset blind window; reset right after the HBM step.
+                                    let (hw_idle_sample, hw_util) = if is_1hz_tick {
+                                        let sample = pmu_pmgr::peek_hw_idle_counters(regs);
+                                        let u = sample.map(|s| (s.gpu_pct, s.mem_pct));
+                                        tick_aux.last_hw_util = u;
+                                        (sample, u)
+                                    } else {
+                                        (None, tick_aux.last_hw_util)
+                                    };
+                                    let cur_activity_epoch =
+                                        crate::rmapi_node::gpu_activity_epoch(this_gpu_id);
+                                    let activity_seen =
+                                        cur_activity_epoch != tick_aux.last_activity_epoch;
+                                    tick_aux.last_activity_epoch = cur_activity_epoch;
+                                    if is_1hz_tick {
+                                    let hbm_activity_seen =
+                                        cur_activity_epoch != tick_aux.last_hbm_activity_epoch;
+                                    tick_aux.last_hbm_activity_epoch = cur_activity_epoch;
                                     // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
-                                    // SBE/DBE triggers adaptive HBM2 stability backoff.
-                                    let ecc =
-                                        nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
-                                    unsafe {
-                                        crate::rmapi_node::update_live_ecc(
-                                            regs.pci_token(),
-                                            &ecc,
-                                        );
-                                    }
-                                    let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-                                    if ecc.total_dbe > prev_ecc_dbe {
-                                        prev_ecc_dbe = ecc.total_dbe;
-                                        prev_ecc_sbe = prev_ecc_sbe.max(ecc.total_sbe);
+                                    // SBE/DBE queues adaptive HBM2 stability backoff.
+                                    let (ecc_sbe, ecc_dbe) = poll_and_publish_ecc(regs);
+                                    if ecc_dbe > tick_aux.prev_ecc_dbe {
+                                        let delta_dbe = ecc_dbe - tick_aux.prev_ecc_dbe;
+                                        tick_aux.prev_ecc_dbe = ecc_dbe;
+                                        tick_aux.prev_ecc_sbe = tick_aux.prev_ecc_sbe.max(ecc_sbe);
+                                        unsafe {
+                                            nv_rs_ecc_dbe_xid_log(
+                                                this_gpu_id,
+                                                delta_dbe,
+                                                ecc_dbe,
+                                                ecc_sbe,
+                                                u32::from(tick_aux.hbm_session.backoff.active_ndiv),
+                                            );
+                                        }
                                         crate::rmapi_node::signal_hbm_instability(
                                             this_gpu_id,
                                             nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccDbe,
                                         );
-                                    } else if ecc.total_sbe > prev_ecc_sbe {
-                                        prev_ecc_sbe = ecc.total_sbe;
+                                    } else if ecc_sbe > tick_aux.prev_ecc_sbe {
+                                        tick_aux.prev_ecc_sbe = ecc_sbe;
                                         crate::rmapi_node::signal_hbm_instability(
                                             this_gpu_id,
                                             nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccSbe,
@@ -3232,170 +3292,827 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                     // (FBPA DRAM ECC SBE/DBE, ECC poison Xid, CE scrub timeout) plus
                                     // bidirectional live sysfs tuning — including explicit re-application
                                     // of the same NDIV value after a backoff (#260).
+                                    //
+                                    // Never write `HBMPLL_COEFF_MC` (`0x98BC98`) while GR or FB/HBM
+                                    // is active: queue changes and apply them on the first strictly
+                                    // quiescent 1 Hz tick, re-checking activity epoch, `PGRAPH_STATUS`,
+                                    // and raw PMU busy counters right before the coefficient write.
                                     let cur_epoch =
                                         crate::rmapi_node::hbm_instability_epoch(this_gpu_id);
-                                    let cur_hbm_snap = effective_v100_hbm_ndiv(regs.pci_token());
-                                    let user_wrote_hbm = hbm_write_tracker.observe(cur_hbm_snap);
-                                    let mut backoff_reason_mask = 0u32;
-                                    let user_step = if user_wrote_hbm {
-                                        hbm_session.on_user_write(regs, cur_hbm_snap.ndiv, |us| unsafe {
-                                            nv_rs_os_busy_us(us)
-                                        })
+                                    let pci_token = regs.pci_token();
+                                    let cur_hbm_snap = effective_v100_hbm_ndiv(pci_token);
+                                    let user_wrote_hbm = tick_aux.hbm_write_tracker.observe(cur_hbm_snap);
+                                    if user_wrote_hbm {
+                                        let _ = tick_aux
+                                            .hbm_deferred
+                                            .record_user_write(cur_hbm_snap.ndiv, &mut tick_aux.hbm_session);
                                     } else {
-                                        hbm_session.on_user_request(regs, cur_hbm_snap.ndiv, |us| unsafe {
-                                            nv_rs_os_busy_us(us)
-                                        })
-                                    };
-                                    let step_status = if let Some(st) = user_step {
-                                        seen_instability_epoch = cur_epoch;
-                                        let _ = crate::rmapi_node::take_hbm_instability_reasons(
-                                            this_gpu_id,
-                                        );
-                                        Some(st)
-                                    } else if cur_epoch != seen_instability_epoch {
-                                        seen_instability_epoch = cur_epoch;
-                                        backoff_reason_mask =
+                                        tick_aux
+                                            .hbm_deferred
+                                            .record_user_request(cur_hbm_snap.ndiv, &mut tick_aux.hbm_session);
+                                    }
+                                    if cur_epoch != tick_aux.seen_instability_epoch {
+                                        tick_aux.seen_instability_epoch = cur_epoch;
+                                        let reasons =
                                             crate::rmapi_node::take_hbm_instability_reasons(
                                                 this_gpu_id,
                                             );
-                                        hbm_session.on_instability(regs, |us| unsafe {
-                                            nv_rs_os_busy_us(us)
-                                        })
+                                        tick_aux
+                                            .hbm_deferred
+                                            .record_instability(&mut tick_aux.hbm_session, reasons);
+                                    }
+                                    let hbm_quiescent =
+                                        nv_rs_core::gpu::hbm_clock::is_gv100_engines_idle(
+                                            regs,
+                                            hw_idle_sample,
+                                            hbm_activity_seen,
+                                        );
+                                    if !hbm_quiescent {
+                                        tick_aux.hbm_deferred.observe_busy_tick();
+                                    }
+                                    let active_quiesce = !hbm_quiescent
+                                        && tick_aux
+                                            .hbm_deferred
+                                            .needs_active_quiesce(&tick_aux.hbm_session);
+                                    let inherited_clock_unknown =
+                                        crate::rmapi_node::hbm_clock_unknown(this_gpu_id);
+                                    if inherited_clock_unknown
+                                        && !tick_aux.hbm_session.is_clock_verified(true)
+                                    {
+                                        let _ = tick_aux.hbm_session.resurvey_inherited_unknown(regs);
+                                    }
+                                    let clock_verified =
+                                        tick_aux.hbm_session.is_clock_verified(inherited_clock_unknown);
+                                    crate::rmapi_node::set_hbm_clock_unknown(
+                                        this_gpu_id,
+                                        !clock_verified,
+                                    );
+                                    // Retry any previously unconfirmed PFIFO scheduler restore
+                                    // or unknown-clock guard (including one inherited from a
+                                    // prior runtime teardown) under `nv_rs_rmapi_node_trylock`
+                                    // once the HBM clock is verified.
+                                    if crate::rmapi_node::hbm_sched_held_mask(this_gpu_id) != 0
+                                        && clock_verified
+                                        && unsafe { nv_rs_rmapi_node_trylock() } != 0
+                                    {
+                                        restore_hbm_pfifo_sched(regs, pci_token, this_gpu_id, 1);
+                                        unsafe { nv_rs_rmapi_node_unlock() };
+                                    }
+                                    // Hold RMAPI admission (`nv_rs_rmapi_node_trylock`) and pause
+                                    // all 16 GV100 runlists in `NV_PFIFO_SCHED_DISABLE` (`0x2630`)
+                                    // across the survey + PLL write + lock + readback window so
+                                    // neither RMAPI work nor direct userspace doorbells can start
+                                    // VRAM traffic while `HBMPLL_COEFF_MC` is being reprogrammed.
+                                    // If a step leaves the PLL in `ClockUnknown`, keep both
+                                    // HBM-added bits (`sched_pause_mask`) and the full runlist
+                                    // guard (`sched_guard_mask`) recorded in retained per-GPU
+                                    // state until a subsequent quiesced rollback verifies the clock.
+                                    let can_start_hw_step =
+                                        crate::rmapi_node::hbm_sched_held_mask(this_gpu_id) == 0
+                                            || tick_aux.hbm_session.state
+                                                == nv_rs_core::gpu::hbm_clock::HbmSessionState::ClockUnknown;
+                                    let deferred_out = if tick_aux
+                                        .hbm_deferred
+                                        .has_pending_hw_step(&tick_aux.hbm_session)
+                                    {
+                                        if can_start_hw_step
+                                            && (hbm_quiescent || active_quiesce)
+                                            && crate::rmapi_node::reserve_hbm_instability_slot(
+                                                this_gpu_id,
+                                            )
+                                            && unsafe { nv_rs_rmapi_node_trylock() } != 0
+                                        {
+                                            let existing_owned =
+                                                crate::rmapi_node::hbm_sched_pause_mask(
+                                                    this_gpu_id,
+                                                );
+                                            let saved_sched = regs
+                                                .read32(0x2630)
+                                                .ok()
+                                                .filter(|&v| {
+                                                    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
+                                                        v,
+                                                    )
+                                                });
+                                            let paused = if let Some(prev) = saved_sched {
+                                                let added_bits =
+                                                    GV100_HBM_PAUSE_SCHED_MASK & !prev;
+                                                let pause_val = prev | added_bits;
+                                                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(
+                                                    pause_val,
+                                                ) {
+                                                    false
+                                                } else if added_bits == 0 {
+                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
+                                                        this_gpu_id,
+                                                        GV100_HBM_PAUSE_SCHED_MASK,
+                                                    );
+                                                    true
+                                                } else if regs.write32(0x2630, pause_val).is_ok() {
+                                                    crate::rmapi_node::set_hbm_sched_pause_mask(
+                                                        this_gpu_id,
+                                                        existing_owned | added_bits,
+                                                    );
+                                                    crate::rmapi_node::set_hbm_sched_guard_mask(
+                                                        this_gpu_id,
+                                                        GV100_HBM_PAUSE_SCHED_MASK,
+                                                    );
+                                                    regs.read32(0x2630) == Ok(pause_val)
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            };
+                                            let drained = if paused && active_quiesce {
+                                                // Under sustained load (#1538), wait with PFIFO
+                                                // runlists paused for in-flight GR work to drain
+                                                // (up to 250 ms on urgent DBE, 50 ms on SBE), then
+                                                // reset PMU idle counters so `is_gv100_pre_write_quiescent`
+                                                // verifies silence before touching the HBM PLL.
+                                                let max_polls: u32 =
+                                                    if tick_aux.hbm_deferred.dbe_urgent {
+                                                        2500
+                                                    } else {
+                                                        500
+                                                    };
+                                                let mut ok = false;
+                                                for _ in 0..max_polls {
+                                                    let Ok(st) = regs.read32(
+                                                        nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS,
+                                                    ) else {
+                                                        break;
+                                                    };
+                                                    if st == u32::MAX {
+                                                        break;
+                                                    }
+                                                    if st == 0 {
+                                                        ok = true;
+                                                        break;
+                                                    }
+                                                    unsafe { nv_rs_os_busy_us(100) };
+                                                }
+                                                if ok {
+                                                    pmu_pmgr::reset_hw_idle_counters(regs);
+                                                    unsafe { nv_rs_os_busy_us(100) };
+                                                }
+                                                ok
+                                            } else {
+                                                paused
+                                            };
+                                            let out = if drained {
+                                                tick_aux.hbm_deferred.poll_and_apply_quiesced(
+                                                    &mut tick_aux.hbm_session,
+                                                    regs,
+                                                    true,
+                                                    |io, phase| {
+                                                        if matches!(
+                                                            phase,
+                                                            nv_rs_core::gpu::hbm_clock::HbmWritePhase::Target
+                                                        ) && (crate::rmapi_node::hbm_instability_epoch(
+                                                            this_gpu_id,
+                                                        ) != cur_epoch
+                                                            || effective_v100_hbm_ndiv(pci_token)
+                                                                != cur_hbm_snap)
+                                                        {
+                                                            return false;
+                                                        }
+                                                        crate::rmapi_node::gpu_activity_epoch(
+                                                            this_gpu_id,
+                                                        ) == cur_activity_epoch
+                                                            && nv_rs_core::gpu::hbm_clock::is_gv100_pre_write_quiescent(io)
+                                                    },
+                                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                                )
+                                            } else {
+                                                None
+                                            };
+                                            let clock_unknown = !tick_aux.hbm_session
+                                                .is_clock_verified(inherited_clock_unknown);
+                                            crate::rmapi_node::set_hbm_clock_unknown(
+                                                this_gpu_id,
+                                                clock_unknown,
+                                            );
+                                            if !clock_unknown {
+                                                restore_hbm_pfifo_sched(
+                                                    regs,
+                                                    pci_token,
+                                                    this_gpu_id,
+                                                    1,
+                                                );
+                                            }
+                                            unsafe { nv_rs_rmapi_node_unlock() };
+                                            out
+                                        } else {
+                                            None
+                                        }
                                     } else {
-                                        None
+                                        tick_aux.hbm_deferred.poll_and_apply_quiesced(
+                                            &mut tick_aux.hbm_session,
+                                            regs,
+                                            false,
+                                            |_, _| false,
+                                            |us| unsafe { nv_rs_os_busy_us(us) },
+                                        )
                                     };
-                                    live_mclk_khz = hbm_session.current_khz;
+                                    if hw_idle_sample.is_some() {
+                                        pmu_pmgr::reset_hw_idle_counters(regs);
+                                    }
+                                    tick_aux.live_mclk_khz = tick_aux.hbm_session.current_khz;
                                     // A live step that did not end in a verified new clock, and a
                                     // sysfs write dropped by a write-inhibited session, are logged
                                     // instead of vanishing (#399).
-                                    match step_status {
-                                        Some(
-                                            nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
-                                                ..
-                                            },
-                                        ) => {}
-                                        Some(st) => log_hbm_outcome(
-                                            &hbm_session,
-                                            hbm_session.outcome(st),
-                                            cur_hbm_snap.ndiv,
-                                        ),
-                                        None if user_wrote_hbm && hbm_session.write_inhibited() => {
+                                    if let Some(out) = deferred_out {
+                                        if out.write_inhibited_user_write {
                                             log_hbm_outcome(
-                                                &hbm_session,
+                                                &tick_aux.hbm_session,
                                                 nv_rs_core::gpu::hbm_clock::HbmOutcome::WriteInhibited,
-                                                cur_hbm_snap.ndiv,
-                                            )
-                                        }
-                                        None => {}
-                                    }
-                                    if let Some(
-                                        nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+                                                out.requested_ndiv,
+                                            );
+                                        } else if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
                                             from,
                                             to,
                                             lock_us,
-                                        },
-                                    ) = step_status
-                                    {
-                                        unsafe {
-                                            if backoff_reason_mask != 0 {
-                                                nv_rs_hbm_clock_backoff_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
-                                                    backoff_reason_mask,
-                                                );
-                                            } else {
-                                                nv_rs_hbm_clock_log(
-                                                    from.khz(),
-                                                    to.khz(),
-                                                    u32::from(from.ndiv()),
-                                                    u32::from(to.ndiv()),
-                                                    lock_us,
-                                                );
+                                        } = out.status
+                                        {
+                                            unsafe {
+                                                if out.backoff_reason_mask != 0 {
+                                                    nv_rs_hbm_clock_backoff_log(
+                                                        from.khz(),
+                                                        to.khz(),
+                                                        u32::from(from.ndiv()),
+                                                        u32::from(to.ndiv()),
+                                                        lock_us,
+                                                        out.backoff_reason_mask,
+                                                    );
+                                                } else {
+                                                    nv_rs_hbm_clock_log(
+                                                        from.khz(),
+                                                        to.khz(),
+                                                        u32::from(from.ndiv()),
+                                                        u32::from(to.ndiv()),
+                                                        lock_us,
+                                                    );
+                                                }
                                             }
+                                        } else {
+                                            log_hbm_outcome(
+                                                &tick_aux.hbm_session,
+                                                tick_aux.hbm_session.outcome(out.status),
+                                                out.requested_ndiv,
+                                            );
                                         }
                                     }
-                                    let hw_util = pmu_pmgr::sample_hw_idle_utilization(regs);
-                                    let cur_activity_epoch =
-                                        crate::rmapi_node::gpu_activity_epoch(this_gpu_id);
-                                    let activity_seen = cur_activity_epoch != last_activity_epoch;
-                                    last_activity_epoch = cur_activity_epoch;
-                                    // Opt-in built-in headless idle P-state governor (#169): step
-                                    // GPC down to idle floor (default 555 MHz / NDIV 74) after
-                                    // idle_pstate_delay_s of 0% utilization and restore P0 boost
-                                    // immediately on hardware utilization or channel/RM activity.
+                                    }
+                                    // Built-in headless idle P-state governor (#169/#397): step
+                                    // GPC (and LOGIC rail when PMU VOLT is active) down to P8
+                                    // low-power idle (`300 MHz / 650 mV` w/ V/F, or `555 MHz`
+                                    // boot-rail) after `idle_pstate_delay_s` of 0% utilization
+                                    // and wake immediately on hardware utilization or RM activity.
                                     let util_pct = hw_util.map(|(g, _)| g).unwrap_or(100);
-                                    let idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz(unsafe {
-                                        nv_rs_idle_pstate_gpc_khz()
-                                    });
-                                    let active_ndiv = applied_gpc_ndiv.max(
-                                        nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
+                                    let vf_active = volt_raised && p0_state.pmu_volt_loaded;
+                                    let (_, idle_vbios_vmax) = vbios_vf_volt_bounds(vbios_vf);
+                                    let base_idle_ndiv = pmu_pmgr::idle_gpc_ndiv_for_khz_with_vf(
+                                        unsafe { nv_rs_idle_pstate_gpc_khz() },
+                                        vf_active,
                                     );
-                                    // Every successful idle-clock write (entering LowPower, a
-                                    // changed idle clock while idle, waking to Active) updates
-                                    // the live clock `cur_gpc_ndiv`, never the retune baseline
-                                    // `applied_gpc_ndiv` (#367). Only run once an initial P0
-                                    // boost has captured a teardown restore snapshot.
-                                    if p0_restore.is_some() {
+                                    let idle_ndiv =
+                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
+                                    let wake_cap = active_safety_ndiv_cap(
+                                        effective_pl_mw,
+                                        tick_aux.power_cap_gov.closed_loop_cap(),
+                                        p0_state.restore.as_ref(),
+                                    );
+                                    let active_ndiv_target = gpc_lock.clamp_active_ndiv(
+                                        tick_aux.applied_gpc_ndiv.max(
+                                            nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV,
+                                        ),
+                                    );
+                                    let active_ndiv_raw = active_ndiv_target.min(wake_cap);
+                                    let active_ndiv = if vf_active {
+                                        cap_ndiv_for_pmu_volt_ceiling(
+                                            active_ndiv_raw,
+                                            override_uv,
+                                            idle_vbios_vmax,
+                                            boot_volt_cap,
+                                        )
+                                        .min(tick_aux.wake_fallback_cap)
+                                    } else {
+                                        nv_rs_core::gpu::gv100_p0_boost::clamp_p0_gpc_ndiv_for_volt_cap(
+                                            active_ndiv_raw,
+                                            false,
+                                            boot_volt_cap,
+                                        )
+                                        .0
+                                        .min(tick_aux.wake_fallback_cap)
+                                    };
+                                    let idle_enabled = unsafe { nv_rs_idle_pstate() }
+                                        && !gpc_lock.prevent_low_power_idle();
+                                    if p0_state.restore.is_some() {
                                         let mut idle_applied: Option<(pmu_pmgr::IdlePstateMode, u16, u32)> = None;
                                         let mut idle_failed = false;
-                                        let _ = idle_gov.tick_tracking_live_ndiv(
-                                            unsafe { nv_rs_idle_pstate() },
+                                        let mut idle_state_copy = p0_state.restore;
+                                        let _ = tick_aux.idle_gov.tick_tracking_live_ndiv_paced(
+                                            idle_enabled,
                                             unsafe { nv_rs_idle_pstate_delay_s() },
                                             util_pct,
-                                            activity_seen,
+                                            activity_seen || tick_aux.wake_pending,
                                             idle_ndiv,
                                             active_ndiv,
-                                            p0_restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
+                                            is_1hz_tick,
+                                            p0_state.restore.as_mut().map(|st| &mut st.cur_gpc_ndiv),
                                             |mode, target_ndiv| {
-                                                p0_touched = true;
-                                                if let nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
-                                                    saved,
-                                                    ..
-                                                } = nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
-                                                    regs,
-                                                    target_ndiv,
-                                                    |us| unsafe { nv_rs_os_busy_us(us) },
-                                                ) {
-                                                    idle_applied = Some((
-                                                        mode,
-                                                        saved.cur_gpc_ndiv,
-                                                        saved.cur_vid_duty,
-                                                    ));
-                                                    true
-                                                } else {
-                                                    idle_failed = true;
-                                                    false
+                                                p0_state.touched = true;
+                                                match mode {
+                                                    pmu_pmgr::IdlePstateMode::LowPower => {
+                                                        // Cancel any stale deferred idle voltage
+                                                        // reduction whenever entering LowPower or
+                                                        // changing the idle clock target.
+                                                        tick_aux.pending_idle_volt_uv = 0;
+                                                        tick_aux.pending_idle_volt_ndiv = 0;
+                                                        // Ramp clocks DOWN first, then lower rail voltage
+                                                        // and optionally step PCIe to Gen1 (#397).
+                                                        // Use `set_gv100_idle_clocks` for all P8 targets
+                                                        // `<= MIN_SAFE_GPC_NDIV` (including 555 MHz / 74)
+                                                        // so P0 fabric clocks never run on the 650 mV rail.
+                                                        // Select a single voltage target for a P0-style
+                                                        // idle override (> NDIV 74) and reuse it both
+                                                        // before and after the clock change, preserving
+                                                        // the separate low-voltage policy for default
+                                                        // P8 clocks (<= NDIV 74).
+                                                        let (vbios_vmin, vbios_vmax) =
+                                                            vbios_vf_volt_bounds(vbios_vf);
+                                                        let mut post_idle_volt_uv: Option<u32> = None;
+                                                        let clk_ok = if target_ndiv
+                                                            <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
+                                                        {
+                                                            post_idle_volt_uv = Some(
+                                                                pmu_pmgr::idle_target_volt_uv(
+                                                                    target_ndiv,
+                                                                    vbios_vmin,
+                                                                    vbios_vmax,
+                                                                ),
+                                                            );
+                                                            if let Some(ref mut st) = idle_state_copy {
+                                                                if nv_rs_core::gpu::gv100_p0_boost::set_gv100_idle_clocks(
+                                                                    regs,
+                                                                    st,
+                                                                    target_ndiv,
+                                                                    |us| unsafe { nv_rs_os_busy_us(us) },
+                                                                ) {
+                                                                    idle_applied = Some((
+                                                                        mode,
+                                                                        st.cur_gpc_ndiv,
+                                                                        st.cur_vid_duty,
+                                                                    ));
+                                                                    true
+                                                                } else {
+                                                                    idle_failed = true;
+                                                                    false
+                                                                }
+                                                            } else {
+                                                                idle_failed = true;
+                                                                false
+                                                            }
+                                                        } else {
+                                                            // When a live idle override targets above the P8 floor
+                                                            // (> NDIV 74), raise the LOGIC rail BEFORE raising clocks
+                                                            // from 650 mV using one consistent voltage target, and
+                                                            // cap against the verified rail ceiling so a static
+                                                            // boot-rail cap is accepted without spinning every tick.
+                                                            let mut idle_volt_up_ok = true;
+                                                            let eff_idle_ndiv = if volt_raised && p0_state.pmu_volt_loaded {
+                                                                let volt_ceil = if override_uv != 0 {
+                                                                    pmu_volt::clamp_safe_volt_uv(
+                                                                        override_uv,
+                                                                    )
+                                                                } else {
+                                                                    vbios_vmax
+                                                                };
+                                                                let capped_ndiv =
+                                                                    pmu_volt::max_ndiv_for_volt_ceiling(
+                                                                        target_ndiv,
+                                                                        volt_ceil,
+                                                                    )
+                                                                    .unwrap_or_else(|| {
+                                                                        target_ndiv
+                                                                            .min(boot_volt_cap)
+                                                                    });
+                                                                let base_floor = p0_state.pending_pmu_volt
+                                                                    .map_or(vbios_vmin, |p| {
+                                                                        p.target_uv.max(vbios_vmin)
+                                                                    })
+                                                                    .min(vbios_vmax);
+                                                                let p0_idle_v = if override_uv != 0 {
+                                                                    volt_ceil
+                                                                } else {
+                                                                    pmu_pmgr::idle_target_volt_uv(
+                                                                        capped_ndiv,
+                                                                        base_floor,
+                                                                        vbios_vmax,
+                                                                    )
+                                                                };
+                                                                post_idle_volt_uv = Some(p0_idle_v);
+                                                                #[cfg(not(nv_rs_edu_guest))]
+                                                                if tick_aux.live_volt_uv
+                                                                    .is_none_or(|cur_v| p0_idle_v > cur_v)
+                                                                {
+                                                                    idle_volt_up_ok =
+                                                                        runtime_pmu_volt_ensure_for_ndiv(
+                                                                            regs,
+                                                                            parts_ptr,
+                                                                            (u64::from(vbios_vmin)
+                                                                                << 32)
+                                                                                | u64::from(
+                                                                                    vbios_vmax,
+                                                                                ),
+                                                                            (u64::from(override_uv)
+                                                                                << 32)
+                                                                                | u64::from(
+                                                                                    capped_ndiv,
+                                                                                ),
+                                                                            &mut p0_state.pending_pmu_volt,
+                                                                            &mut tick_aux.live_volt_uv,
+                                                                        );
+                                                                }
+                                                                capped_ndiv
+                                                            } else {
+                                                                let pwm0 = regs
+                                                                    .read32(
+                                                                        nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_0,
+                                                                    )
+                                                                    .unwrap_or(u32::MAX);
+                                                                let pwm1 = regs
+                                                                    .read32(
+                                                                        nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1,
+                                                                    )
+                                                                    .unwrap_or(u32::MAX);
+                                                                let rail_cap =
+                                                                    nv_rs_core::gpu::gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(
+                                                                        pwm0, pwm1,
+                                                                    )
+                                                                    .min(boot_volt_cap);
+                                                                target_ndiv.min(rail_cap)
+                                                            };
+                                                            if !idle_volt_up_ok {
+                                                                idle_failed = true;
+                                                                false
+                                                            } else if let Some((cur_ndiv, cur_duty)) =
+                                                                runtime_apply_idle_boost(
+                                                                    regs,
+                                                                    eff_idle_ndiv,
+                                                                )
+                                                            {
+                                                                let gpc_readback =
+                                                                    nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(
+                                                                        regs,
+                                                                    );
+                                                                let target_verified = if volt_raised
+                                                                    && p0_state.pmu_volt_loaded
+                                                                {
+                                                                    cur_ndiv == eff_idle_ndiv
+                                                                        && gpc_readback
+                                                                            == Some(eff_idle_ndiv)
+                                                                } else {
+                                                                    gpc_readback == Some(cur_ndiv)
+                                                                };
+                                                                if !target_verified {
+                                                                    idle_failed = true;
+                                                                    false
+                                                                } else {
+                                                                    idle_applied = Some((
+                                                                        mode,
+                                                                        cur_ndiv,
+                                                                        cur_duty,
+                                                                    ));
+                                                                    true
+                                                                }
+                                                            } else {
+                                                                idle_failed = true;
+                                                                false
+                                                            }
+                                                        };
+                                                        if clk_ok {
+                                                            #[cfg(not(nv_rs_edu_guest))]
+                                                            if volt_raised && p0_state.pmu_volt_loaded {
+                                                                if let Some(idle_v) = post_idle_volt_uv {
+                                                                    let mut pio = PmuIo {
+                                                                        registers: &mut *regs,
+                                                                        parts: unsafe { &mut *parts_ptr },
+                                                                    };
+                                                                    if !field!(pio, transport).has_failed() {
+                                                                        if tick_aux.live_volt_uv
+                                                                            .is_none_or(|cur_v| cur_v > idle_v)
+                                                                        {
+                                                                            tick_aux.live_volt_uv =
+                                                                                runtime_pmu_volt_step_live(
+                                                                                    &mut pio,
+                                                                                    tick_aux.live_volt_uv,
+                                                                                    idle_v,
+                                                                                );
+                                                                        }
+                                                                        if tick_aux.live_volt_uv
+                                                                            .is_none_or(|v| v > idle_v)
+                                                                            && !field!(pio, transport)
+                                                                                .has_failed()
+                                                                        {
+                                                                            if let Some((_, applied_ndiv, _)) =
+                                                                                idle_applied
+                                                                            {
+                                                                                tick_aux.pending_idle_volt_ndiv =
+                                                                                    applied_ndiv;
+                                                                                tick_aux.pending_idle_volt_uv =
+                                                                                    idle_v;
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            #[cfg(not(nv_rs_edu_guest))]
+                                                            if unsafe { nv_rs_idle_pcie_gen() }
+                                                                && tick_aux.saved_idle_pcie_gen.is_none()
+                                                                && crate::adapter_start::effective_force_pcie_gen(
+                                                                    regs.pci_token(),
+                                                                ) == 0
+                                                                && regs.reserve_gv100_recovery_slot()
+                                                            {
+                                                                match step_idle_pcie_speed(
+                                                                    regs,
+                                                                    nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen1,
+                                                                    true,
+                                                                ) {
+                                                                    Ok((before, after)) if before > after => {
+                                                                        tick_aux.saved_idle_pcie_gen =
+                                                                            Some(before);
+                                                                        regs.retain_gv100_idle_pcie_gen(before);
+                                                                    }
+                                                                    Err(Some(prior))
+                                                                        if prior
+                                                                            > nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen1 =>
+                                                                    {
+                                                                        // Retrain may have completed at Gen1
+                                                                        // despite a read/poll error: retain prior
+                                                                        // speed so wake/teardown restores it.
+                                                                        tick_aux.saved_idle_pcie_gen =
+                                                                            Some(prior);
+                                                                        regs.retain_gv100_idle_pcie_gen(prior);
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            }
+                                                        }
+                                                        clk_ok
+                                                    }
+                                                    pmu_pmgr::IdlePstateMode::Active => {
+                                                        // Cancel any deferred idle voltage reduction
+                                                        // as soon as wake starts.
+                                                        tick_aux.pending_idle_volt_uv = 0;
+                                                        tick_aux.pending_idle_volt_ndiv = 0;
+                                                        // Restore PCIe speed (retaining saved speed until
+                                                        // readback confirms restoration), raise LOGIC rail
+                                                        // voltage FIRST (gated by GET_STATUS), then ramp clocks UP.
+                                                        #[cfg(not(nv_rs_edu_guest))]
+                                                        if let Some(orig_speed) = tick_aux.saved_idle_pcie_gen {
+                                                            if let Ok((_, after)) =
+                                                                step_idle_pcie_speed(
+                                                                    regs, orig_speed, false,
+                                                                )
+                                                            {
+                                                                if after >= orig_speed {
+                                                                    tick_aux.saved_idle_pcie_gen = None;
+                                                                    regs.clear_retained_gv100_idle_pcie_gen();
+                                                                }
+                                                            }
+                                                        }
+                                                        let (vbios_vmin, vbios_vmax) =
+                                                            vbios_vf_volt_bounds(vbios_vf);
+                                                        let mut wake_ndiv =
+                                                            if volt_raised && p0_state.pmu_volt_loaded {
+                                                                cap_ndiv_for_pmu_volt_ceiling(
+                                                                    target_ndiv,
+                                                                    override_uv,
+                                                                    vbios_vmax,
+                                                                    boot_volt_cap,
+                                                                )
+                                                            } else {
+                                                                target_ndiv
+                                                            };
+                                                        let mut wake_volt_ok = true;
+                                                        #[cfg(not(nv_rs_edu_guest))]
+                                                        if volt_raised && p0_state.pmu_volt_loaded {
+                                                            wake_volt_ok = runtime_pmu_volt_ensure_for_ndiv(
+                                                                regs,
+                                                                parts_ptr,
+                                                                (u64::from(vbios_vmin) << 32)
+                                                                    | u64::from(vbios_vmax),
+                                                                (u64::from(override_uv) << 32)
+                                                                    | u64::from(wake_ndiv),
+                                                                &mut p0_state.pending_pmu_volt,
+                                                                &mut tick_aux.live_volt_uv,
+                                                            );
+                                                            if wake_volt_ok
+                                                                && wake_ndiv > boot_volt_cap
+                                                                && !rail_supports_ndiv(
+                                                                    volt_raised,
+                                                                    tick_aux.live_volt_uv,
+                                                                    wake_ndiv,
+                                                                )
+                                                            {
+                                                                wake_volt_ok = false;
+                                                            }
+                                                            if wake_volt_ok {
+                                                                tick_aux.wake_fallback_cap =
+                                                                    u16::MAX;
+                                                            }
+                                                            // If PMU FBQ permanently failed after an idle
+                                                            // reply timeout, fall back to a verified live
+                                                            // hardware VID0 PWM cap (`Nominal` or `Derated`).
+                                                            // Reject `Unknown` samples so a transient read
+                                                            // glitch never saves a nominal cap over a 650 mV rail.
+                                                            if !wake_volt_ok
+                                                                && unsafe {
+                                                                    (*(*parts_ptr).persist.as_ptr())
+                                                                        .transport
+                                                                        .has_failed()
+                                                                }
+                                                            {
+                                                                if let Some(hw_cap) =
+                                                                    wake_pwm_fallback_cap(
+                                                                        regs,
+                                                                        boot_volt_cap,
+                                                                    )
+                                                                {
+                                                                    wake_ndiv =
+                                                                        wake_ndiv.min(hw_cap);
+                                                                    tick_aux.wake_fallback_cap =
+                                                                        tick_aux
+                                                                            .wake_fallback_cap
+                                                                            .min(hw_cap);
+                                                                    wake_volt_ok = true;
+                                                                }
+                                                            }
+                                                        }
+                                                        if !wake_volt_ok {
+                                                            tick_aux.wake_pending = true;
+                                                            idle_failed = true;
+                                                            false
+                                                        } else if let Some((cur_ndiv, cur_duty)) =
+                                                            runtime_apply_idle_boost(
+                                                                regs, wake_ndiv,
+                                                            )
+                                                        {
+                                                            if nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs)
+                                                                == Some(cur_ndiv)
+                                                            {
+                                                                tick_aux.wake_pending = false;
+                                                                idle_applied =
+                                                                    Some((mode, cur_ndiv, cur_duty));
+                                                                true
+                                                            } else {
+                                                                tick_aux.wake_pending = true;
+                                                                idle_failed = true;
+                                                                false
+                                                            }
+                                                        } else {
+                                                            tick_aux.wake_pending = true;
+                                                            idle_failed = true;
+                                                            false
+                                                        }
+                                                    }
                                                 }
                                             },
                                         );
-                                        if let Some(ref mut st) = p0_restore {
+                                        if let Some(ref mut st) = p0_state.restore {
                                             if let Some((mode, cur_ndiv, duty)) = idle_applied {
                                                 st.cur_gpc_ndiv = cur_ndiv;
                                                 st.cur_vid_duty = duty;
                                                 if mode == pmu_pmgr::IdlePstateMode::Active {
-                                                    boost_dirty = false;
+                                                    p0_state.boost_dirty = false;
+                                                    if gpc_lock.is_active() {
+                                                        tick_aux.applied_gpc_ndiv = cur_ndiv;
+                                                        let full_target = gpc_lock.clamp_active_ndiv(
+                                                            tick_aux.last_target_gpc.max(cur_ndiv),
+                                                        );
+                                                        let safe_max = if vf_active {
+                                                            cap_ndiv_for_pmu_volt_ceiling(
+                                                                full_target,
+                                                                override_uv,
+                                                                idle_vbios_vmax,
+                                                                boot_volt_cap,
+                                                            )
+                                                        } else {
+                                                            nv_rs_core::gpu::gv100_p0_boost::clamp_p0_gpc_ndiv_for_volt_cap(
+                                                                full_target,
+                                                                false,
+                                                                boot_volt_cap,
+                                                            )
+                                                            .0
+                                                        };
+                                                        st.max_gpc_ndiv = safe_max;
+                                                        tick_aux.last_target_gpc = full_target;
+                                                    }
                                                 }
                                             } else if idle_failed {
-                                                boost_dirty = true;
+                                                p0_state.boost_dirty = true;
                                                 st.sync_after_failed_boost(regs);
+                                            }
+                                        }
+                                        // Retry any unfinished P8 idle voltage reduction without
+                                        // reapplying the clocks while verified idle clocks still
+                                        // permit the lower target voltage.
+                                        #[cfg(not(nv_rs_edu_guest))]
+                                        if tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::LowPower
+                                            && volt_raised
+                                            && p0_state.pmu_volt_loaded
+                                            && tick_aux.pending_idle_volt_uv != 0
+                                        {
+                                            let still_pending = retry_pending_idle_volt_drop(
+                                                regs,
+                                                parts_ptr,
+                                                p0_state.restore.as_ref().map(|st| st.cur_gpc_ndiv),
+                                                tick_aux.pending_idle_volt_ndiv,
+                                                tick_aux.pending_idle_volt_uv,
+                                                &mut tick_aux.live_volt_uv,
+                                            );
+                                            if !still_pending {
+                                                tick_aux.pending_idle_volt_uv = 0;
+                                                tick_aux.pending_idle_volt_ndiv = 0;
                                             }
                                         }
                                     }
                                     // Only run P0 thermal restoration while Active so it never
-                                    // fights IdlePstateGovernor in LowPower mode (#169).
-                                    if idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
-                                        if let Some(ref mut st) = p0_restore {
+                                    // fights IdlePstateGovernor in LowPower mode (#169), and cap
+                                    // thermal Full-tier restore to the active power-cap ceiling so
+                                    // thermal restoration never overshoots `-pl` (#853).
+                                    if is_1hz_tick
+                                        && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
+                                    {
+                                        tick_aux.wake_pending = false;
+                                        tick_aux.pending_idle_volt_uv = 0;
+                                        tick_aux.pending_idle_volt_ndiv = 0;
+                                        // Retry any deferred idle PCIe link restoration while Active.
+                                        #[cfg(not(nv_rs_edu_guest))]
+                                        if let Some(orig_speed) = tick_aux.saved_idle_pcie_gen {
+                                            if let Ok((_, after)) =
+                                                step_idle_pcie_speed(regs, orig_speed, false)
+                                            {
+                                                if after >= orig_speed {
+                                                    tick_aux.saved_idle_pcie_gen = None;
+                                                    regs.clear_retained_gv100_idle_pcie_gen();
+                                                }
+                                            }
+                                        }
+                                        if let Some(ref mut st) = p0_state.restore {
+                                            let saved_max = st.max_gpc_ndiv;
+                                            let mut eff_max =
+                                                saved_max.min(tick_aux.wake_fallback_cap);
+                                            #[cfg(not(nv_rs_edu_guest))]
+                                            if tick_aux.wake_fallback_cap < u16::MAX
+                                                && unsafe {
+                                                    (*(*parts_ptr).persist.as_ptr())
+                                                        .transport
+                                                        .has_failed()
+                                                }
+                                            {
+                                                eff_max = match wake_pwm_fallback_cap(
+                                                    regs,
+                                                    boot_volt_cap,
+                                                ) {
+                                                    Some(hw_cap) => eff_max.min(hw_cap),
+                                                    None => eff_max.min(st.cur_gpc_ndiv),
+                                                };
+                                            }
+                                            if effective_pl_mw != 0 && tick_aux.applied_gpc_ndiv > 0 {
+                                                eff_max = eff_max.min(tick_aux.applied_gpc_ndiv);
+                                            }
+                                            st.max_gpc_ndiv = eff_max;
                                             let _ =
                                                 nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0(
                                                     regs,
                                                     st,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 );
+                                            st.max_gpc_ndiv = saved_max;
                                         }
                                     }
+                                    } // end 1 Hz slow-path tick
+                                    let new_gpc_raw = if gpc_lock.is_active() {
+                                        gpc_lock.clamp_active_ndiv(tick_aux.last_target_gpc)
+                                    } else {
+                                        tick_aux.last_target_gpc
+                                    };
+                                    let new_gpc = if volt_raised && p0_state.pmu_volt_loaded {
+                                        new_gpc_raw.min(tick_aux.wake_fallback_cap)
+                                    } else {
+                                        nv_rs_core::gpu::gv100_p0_boost::clamp_p0_gpc_ndiv_for_volt_cap(
+                                            new_gpc_raw,
+                                            false,
+                                            boot_volt_cap,
+                                        )
+                                        .0
+                                        .min(tick_aux.wake_fallback_cap)
+                                    };
+                                    let hw_util = tick_aux.last_hw_util;
                                     let hw_power_mw = ina3221_loc
                                         .and_then(|(port, addr)| {
                                             runtime_ina3221_poll(regs, port, addr)
@@ -3414,54 +4131,171 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                             #[cfg(nv_rs_edu_guest)]
                                             None
                                         });
-                                    // Live `nvidia-smi -pl` power-limit enforcement (#136):
-                                    // closed-loop GPC NAFLL stepping with INA3221 power, or
-                                    // proportional open-loop GPC cap when no sensor is present.
-                                    let target_pl_mw =
-                                        crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
-                                    let reported_pl_mw =
-                                        crate::rmapi_node::gpu_reported_power_cap_mw(
+                                    // Live `nvidia-smi -pl` & default VBIOS TDP power-limit
+                                    // enforcement (#136): closed-loop GPC NAFLL stepping with
+                                    // INA3221/PMU power, or proportional open-loop GPC cap when
+                                    // no sensor is present and `-pl` is below `max_tdp_mw`.
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        let is_p8_low_power = tick_aux.idle_gov.mode()
+                                            == pmu_pmgr::IdlePstateMode::LowPower
+                                            && p0_state.restore.as_ref().is_some_and(|st| {
+                                                st.cur_gpc_ndiv
+                                                    <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
+                                            });
+                                        crate::rmapi_node::set_live_pstate_low_power(
                                             this_gpu_id,
-                                            [0x140, 0, 0],
-                                            xve_id,
+                                            is_p8_low_power,
                                         );
+                                    }
                                     unsafe {
                                         nv_rs_rmapi_update_power_telemetry(
                                             this_gpu_id,
                                             u8::from(
-                                                idle_gov.mode()
+                                                tick_aux.idle_gov.mode()
                                                     == pmu_pmgr::IdlePstateMode::LowPower,
                                             ),
-                                            idle_gov.transitions(),
-                                            idle_gov.total_idle_secs(),
+                                            tick_aux.idle_gov.transitions(),
+                                            tick_aux.idle_gov.total_idle_secs(),
                                             reported_pl_mw,
                                         );
                                     }
-                                    if target_pl_mw != 0 && idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active {
-                                        let pl_gpc =
-                                            power_cap_gov.tick(target_pl_mw, new_gpc, hw_power_mw);
-                                        if pl_gpc != applied_gpc_ndiv
+                                    if effective_pl_mw != 0
+                                        && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
+                                    {
+                                        let thermal_cap = p0_state.restore
+                                            .as_ref()
+                                            .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
+                                        let pl_gpc = tick_aux.power_cap_gov
+                                            .tick(effective_pl_mw, new_gpc, hw_power_mw)
+                                            .min(thermal_cap);
+                                        if hw_power_mw.is_some() {
+                                            tick_aux.power_cap_gov.clamp_closed_loop_cap(pl_gpc);
+                                        }
+                                        let live_gpc = p0_state.restore
+                                            .as_ref()
+                                            .map_or(tick_aux.applied_gpc_ndiv, |st| st.cur_gpc_ndiv);
+                                        let base_volt_floor = p0_state.pending_pmu_volt
+                                            .map_or(pmu_volt::MIN_SAFE_VOLT_UV, |p| p.target_uv);
+                                        if pl_gpc != live_gpc
                                             && pl_gpc > 0
                                             && regs.reserve_gv100_recovery_slot()
                                         {
-                                            if p0_baseline.is_none() {
-                                                p0_baseline = regs.retained_gv100_p0().or_else(|| {
+                                            if p0_state.baseline.is_none() {
+                                                p0_state.baseline = regs.retained_gv100_p0().or_else(|| {
                                                     nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(
                                                         regs,
                                                     )
                                                 });
                                             }
-                                            if p0_baseline.is_none() {
-                                                boost_dirty = true;
-                                                if !p0_touched && pending_pmu_volt.is_none() {
+                                            if p0_state.baseline.is_none() {
+                                                p0_state.boost_dirty = true;
+                                                if !p0_state.touched && p0_state.pending_pmu_volt.is_none() {
                                                     regs.release_clean_gv100_recovery_slot();
                                                 }
                                             } else {
-                                                let was_p0_touched = p0_touched;
-                                                p0_touched = true;
+                                                let was_p0_touched = p0_state.touched;
+                                                p0_state.touched = true;
+                                                let prev_gpc = live_gpc;
+                                                let (vbios_vmin, vbios_vmax) =
+                                                    vbios_vf_volt_bounds(vbios_vf);
+                                                let volt_ceil = if override_uv != 0 {
+                                                    pmu_volt::clamp_safe_volt_uv(override_uv)
+                                                } else {
+                                                    vbios_vmax
+                                                };
+                                                let eff_pl_gpc = if volt_raised && p0_state.pmu_volt_loaded {
+                                                    pmu_volt::max_ndiv_for_volt_ceiling(
+                                                        pl_gpc,
+                                                        volt_ceil,
+                                                    )
+                                                    .unwrap_or_else(|| pl_gpc.min(boot_volt_cap))
+                                                    .min(tick_aux.wake_fallback_cap)
+                                                } else {
+                                                    pl_gpc.min(tick_aux.wake_fallback_cap)
+                                                };
+                                                // V/F scaling under `-pl`: raise voltage BEFORE raising
+                                                // frequency on ramp-up; lower voltage AFTER lowering
+                                                // frequency on ramp-down (#543, #853).
+                                                let desired_volt_uv = if volt_raised && p0_state.pmu_volt_loaded {
+                                                    let base_floor = base_volt_floor
+                                                        .max(vbios_vmin)
+                                                        .min(vbios_vmax);
+                                                    if override_uv != 0 {
+                                                        Some(volt_ceil)
+                                                    } else {
+                                                        pmu_volt::required_volt_uv_for_ndiv(
+                                                            eff_pl_gpc,
+                                                            base_floor,
+                                                            vbios_vmax,
+                                                        )
+                                                    }
+                                                } else {
+                                                    None
+                                                };
+                                                let mut volt_up_ok = true;
+                                                if eff_pl_gpc > prev_gpc && volt_raised && p0_state.pmu_volt_loaded {
+                                                    tick_aux.pending_volt_drop_uv = None;
+                                                    #[cfg(not(nv_rs_edu_guest))]
+                                                    {
+                                                        volt_up_ok = runtime_pmu_volt_ensure_for_ndiv(
+                                                            regs,
+                                                            parts_ptr,
+                                                            (u64::from(vbios_vmin) << 32)
+                                                                | u64::from(vbios_vmax),
+                                                            (u64::from(override_uv) << 32)
+                                                                | u64::from(eff_pl_gpc),
+                                                            &mut p0_state.pending_pmu_volt,
+                                                            &mut tick_aux.live_volt_uv,
+                                                        );
+                                                        // In PWM fallback mode (after an idle FBQ
+                                                        // timeout), authorize power-cap recovery up
+                                                        // to `wake_fallback_cap` using a fresh valid
+                                                        // live PWM sample; reject `Unknown` samples
+                                                        // and targets above the verified ceiling.
+                                                        if !volt_up_ok
+                                                            && tick_aux.wake_fallback_cap < u16::MAX
+                                                            && unsafe {
+                                                                (*(*parts_ptr).persist.as_ptr())
+                                                                    .transport
+                                                                    .has_failed()
+                                                            }
+                                                        {
+                                                            if let Some(hw_cap) =
+                                                                wake_pwm_fallback_cap(
+                                                                    regs,
+                                                                    boot_volt_cap,
+                                                                )
+                                                            {
+                                                                if eff_pl_gpc
+                                                                    <= hw_cap.min(
+                                                                        tick_aux.wake_fallback_cap,
+                                                                    )
+                                                                {
+                                                                    volt_up_ok = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                    if eff_pl_gpc > boot_volt_cap
+                                                        && !rail_supports_ndiv(
+                                                            volt_raised,
+                                                            tick_aux.live_volt_uv,
+                                                            eff_pl_gpc,
+                                                        )
+                                                    {
+                                                        volt_up_ok = false;
+                                                    }
+                                                }
+                                                let boost_target = if volt_up_ok { eff_pl_gpc } else { prev_gpc };
+                                                if (!volt_up_ok || eff_pl_gpc < pl_gpc)
+                                                    && hw_power_mw.is_some()
+                                                {
+                                                    tick_aux.power_cap_gov.clamp_closed_loop_cap(boost_target);
+                                                }
                                                 match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(
                                                     regs,
-                                                    pl_gpc,
+                                                    boost_target,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
@@ -3469,48 +4303,136 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                         ..
                                                     } => {
                                                         let eff_gpc = saved.cur_gpc_ndiv;
-                                                        applied_gpc_ndiv = eff_gpc;
-                                                        boost_dirty = false;
-                                                        if let Some(ref mut st) = p0_restore {
-                                                            st.cur_gpc_ndiv = eff_gpc;
-                                                            st.cur_vid_duty = saved.cur_vid_duty;
+                                                        let gpc_confirmed = nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs)
+                                                            == Some(eff_gpc);
+                                                        if !gpc_confirmed {
+                                                            // Clock write was not confirmed by hardware
+                                                            // readback: retain current rail and retry.
+                                                            p0_state.boost_dirty = true;
+                                                            if let Some(ref mut st) = p0_state.restore {
+                                                                st.sync_after_failed_boost(regs);
+                                                            } else {
+                                                                let mut st = match p0_state.baseline {
+                                                                    Some(base) => {
+                                                                        saved.with_baseline(base)
+                                                                    }
+                                                                    None => saved,
+                                                                };
+                                                                st.sync_after_failed_boost(regs);
+                                                                p0_state.restore = Some(st);
+                                                            }
                                                         } else {
-                                                            p0_restore = Some(match p0_baseline {
-                                                                Some(base) => {
-                                                                    saved.with_baseline(base)
+                                                            tick_aux.applied_gpc_ndiv = eff_gpc;
+                                                            p0_state.boost_dirty = false;
+                                                            if eff_gpc < prev_gpc {
+                                                                if let (Some(cur_v), Some(dst_v)) =
+                                                                    (tick_aux.live_volt_uv, desired_volt_uv)
+                                                                {
+                                                                    if dst_v < cur_v {
+                                                                        #[cfg(not(nv_rs_edu_guest))]
+                                                                        {
+                                                                            let mut pio = PmuIo {
+                                                                                registers: &mut *regs,
+                                                                                parts: unsafe { &mut *parts_ptr },
+                                                                            };
+                                                                            tick_aux.live_volt_uv =
+                                                                                runtime_pmu_volt_step_live(
+                                                                                    &mut pio,
+                                                                                    Some(cur_v),
+                                                                                    dst_v,
+                                                                                );
+                                                                        }
+                                                                        if tick_aux.live_volt_uv.is_some_and(|v| v <= dst_v) {
+                                                                            tick_aux.pending_volt_drop_uv = None;
+                                                                        } else {
+                                                                            tick_aux.pending_volt_drop_uv = Some(dst_v);
+                                                                        }
+                                                                    }
                                                                 }
-                                                                None => saved,
-                                                            });
+                                                            }
+                                                            if let Some(ref mut st) = p0_state.restore {
+                                                                st.cur_gpc_ndiv = eff_gpc;
+                                                                st.cur_vid_duty = saved.cur_vid_duty;
+                                                                st.max_gpc_ndiv =
+                                                                    st.max_gpc_ndiv.max(eff_gpc);
+                                                            } else {
+                                                                p0_state.restore = Some(match p0_state.baseline {
+                                                                    Some(base) => {
+                                                                        saved.with_baseline(base)
+                                                                    }
+                                                                    None => saved,
+                                                                });
+                                                            }
                                                         }
                                                     }
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Disabled
                                                     | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NotGv100(_)
                                                     | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::InvalidTarget(_) => {
-                                                        boost_dirty = true;
+                                                        p0_state.boost_dirty = true;
                                                         if !was_p0_touched
-                                                            && pending_pmu_volt.is_none()
+                                                            && p0_state.pending_pmu_volt.is_none()
                                                         {
-                                                            p0_touched = false;
+                                                            p0_state.touched = false;
                                                             regs.release_clean_gv100_recovery_slot();
                                                         }
                                                     }
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NafllNotReady(_) => {
-                                                        boost_dirty = true;
-                                                        if let Some(ref mut st) = p0_restore {
+                                                        p0_state.boost_dirty = true;
+                                                        if let Some(ref mut st) = p0_state.restore {
                                                             st.sync_after_failed_boost(regs);
                                                         }
                                                     }
                                                 }
+                                            }
+                                        } else if let Some(drop_v) = tick_aux.pending_volt_drop_uv {
+                                            // Retry an incomplete post-downstep voltage reduction
+                                            // even when NDIV is unchanged, provided the verified
+                                            // live clock still permits `drop_v`.
+                                            if volt_raised && p0_state.pmu_volt_loaded {
+                                                let hw_gpc = nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs);
+                                                let min_safe_v =
+                                                    pmu_volt::target_volt_uv_for_ndiv(live_gpc)
+                                                        .max(base_volt_floor);
+                                                if drop_v < min_safe_v
+                                                    || tick_aux.live_volt_uv.is_some_and(|v| v <= drop_v)
+                                                {
+                                                    tick_aux.pending_volt_drop_uv = None;
+                                                } else if hw_gpc != Some(live_gpc) {
+                                                    // Live hardware clock is unconfirmed or differs
+                                                    // from `live_gpc`: keep current rail and retry clock.
+                                                    p0_state.boost_dirty = true;
+                                                    if let Some(ref mut st) = p0_state.restore {
+                                                        st.sync_after_failed_boost(regs);
+                                                    }
+                                                } else {
+                                                    #[cfg(not(nv_rs_edu_guest))]
+                                                    {
+                                                        let mut pio = PmuIo {
+                                                            registers: &mut *regs,
+                                                            parts: unsafe { &mut *parts_ptr },
+                                                        };
+                                                        tick_aux.live_volt_uv = runtime_pmu_volt_step_live(
+                                                            &mut pio,
+                                                            tick_aux.live_volt_uv,
+                                                            drop_v,
+                                                        );
+                                                    }
+                                                    if tick_aux.live_volt_uv.is_some_and(|v| v <= drop_v) {
+                                                        tick_aux.pending_volt_drop_uv = None;
+                                                    }
+                                                }
+                                            } else {
+                                                tick_aux.pending_volt_drop_uv = None;
                                             }
                                         }
                                     }
                                     unsafe {
                                         crate::rmapi_node::update_live_telemetry(
                                             regs.pci_token(),
-                                            live_mclk_khz,
+                                            tick_aux.live_mclk_khz,
                                             hw_util,
                                             hw_power_mw,
-                                            live_volt_uv,
+                                            tick_aux.live_volt_uv,
                                         );
                                     }
                                 };
@@ -3520,173 +4442,12 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                                            c2: u32,
                                                            c6: u32|
                                  -> bool {
-                                    // 0) Program `NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM_ADDR (0x100c10)`
-                                    // (`_nv041625rm`), HSHUB/FBHUB CG prod (`0x1facb0`, `0x100c98`),
-                                    // and sync HSHUB MMU from FBHUB MMU (`_nv045984rm`).
-                                    for (src, dst) in [
-                                        (0x0010_0c80u32, 0x001f_ac80u32),
-                                        (0x0010_0cc4u32, 0x001f_acc4u32),
-                                        (0x0010_0cc8u32, 0x001f_acc8u32),
-                                        (0x0010_0cccu32, 0x001f_acccu32),
-                                    ] {
-                                        if let Ok(v) = regs.read32(src) {
-                                            let _ = regs.write32(dst, v);
-                                        }
-                                    }
-                                    let _ = regs.write32(0x001f_acb0, 0x0000_4242);
-                                    let _ = regs.write32(0x001f_acb4, 0x0000_0000);
-                                    let _ = regs.write32(0x0010_0c98, 0x0000_4242);
-                                    let _ = regs.write32(0x0010_0c9c, 0x0000_0000);
-
-                                    let cur_ltcs = regs.read32(0x0010_0800).unwrap_or(0x10);
-                                    let cur_ltcs2 = regs.read32(0x0010_0804).unwrap_or(0);
-                                    let nvlink_peer_mask = (!c0 >> 16) & 0xff;
-                                    let new_ltcs =
-                                        (cur_ltcs & 0xff00_ffff) | (nvlink_peer_mask << 16);
-
-                                    let mut tmp_io = PmuIo {
-                                        registers: regs,
-                                        parts: unsafe { &mut *parts_ptr },
-                                    };
-                                    if let Some((_, mapping)) = *field!(tmp_io, buffer) {
-                                        if tmp_io.registers.read32(0x0010_0c10).unwrap_or(0) == 0 {
-                                            let _ = tmp_io.registers.write32(
-                                                0x0010_0c10,
-                                                (mapping.address >> 8) as u32,
-                                            );
-                                        }
-                                    }
-                                    let saved_budget = *field!(tmp_io, budget);
-                                    *field!(tmp_io, budget) = None;
-
-                                    // 1) `_nv058089rm` step 1 (`_nv035877rm` -> `_nv047574rm`):
-                                    // Update `HSHUB_CONFIG6/1/2/0` (`0x1fbc18`, `0x1fbc04..0x1fbc08`,
-                                    // `0x1fbc00`) via PMU `unit=0x0f, func=9` (`va 0x2bb2d`).
-                                    let mut rpc = [0u8; 0x20];
-                                    rpc[0] = 0x00;
-                                    rpc[1] = 0x0f; // RM_PMU_UNIT_CMDMGMT
-                                    rpc[2] = 0x09; // HSHUB_UPDATE
-                                    let vals = [c0, c1, c2, c6];
-                                    for (i, &v) in vals.iter().enumerate() {
-                                        let b = v.to_le_bytes();
-                                        let base = 0x10 + i * 4;
-                                        for j in 0..4 {
-                                            unsafe {
-                                                core::ptr::write_volatile(&mut rpc[base + j], b[j]);
-                                            }
-                                        }
-                                    }
-                                    let transport = field!(tmp_io, transport);
-                                    let hshub_ok = matches!(
-                                        transport.execute(&mut tmp_io, &mut rpc),
-                                        Ok(NvStatus::OK)
-                                    );
-
-                                    // 2) `_nv058089rm` step 5 (`_nv045546rm` + `_nv045547rm` + `_nv045423rm`):
-                                    // Update `0x100ec0` bits `23:16` and Level-2 `FBHUB/HSHUB_NUM_ACTIVE_LTCS`
-                                    // (`0x100800`/`0x1fbc20`) via PMU Sequencer RPC (`RM_PMU_UNIT_SEQ`,
-                                    // opcodes `0x41`/`0x42`/`0x16`, super-surface `0x206f60`).
-                                    if let Ok(ec0) = tmp_io.registers.read32(0x0010_0ec0) {
-                                        let _ = tmp_io.registers.write32(
-                                            0x0010_0ec0,
-                                            (ec0 & 0xff00_ffff) | (nvlink_peer_mask << 16),
-                                        );
-                                    }
-                                    let words: [u32; 6] = [
-                                        0x0002_0041, // LTCS (opcode 0x41, size=2 dwords)
-                                        new_ltcs,
-                                        0x0002_0042, // LTCS2 (opcode 0x42, size=2 dwords)
-                                        cur_ltcs2,
-                                        0x0002_0016, // EXIT (opcode 0x16, size=2 dwords)
-                                        0,
-                                    ];
-                                    let wrote = hshub_ok
-                                        && tmp_io
-                                            .surface_at(0x0020_6f60, 24)
-                                            .and_then(|at| {
-                                                tmp_io.bar2_bytes(at, 24, |idx| {
-                                                    let w = words[idx >> 2];
-                                                    ((w >> ((idx & 3) * 8)) & 0xff) as u8
-                                                })
-                                            })
-                                            .is_ok();
-                                    let seq_ok = if wrote {
-                                        let mut seq_rpc = [0u8; 0x20];
-                                        seq_rpc[0] = 0x00;
-                                        seq_rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
-                                        seq_rpc[2] = 0x00;
-                                        seq_rpc[0x18] = 24;
-                                        let transport = field!(tmp_io, transport);
-                                        matches!(
-                                            transport.execute(&mut tmp_io, &mut seq_rpc),
-                                            Ok(NvStatus::OK)
-                                        )
-                                    } else {
-                                        false
-                                    };
-
-                                    *field!(tmp_io, budget) = saved_budget;
-                                    hshub_ok && seq_ok
+                                    runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
                                 };
-                                let mut ce_ready = true;
-                                if nvlink_ready {
-                                    // Program NVLink PCE2LCE map (Table[4]) upfront on NVLink-capable
-                                    // SXM2 GPUs before PFIFO/CE bringup so PCE8 latches cleanly;
-                                    // PCIe-only GPUs (NVLink fused off) keep Table[0].
-                                    let fused_off =
-                                        nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                            io.registers,
-                                        );
-                                    let topo = if fused_off {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[0]
-                                    } else {
-                                        &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE[4]
-                                    };
-                                    // Hold the CEs in reset if the map changes: a GPU handed over
-                                    // warm from stock nvidia.ko has PCE 8 unassigned, and it only
-                                    // joins LCE 3 if bonded while its CE is in reset (#134).
-                                    if !apply_gv100_ce_pce2lce_setup(
-                                        io.registers,
-                                        topo,
-                                        &mut self.runtime_result,
-                                        |us| unsafe { nv_rs_os_busy_us(us) },
-                                    ) {
-                                        // Do not enter runtime hold with CE0..CE8 left disabled;
-                                        // fall through to normal teardown so clocks/SEC2 unwind.
-                                        ce_ready = false;
-                                    }
-                                } else if unsafe { nv_rs_nvlink_enabled() }
-                                    && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(
-                                        io.registers,
-                                    )
-                                {
-                                    // Clear any prebonded entry-4 map when NVLink boot did not
-                                    // succeed so LCE0/LCE1 keep valid PCE mappings.
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
-                                        io.registers,
-                                    );
-                                }
+                                let ce_ready =
+                                    runtime_prepare_ce_and_video(io, nvlink_ready, runtime_result);
                                 if ce_ready {
-                                    // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
-                                    // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
-                                    let video_mask = runtime_video_mask(io.parts.records);
-                                    if let Ok(vrep) = nv_rs_core::gpu::video_falcon::boot_selected_video_engines(
-                                        io.registers,
-                                        video_mask,
-                                    ) {
-                                        io.parts.notes.note(0x5649_0001, vrep.ready_mask);
-                                    }
-                                    {
-                                        let mut pmu_stack =
-                                            nv_rs_core::gpu::pmu_task_stack::PmuTaskStack::new();
-                                        let _ = pmu_stack.mark_stage_loaded(
-                                            nv_rs_core::gpu::pmu_task_stack::PmuTaskStage::Vfe,
-                                        );
-                                        io.parts
-                                            .notes
-                                            .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
-                                    }
-                                    self.runtime_result = crate::bar1_bringup::run_runtime_hold(
+                                    *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
                                         computed,
@@ -3718,63 +4479,777 @@ impl gr_bringup::WhileLoaded for Start<'_, '_> {
                                         c6,
                                     );
                                 }
-                                if let Some(base) = hbm_session.baseline {
-                                    if !hbm_session.restore(io.registers, |us| unsafe {
-                                        nv_rs_os_busy_us(us)
-                                    }) {
-                                        log_hbm_outcome(
-                                            &hbm_session,
-                                            nv_rs_core::gpu::hbm_clock::HbmOutcome::ClockUnknown,
-                                            base.ndiv(),
-                                        );
-                                    }
-                                }
-                                let p0_restored = if let Some(saved_p0) = p0_restore
-                                    .or_else(|| p0_touched.then_some(p0_baseline).flatten())
-                                    .or_else(|| io.registers.retained_gv100_p0())
-                                {
-                                    teardown_gv100_p0(io.registers, saved_p0)
-                                } else {
-                                    true
-                                };
-                                let pmu_volt_restored = if let Some(pending_volt) = pending_pmu_volt
-                                    .or_else(|| io.registers.retained_gv100_pmu_volt())
-                                {
-                                    if p0_restored {
-                                        teardown_gv100_pmu_volt(
-                                            &mut io,
-                                            pending_volt,
-                                            pmu_volt_loaded,
-                                        )
-                                    } else {
-                                        io.registers.retain_gv100_pmu_volt(pending_volt);
-                                        false
-                                    }
-                                } else {
-                                    true
-                                };
-                                if p0_restored && pmu_volt_restored {
-                                    io.registers.release_clean_gv100_recovery_slot();
-                                }
+                                runtime_hbm_teardown(io.registers, &mut tick_aux.hbm_session);
+                                #[cfg(not(nv_rs_edu_guest))]
+                                crate::rmapi_node::set_live_pstate_low_power(
+                                    unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) },
+                                    false,
+                                );
+                                #[cfg(not(nv_rs_edu_guest))]
+                                teardown_idle_pcie_gen(
+                                    io.registers,
+                                    &mut io.parts.notes,
+                                    &mut tick_aux.saved_idle_pcie_gen,
+                                );
+                                teardown_gv100_p0_and_volt(
+                                    io,
+                                    p0_state.restore.as_ref(),
+                                    p0_state.baseline.as_ref(),
+                                    p0_state.touched,
+                                    p0_state.pending_pmu_volt.as_ref(),
+                                    p0_state.pmu_volt_loaded,
+                                );
                                 runtime_video_unload(io.registers, io.parts.records);
-                            }
-                        }
-                    }
-                }
-                drain(&mut io);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct TickAux {
+    slow_tick_div: u8,
+    wake_pending: bool,
+    wake_fallback_cap: u16,
+    pending_idle_volt_ndiv: u16,
+    last_target_gpc: u16,
+    last_req_gpc: u16,
+    pending_idle_volt_uv: u32,
+    live_mclk_khz: u32,
+    seen_instability_epoch: u32,
+    last_activity_epoch: u32,
+    last_hbm_activity_epoch: u32,
+    last_clock_lock_epoch: u32,
+    prev_ecc_sbe: u64,
+    prev_ecc_dbe: u64,
+    last_hw_util: Option<(u32, u32)>,
+    hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep,
+    saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+    idle_gov: pmu_pmgr::IdlePstateGovernor,
+    power_cap_gov: nv_rs_core::gpu::thermal_power::PowerCapGovernor,
+    hbm_session: nv_rs_core::gpu::hbm_clock::HbmSession,
+    hbm_write_tracker: nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
+    live_volt_uv: Option<u32>,
+    applied_gpc_ndiv: u16,
+    pending_volt_drop_uv: Option<u32>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_init_tick_aux(
+    io: &mut PmuIo<'_, '_>,
+    ina3221_loc: Option<(u32, u8)>,
+    vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
+    xve_id: u32,
+    applied_gpc_ndiv: u16,
+    live_volt_uv: Option<u32>,
+) {
+    let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers);
+    let (init_ecc_sbe, init_ecc_dbe) = poll_and_publish_ecc(io.registers);
+    let init_power_mw = ina3221_loc
+        .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
+        .or_else(|| pmu_power_read(io));
+    unsafe {
+        crate::rmapi_node::update_live_telemetry(
+            io.registers.pci_token(),
+            hbm_session.current_khz,
+            None,
+            init_power_mw,
+            live_volt_uv,
+        );
+    }
+    let init_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let default_pl_mw =
+        crate::rmapi_node::gpu_default_power_limit_mw(init_gpu_id, [0x140, 0, 0], xve_id);
+    let live_mclk_khz = hbm_session.current_khz;
+    let last_req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token(), vbios_vf);
+    let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
+    field!(io, tick_aux).write(TickAux {
+        slow_tick_div: 0,
+        wake_pending: false,
+        wake_fallback_cap: u16::MAX,
+        pending_idle_volt_ndiv: 0,
+        last_target_gpc: applied_gpc_ndiv,
+        last_req_gpc,
+        pending_idle_volt_uv: 0,
+        live_mclk_khz,
+        seen_instability_epoch: crate::rmapi_node::hbm_instability_epoch(init_gpu_id),
+        last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
+        last_hbm_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
+        last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(init_gpu_id).1,
+        prev_ecc_sbe: init_ecc_sbe,
+        prev_ecc_dbe: init_ecc_dbe,
+        last_hw_util: None,
+        hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep::new(),
+        saved_idle_pcie_gen,
+        idle_gov: pmu_pmgr::IdlePstateGovernor::new(),
+        power_cap_gov: nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(
+            default_pl_mw,
+            74,
+            applied_gpc_ndiv,
+        ),
+        hbm_session,
+        hbm_write_tracker,
+        live_volt_uv,
+        applied_gpc_ndiv,
+        pending_volt_drop_uv: None,
+    });
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RuntimeP0State {
+    baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    touched: bool,
+    boost_dirty: bool,
+    pending_pmu_volt: Option<crate::gpu::PendingPmuVoltRestore>,
+    pmu_volt_loaded: bool,
+    restore: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    clamp_notice: nv_rs_core::gpu::gv100_p0_boost::P0GpcClampNotice,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_startup_pmu_volt_and_pmgr(
+    io: &mut PmuIo<'_, '_>,
+    startup_volt_uv: u32,
+    has_ina3221: bool,
+    st: &mut RuntimeP0State,
+) -> (bool, Option<u32>) {
+    let result = if startup_volt_uv != 0
+        && st.baseline.is_some()
+        && io.registers.reserve_gv100_recovery_slot()
+    {
+        if let Some(retained) = io.registers.retained_gv100_p0() {
+            st.baseline = Some(retained);
+            st.touched = true;
+            st.boost_dirty = true;
+        }
+        if st.pending_pmu_volt.is_none() {
+            st.pending_pmu_volt = io.registers.retained_gv100_pmu_volt();
+        }
+        let outcome = runtime_pmu_volt_init_and_scale(io, startup_volt_uv);
+        st.pmu_volt_loaded = outcome.loaded;
+        if outcome.volt_ambig_or_changed {
+            let baseline_uv = st.baseline.and_then(|b| {
+                nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(b.vid_pwm0, b.vid_pwm1)
+            });
+            let target_uv = st.pending_pmu_volt.map_or_else(
+                || baseline_uv.unwrap_or(outcome.orig_uv),
+                |prev| prev.target_uv,
+            );
+            let next_cur_uv = st.pending_pmu_volt.map_or(outcome.rollback_uv, |prev| {
+                outcome.rollback_uv.max(prev.cur_uv)
+            });
+            let pending = crate::gpu::PendingPmuVoltRestore {
+                cur_uv: next_cur_uv,
+                target_uv,
+            };
+            st.pending_pmu_volt = Some(pending);
+            io.registers.retain_gv100_pmu_volt(pending);
+        } else if !st.touched && st.pending_pmu_volt.is_none() {
+            io.registers.release_clean_gv100_recovery_slot();
+        }
+        (
+            outcome.raised,
+            pmu_volt::startup_hwmon_volt_uv(outcome.verified_uv, st.pending_pmu_volt.is_some()),
+        )
+    } else {
+        (
+            false,
+            pmu_volt::startup_hwmon_volt_uv(None, st.pending_pmu_volt.is_some()),
+        )
+    };
+    if unsafe { nv_rs_v100_pmu_power() } || !has_ina3221 {
+        if let Some((mask, count, done)) = runtime_pmu_power_upload_groups(io) {
+            runtime_pmu_power_poll_status(io, mask, count, done);
+        }
+    } else {
+        drop(field!(io, pmu_vbios).take());
+    }
+    result
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_prepare_ce_and_video(
+    io: &mut PmuIo<'_, '_>,
+    nvlink_ready: bool,
+    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
+) -> bool {
+    if nvlink_ready {
+        // Program the bring-up PCE2LCE map (record [0], as stock does
+        // before NVLink training has found a peer). Training selects
+        // the topology entry and rebonds with the CEs held in reset.
+        let topo = &nv_rs_core::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE
+            [nv_rs_core::gpu::nvlink_gv100::GV100_TOPO_BRINGUP_IDX];
+        // Hold the CEs in reset if the map changes: a GPU handed over
+        // warm from stock nvidia.ko has PCE 8 unassigned, and it only
+        // joins LCE 3 if bonded while its CE is in reset (#134).
+        if !apply_gv100_ce_pce2lce_setup(io.registers, topo, runtime_result, |us| unsafe {
+            nv_rs_os_busy_us(us)
+        }) {
+            // Do not enter runtime hold with CE0..CE8 left disabled;
+            // fall through to normal teardown so clocks/SEC2 unwind.
+            return false;
+        }
+    } else if unsafe { nv_rs_nvlink_enabled() }
+        && !nv_rs_core::gpu::nvlink_gv100::nvlink_is_fused_off(io.registers)
+    {
+        // Clear any prebonded entry-4 map when NVLink boot did not
+        // succeed so LCE0/LCE1 keep valid PCE mappings.
+        nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(io.registers);
+    }
+    // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2)
+    // and initialize the PMU VFE/THERM/VOLT/CLK/PMGR/PERF task stack state.
+    let video_mask = runtime_video_mask(io.parts.records);
+    if let Ok(vrep) =
+        nv_rs_core::gpu::video_falcon::boot_selected_video_engines(io.registers, video_mask)
+    {
+        io.parts.notes.note(0x5649_0001, vrep.ready_mask);
+    }
+    {
+        let mut pmu_stack = nv_rs_core::gpu::pmu_task_stack::PmuTaskStack::new();
+        let _ = pmu_stack.mark_stage_loaded(nv_rs_core::gpu::pmu_task_stack::PmuTaskStage::Vfe);
+        io.parts
+            .notes
+            .note(0x504d_0088, u32::from(pmu_stack.loaded_mask));
+    }
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hshub_update(
+    regs: &mut LockedGpuRegisters,
+    parts_ptr: *mut Parts<'_>,
+    c0: u32,
+    c1: u32,
+    c2: u32,
+    c6: u32,
+) -> bool {
+    // 0) Program `NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM_ADDR (0x100c10)`
+    // (`_nv041625rm`), HSHUB/FBHUB CG prod (`0x1facb0`, `0x100c98`),
+    // and sync HSHUB MMU from FBHUB MMU (`_nv045984rm`).
+    for (src, dst) in [
+        (0x0010_0c80u32, 0x001f_ac80u32),
+        (0x0010_0cc4u32, 0x001f_acc4u32),
+        (0x0010_0cc8u32, 0x001f_acc8u32),
+        (0x0010_0cccu32, 0x001f_acccu32),
+    ] {
+        if let Ok(v) = regs.read32(src) {
+            let _ = regs.write32(dst, v);
+        }
+    }
+    let _ = regs.write32(0x001f_acb0, 0x0000_4242);
+    let _ = regs.write32(0x001f_acb4, 0x0000_0000);
+    let _ = regs.write32(0x0010_0c98, 0x0000_4242);
+    let _ = regs.write32(0x0010_0c9c, 0x0000_0000);
+
+    let cur_ltcs = regs.read32(0x0010_0800).unwrap_or(0x10);
+    let cur_ltcs2 = regs.read32(0x0010_0804).unwrap_or(0);
+    let nvlink_peer_mask = (!c0 >> 16) & 0xff;
+    let new_ltcs = (cur_ltcs & 0xff00_ffff) | (nvlink_peer_mask << 16);
+
+    let mut tmp_io = PmuIo {
+        registers: regs,
+        parts: unsafe { &mut *parts_ptr },
+    };
+    if let Some((_, mapping)) = *field!(tmp_io, buffer) {
+        if tmp_io.registers.read32(0x0010_0c10).unwrap_or(0) == 0 {
+            let _ = tmp_io
+                .registers
+                .write32(0x0010_0c10, (mapping.address >> 8) as u32);
+        }
+    }
+    let saved_budget = *field!(tmp_io, budget);
+    *field!(tmp_io, budget) = None;
+
+    // 1) `_nv058089rm` step 1 (`_nv035877rm` -> `_nv047574rm`):
+    // Update `HSHUB_CONFIG6/1/2/0` (`0x1fbc18`, `0x1fbc04..0x1fbc08`,
+    // `0x1fbc00`) via PMU `unit=0x0f, func=9` (`va 0x2bb2d`).
+    let mut rpc = [0u8; 0x20];
+    rpc[0] = 0x00;
+    rpc[1] = 0x0f; // RM_PMU_UNIT_CMDMGMT
+    rpc[2] = 0x09; // HSHUB_UPDATE
+    let vals = [c0, c1, c2, c6];
+    for (i, &v) in vals.iter().enumerate() {
+        let base = 0x10 + i * 4;
+        for j in 0..4 {
+            let byte = ((v >> (j * 8)) & 0xff) as u8;
+            unsafe {
+                core::ptr::write_volatile(&mut rpc[base + j], byte);
             }
         }
-        *field!(io, budget) = None;
-        notes.registers(io.registers, &READBACK, NOTE_READBACK);
-        // OBJSEC2 Unload precedes Graphics StateUnload in the original's
-        // unload order (SEC2 is loaded after Graphics).
-        if field!(io, sec2).started() || sec2_attempted {
-            if sec2_unload(&mut io) {
-                self.steps |= STEP_SEC2_UNLOAD;
+    }
+    let transport = field!(tmp_io, transport);
+    let hshub_ok = matches!(transport.execute(&mut tmp_io, &mut rpc), Ok(NvStatus::OK));
+
+    // 2) `_nv058089rm` step 5 (`_nv045546rm` + `_nv045547rm` + `_nv045423rm`):
+    // Update `0x100ec0` bits `23:16` and Level-2 `FBHUB/HSHUB_NUM_ACTIVE_LTCS`
+    // (`0x100800`/`0x1fbc20`) via PMU Sequencer RPC (`RM_PMU_UNIT_SEQ`,
+    // opcodes `0x41`/`0x42`/`0x16`, super-surface `0x206f60`).
+    if let Ok(ec0) = tmp_io.registers.read32(0x0010_0ec0) {
+        let _ = tmp_io
+            .registers
+            .write32(0x0010_0ec0, (ec0 & 0xff00_ffff) | (nvlink_peer_mask << 16));
+    }
+    let words: [u32; 6] = [
+        0x0002_0041, // LTCS (opcode 0x41, size=2 dwords)
+        new_ltcs,
+        0x0002_0042, // LTCS2 (opcode 0x42, size=2 dwords)
+        cur_ltcs2,
+        0x0002_0016, // EXIT (opcode 0x16, size=2 dwords)
+        0,
+    ];
+    let wrote = hshub_ok
+        && tmp_io
+            .surface_at(0x0020_6f60, 24)
+            .and_then(|at| {
+                tmp_io.bar2_bytes(at, 24, |idx| {
+                    let w = words[idx >> 2];
+                    ((w >> ((idx & 3) * 8)) & 0xff) as u8
+                })
+            })
+            .is_ok();
+    let seq_ok = if wrote {
+        let mut seq_rpc = [0u8; 0x20];
+        seq_rpc[0] = 0x00;
+        seq_rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
+        seq_rpc[2] = 0x00;
+        seq_rpc[0x18] = 24;
+        let transport = field!(tmp_io, transport);
+        matches!(
+            transport.execute(&mut tmp_io, &mut seq_rpc),
+            Ok(NvStatus::OK)
+        )
+    } else {
+        false
+    };
+
+    *field!(tmp_io, budget) = saved_budget;
+    hshub_ok && seq_ok
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_startup_p0_boost(
+    registers: &mut LockedGpuRegisters,
+    req_gpc: u16,
+    startup_volt_supports_req: bool,
+    boot_volt_cap: u16,
+    st: &mut RuntimeP0State,
+    p0_boost_khz: &mut Option<(u32, u32, u32)>,
+) -> nv_rs_core::gpu::gv100_p0_boost::P0GpcRetune {
+    st.clamp_notice.retune_with_cap(
+        req_gpc,
+        startup_volt_supports_req,
+        boot_volt_cap,
+        0,
+        false,
+        |ndiv| {
+            if !registers.reserve_gv100_recovery_slot() {
+                return None;
+            }
+            if let Some(retained) = registers.retained_gv100_p0() {
+                st.baseline = Some(retained);
+                st.touched = true;
+            } else if st.baseline.is_none() {
+                st.baseline =
+                    nv_rs_core::gpu::gv100_p0_boost::snapshot_gv100_p0_baseline(registers);
+            }
+            if st.baseline.is_none() {
+                st.boost_dirty = true;
+                if !st.touched && st.pending_pmu_volt.is_none() {
+                    registers.release_clean_gv100_recovery_slot();
+                }
+                return None;
+            }
+            let was_p0_touched = st.touched;
+            st.touched = true;
+            match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(registers, ndiv, |us| unsafe {
+                nv_rs_os_busy_us(us)
+            }) {
+                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
+                    saved,
+                    gpc_from_khz,
+                    gpc_to_khz,
+                    xbar_to_khz,
+                } => {
+                    let eff_ndiv = saved.cur_gpc_ndiv;
+                    let saved = match st.baseline {
+                        Some(base) => saved.with_baseline(base),
+                        None => saved,
+                    };
+                    st.restore = Some(saved);
+                    st.boost_dirty = false;
+                    *p0_boost_khz = Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
+                    Some(eff_ndiv)
+                }
+                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Disabled
+                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NotGv100(_)
+                | nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::InvalidTarget(_) => {
+                    st.boost_dirty = true;
+                    if !was_p0_touched && st.pending_pmu_volt.is_none() {
+                        st.touched = false;
+                        registers.release_clean_gv100_recovery_slot();
+                    }
+                    None
+                }
+                nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NafllNotReady(_) => {
+                    st.boost_dirty = true;
+                    None
+                }
+            }
+        },
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hbm_startup(
+    registers: &mut LockedGpuRegisters,
+) -> (
+    nv_rs_core::gpu::hbm_clock::HbmSession,
+    nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
+) {
+    let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
+    let (hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
+        registers,
+        init_hbm_snap.ndiv,
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    );
+    if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+        from,
+        to,
+        lock_us,
+    } = init_hbm_st
+    {
+        unsafe {
+            nv_rs_hbm_clock_log(
+                from.khz(),
+                to.khz(),
+                u32::from(from.ndiv()),
+                u32::from(to.ndiv()),
+                lock_us,
+            );
+        }
+    } else {
+        // Every other start outcome used to be silent (#399).
+        log_hbm_outcome(
+            &hbm_session,
+            hbm_session.outcome(init_hbm_st),
+            init_hbm_snap.ndiv,
+        );
+    }
+    let hbm_write_tracker = nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(init_hbm_snap);
+    (hbm_session, hbm_write_tracker)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hbm_teardown(
+    registers: &mut LockedGpuRegisters,
+    hbm_session: &mut nv_rs_core::gpu::hbm_clock::HbmSession,
+) {
+    let teardown_gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
+    let inherited_clock_unknown = crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
+    let hbm_verified = if let Some(base) = hbm_session.baseline {
+        let restored = hbm_session.restore(registers, |us| unsafe { nv_rs_os_busy_us(us) });
+        if !restored {
+            log_hbm_outcome(
+                hbm_session,
+                nv_rs_core::gpu::hbm_clock::HbmOutcome::ClockUnknown,
+                base.ndiv(),
+            );
+        }
+        restored
+    } else {
+        hbm_session.is_clock_verified(inherited_clock_unknown)
+    };
+    crate::rmapi_node::set_hbm_clock_unknown(teardown_gpu_id, !hbm_verified);
+    if hbm_verified
+        && crate::rmapi_node::hbm_sched_held_mask(teardown_gpu_id) != 0
+        && unsafe { nv_rs_rmapi_node_trylock() } != 0
+    {
+        restore_hbm_pfifo_sched(registers, registers.pci_token(), teardown_gpu_id, 4);
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn publish_vbios_limits_and_vf(
+    io: &mut PmuIo<'_, '_>,
+) -> Option<gv100_pmu_tables::Gv100VbiosVfProfile> {
+    // Publish VBIOS PWR_POLICY TGP limits and extract SKU-specific V/F clock &
+    // voltage limits only after PMU boot succeeds (and before `pmu_vbios` is
+    // consumed/dropped after VOLT startup).
+    let pwr_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let (vbios_limits, parsed_vf) = field!(io, pmu_vbios)
+        .as_ref()
+        .and_then(|cap| {
+            let vb = gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion)?;
+            Some((
+                gv100_pmu_tables::pwr_policy_tgp_limits(&vb),
+                gv100_pmu_tables::extract_vbios_vf_profile(&vb),
+            ))
+        })
+        .unwrap_or((None, None));
+    if let Some((min_mw, default_mw, max_mw)) = vbios_limits {
+        crate::rmapi_node::set_gpu_vbios_power_limits(pwr_gpu_id, min_mw, default_mw, max_mw);
+    } else {
+        let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
+        crate::rmapi_node::clear_gpu_vbios_power_limits(pwr_gpu_id, [0x140, 0, 0], xve_id);
+    }
+    parsed_vf
+}
+
+/// Out-of-line wrapper around `boost_gv100_p0` for idle/wake transitions so the large
+/// `P0BoostStatus` return value does not inflate `Start::run`'s stack frame.
+#[inline(never)]
+fn runtime_apply_idle_boost(regs: &mut LockedGpuRegisters, target_ndiv: u16) -> Option<(u16, u32)> {
+    match nv_rs_core::gpu::gv100_p0_boost::boost_gv100_p0(regs, target_ndiv, |us| unsafe {
+        nv_rs_os_busy_us(us)
+    }) {
+        nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted { saved, .. } => {
+            Some((saved.cur_gpc_ndiv, saved.cur_vid_duty))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn step_idle_pcie_speed(
+    regs: &mut LockedGpuRegisters,
+    target: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    require_gen2_upstream: bool,
+) -> Result<
+    (
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    ),
+    Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+> {
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(regs.pci_token()) };
+    if require_gen2_upstream && upstream_raw < 2 {
+        return Err(None);
+    }
+    let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+    );
+    let upstream_max = nv_rs_core::gpu::pcie_bif::resolve_upstream_max_speed(
+        upstream_raw,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+    );
+    bif.transition_link_speed_with_retrain_tracked(regs, target, upstream_max, |us| unsafe {
+        nv_rs_os_busy_us(us)
+    })
+    .map_err(|(_, prior)| prior)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn teardown_idle_pcie_gen(
+    regs: &mut LockedGpuRegisters,
+    notes: &mut Notes,
+    saved: &mut Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+) {
+    let Some(orig_speed) = *saved else {
+        return;
+    };
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            unsafe { nv_rs_os_busy_us(10_000) };
+        }
+        if matches!(
+            step_idle_pcie_speed(regs, orig_speed, false),
+            Ok((_, after)) if after >= orig_speed
+        ) {
+            *saved = None;
+            regs.clear_retained_gv100_idle_pcie_gen();
+            return;
+        }
+    }
+    // Preserve the retained target on `KernelGpu` for the next open or PCI removal retry,
+    // and emit an explicit diagnostic note so the unconfirmed restore is never silent.
+    regs.retain_gv100_idle_pcie_gen(orig_speed);
+    notes.note(0x5043_0001, orig_speed as u32);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn compute_startup_gpc_and_volt(
+    pci: *mut c_void,
+    vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
+    override_uv: u32,
+    auto_volt_enabled: bool,
+    boot_volt_cap: u16,
+) -> (u16, u32) {
+    let raw_req_gpc = effective_v100_p0_gpc_ndiv(pci, vbios_vf);
+    // Reduce target NDIV when a validated card-specific VBIOS voltage ceiling is below its
+    // calibrated voltage requirement rather than undervolting; without a validated V/F profile,
+    // stay on the boot rail cap unless an explicit `v100_p0_volt_uv` override is set.
+    let req_gpc = if override_uv == 0 && auto_volt_enabled {
+        if let Some(vf) = vbios_vf {
+            pmu_volt::max_ndiv_for_volt_ceiling(raw_req_gpc, vf.volt_max_uv)
+                .unwrap_or_else(|| raw_req_gpc.min(boot_volt_cap))
+        } else {
+            raw_req_gpc
+        }
+    } else {
+        raw_req_gpc
+    };
+    let startup_volt_uv = if override_uv != 0 {
+        pmu_volt::clamp_safe_volt_uv(override_uv)
+    } else if auto_volt_enabled && req_gpc > boot_volt_cap {
+        vbios_vf
+            .and_then(|vf| {
+                pmu_volt::required_volt_uv_for_ndiv(req_gpc, vf.volt_min_uv, vf.volt_max_uv)
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    (req_gpc, startup_volt_uv)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn wake_pwm_fallback_cap(regs: &mut LockedGpuRegisters, boot_volt_cap: u16) -> Option<u16> {
+    let pwm0 = regs
+        .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_0)
+        .unwrap_or(u32::MAX);
+    let pwm1 = regs
+        .read32(nv_rs_core::gpu::gv100_p0_boost::VID0_PWM_1)
+        .unwrap_or(u32::MAX);
+    let rail_uv = nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(pwm0, pwm1)?;
+    let hw_cap = match nv_rs_core::gpu::gv100_p0_boost::classify_boot_rail_cap(pwm0, pwm1) {
+        nv_rs_core::gpu::gv100_p0_boost::RailCap::Nominal => {
+            nv_rs_core::gpu::gv100_p0_boost::BOOT_VOLT_MAX_GPC_NDIV.min(boot_volt_cap)
+        }
+        // If PMU FBQ failed while parked on the `650 mV` P8 idle rail, cap strictly at
+        // `MIN_SAFE_GPC_NDIV` (555 MHz) instead of allowing `795 MHz` at `650 mV`.
+        nv_rs_core::gpu::gv100_p0_boost::RailCap::Derated(_)
+            if rail_uv <= pmu_volt::MIN_SAFE_VOLT_UV =>
+        {
+            nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV.min(boot_volt_cap)
+        }
+        nv_rs_core::gpu::gv100_p0_boost::RailCap::Derated(cap) => cap.min(boot_volt_cap),
+        nv_rs_core::gpu::gv100_p0_boost::RailCap::Unknown => return None,
+    };
+    (hw_cap >= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV).then_some(hw_cap)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retry_pending_idle_volt_drop(
+    regs: &mut LockedGpuRegisters,
+    parts_ptr: *mut Parts<'_>,
+    cur_gpc_ndiv: Option<u16>,
+    permitted_ndiv: u16,
+    idle_v: u32,
+    live_volt_uv: &mut Option<u32>,
+) -> bool {
+    if !cur_gpc_ndiv.is_some_and(|ndiv| ndiv <= permitted_ndiv) {
+        return false;
+    }
+    let mut pio = PmuIo {
+        registers: &mut *regs,
+        parts: unsafe { &mut *parts_ptr },
+    };
+    if field!(pio, transport).has_failed() {
+        return false;
+    }
+    *live_volt_uv = runtime_pmu_volt_step_live(&mut pio, *live_volt_uv, idle_v);
+    !live_volt_uv.is_some_and(|v| v <= idle_v) && !field!(pio, transport).has_failed()
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters) -> (u64, u64) {
+    let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
+    unsafe {
+        crate::rmapi_node::update_live_ecc(regs.pci_token(), &ecc);
+    }
+    (ecc.total_sbe, ecc.total_dbe)
+}
+
+/// Restores GV100 P0 clocks and PMU LOGIC rail voltage in V/F-safe 3-phase order on teardown:
+///
+/// 1. When a pending PMU VOLT rollback exists, first lower any NAFLL domains currently above
+///    `saved_p0.orig_ndiv` down to `saved_p0.orig_ndiv` (safe: voltage is still at or above boot;
+///    a no-op when tearing down from P8 idle where clocks are already `<= orig_ndiv`).
+/// 2. Step the PMU Level-3 LOGIC rail back to `pending_volt.target_uv` (stepping DOWN from P0
+///    boost or UP from P8 undervolt so `VID0_PWM_1` returns to the pre-VOLT boot value).
+/// 3. Run full `teardown_gv100_p0` (restoring LDIVs, verifying `VID0_PWM_0/1` match boot, and
+///    ramping any P8-downclocked domains back UP to `orig_ndiv`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn teardown_gv100_p0_and_volt(
+    io: &mut PmuIo<'_, '_>,
+    p0_restore: Option<&nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_baseline: Option<&nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    p0_touched: bool,
+    pending_pmu_volt: Option<&crate::gpu::PendingPmuVoltRestore>,
+    pmu_volt_loaded: bool,
+) {
+    let saved_p0 = p0_restore
+        .copied()
+        .or_else(|| p0_touched.then_some(p0_baseline.copied()).flatten())
+        .or_else(|| io.registers.retained_gv100_p0());
+    let pending_volt = pending_pmu_volt
+        .copied()
+        .or_else(|| io.registers.retained_gv100_pmu_volt());
+    let (p0_restored, pmu_volt_restored) = if let Some(pending_volt) = pending_volt {
+        // Phase 1: Lower any NAFLL domains above baseline before PMU VOLT steps voltage,
+        // retrying once after 1 ms on a transient bus readback failure before deferring.
+        let clocks_safe_for_volt = if let Some(saved) = saved_p0 {
+            let mut delay = |us| unsafe { nv_rs_os_busy_us(us) };
+            let (_, mut failed) =
+                nv_rs_core::gpu::gv100_p0_boost::lower_gv100_p0_clocks_to_baseline(
+                    io.registers,
+                    saved,
+                    &mut delay,
+                );
+            if failed[0] || failed[1] || failed[2] || failed[3] {
+                delay(1_000);
+                (_, failed) =
+                    nv_rs_core::gpu::gv100_p0_boost::lower_gv100_p0_clocks_to_baseline(
+                        io.registers,
+                        saved,
+                        &mut delay,
+                    );
+            }
+            !failed[0] && !failed[1] && !failed[2] && !failed[3]
+        } else {
+            true
+        };
+        // Phase 2: Restore PMU Level-3 LOGIC rail to boot voltage (bidirectional).
+        let volt_ok = if clocks_safe_for_volt {
+            teardown_gv100_pmu_volt(io, pending_volt, pmu_volt_loaded)
+        } else {
+            io.registers.retain_gv100_pmu_volt(pending_volt);
+            false
+        };
+        // Phase 3: Complete full P0 restore (LDIVs + VID0_PWM verify + P8->boot ramp-up).
+        let p0_ok = if let Some(saved) = saved_p0 {
+            if volt_ok {
+                teardown_gv100_p0(io.registers, saved)
+            } else {
+                io.registers.retain_gv100_p0(saved);
+                false
             }
         } else {
-            self.steps |= STEP_SEC2_UNLOAD;
-        }
+            true
+        };
+        (p0_ok, volt_ok)
+    } else {
+        let p0_ok = if let Some(saved) = saved_p0 {
+            teardown_gv100_p0(io.registers, saved)
+        } else {
+            true
+        };
+        (p0_ok, true)
+    };
+    if p0_restored && pmu_volt_restored {
+        io.registers.release_clean_gv100_recovery_slot();
     }
 }
 
@@ -4287,23 +5762,80 @@ fn effective_v100_hbm_ndiv(pci: *mut c_void) -> nv_rs_core::gpu::hbm_clock::HbmN
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn effective_v100_p0_gpc_ndiv(pci: *mut c_void) -> u16 {
-    let mut dom = 0u16;
-    let mut bus = 0u8;
-    let mut dev = 0u8;
-    let mut func = 0u8;
-    if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
-        let mut buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
-        let n =
-            unsafe { nv_rs_v100_p0_gpc_ndiv_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
-        let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-        if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
-            bytes, dom, bus, dev, func,
-        ) {
-            return val.min(511) as u16;
+fn effective_v100_p0_gpc_ndiv(
+    pci: *mut c_void,
+    vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
+) -> u16 {
+    let raw: u32 = {
+        let mut dom = 0u16;
+        let mut bus = 0u8;
+        let mut dev = 0u8;
+        let mut func = 0u8;
+        let mut mapped = None;
+        if unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+            let mut buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+            let n = unsafe { nv_rs_v100_p0_gpc_ndiv_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
+                .min(256);
+            let bytes = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+            if let Some(val) = nv_rs_core::gpu::hbm_clock::parse_bdf_clock_override_bytes(
+                bytes, dom, bus, dev, func,
+            ) {
+                mapped = Some(val);
+            }
         }
+        mapped.unwrap_or_else(|| unsafe { nv_rs_v100_p0_gpc_ndiv() })
+    };
+    if raw == u32::from(nv_rs_core::gpu::gv100_p0_boost::AUTO_VBIOS_GPC_NDIV) {
+        // Cap automatic open-loop `SW_OVERRIDE_NDIV` boost at `AUTO_OPEN_LOOP_MAX_GPC_NDIV`
+        // (`1290 MHz` / `172`): rigid `SW_OVERRIDE_NDIV` bypasses GV100 hardware NAFLL ADC/LUT
+        // `di/dt` voltage-droop protection, so weaker silicon bins and higher-impedance
+        // SXM2-to-PCIe adapter boards trip SM LRF ECC errors at rigid `1425 MHz @ 837.5 mV`
+        // under dense SM70 Tensor Core bursts. Explicit `v100_p0_gpc_ndiv=190`/`204` or
+        // `nvidia-smi -lgc` still works.
+        nv_rs_core::gpu::gv100_p0_boost::resolve_auto_open_loop_gpc_ndiv(
+            vbios_vf.map(|vf| vf.boost_gpc_ndiv),
+        )
+    } else if raw <= u32::from(nv_rs_core::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV) {
+        raw as u16
+    } else {
+        // Reject out-of-range positive requests (such as 512) before any narrowing cast so
+        // they never alias `AUTO_VBIOS_GPC_NDIV` (511) or authorize automatic PMU scaling.
+        0
     }
-    unsafe { nv_rs_v100_p0_gpc_ndiv() }.min(511) as u16
+}
+
+fn rail_supports_ndiv(volt_raised: bool, live_volt_uv: Option<u32>, ndiv: u16) -> bool {
+    volt_raised && live_volt_uv.is_some_and(|v| v >= pmu_volt::target_volt_uv_for_ndiv(ndiv))
+}
+
+#[inline]
+fn active_safety_ndiv_cap(
+    effective_pl_mw: u32,
+    pl_closed_loop_cap: u16,
+    p0_restore: Option<&nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+) -> u16 {
+    let thermal_cap = p0_restore.map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
+    if effective_pl_mw != 0 && pl_closed_loop_cap > 0 {
+        pl_closed_loop_cap.min(thermal_cap)
+    } else {
+        thermal_cap
+    }
+}
+
+#[inline]
+fn cap_ndiv_for_pmu_volt_ceiling(
+    target_ndiv: u16,
+    override_uv: u32,
+    vbios_vmax: u32,
+    boot_volt_cap: u16,
+) -> u16 {
+    let volt_ceil = if override_uv != 0 {
+        pmu_volt::clamp_safe_volt_uv(override_uv)
+    } else {
+        vbios_vmax
+    };
+    pmu_volt::max_ndiv_for_volt_ceiling(target_ndiv, volt_ceil)
+        .unwrap_or_else(|| target_ndiv.min(boot_volt_cap))
 }
 
 /// Reports a `v100_p0_gpc_ndiv` request that the boot-voltage cap lowered (#367).
@@ -4321,57 +5853,83 @@ fn log_p0_gpc_clamp(pci: *mut c_void, requested: u16, applied: u16) {
     }
 }
 
+/// Single-lock serializer for shared PMGR I2C BAR0 windows (`0x0000_d0xx`), preventing
+/// concurrent bit-bang / HW-I2C sequences across thermal/power polling and display/probe paths.
+static PMGR_I2C_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn with_pmgr_i2c_lock<R>(f: impl FnOnce() -> R) -> R {
+    use core::sync::atomic::Ordering;
+    while PMGR_I2C_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PMGR_I2C_LOCK.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+    f()
+}
+
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-    // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
-    // port across 0..PMGR_I2C_MAX_PORTS for V100-PCIe and SXM2-to-PCIe adapter boards).
-    const PORT_ORDER: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
-    for port in PORT_ORDER {
-        if port != 0 && port != 2 {
-            let Ok(snap) = pmgr_i2c::snapshot_port(regs, port) else {
-                continue;
-            };
-            if !snap.lines_idle_high() {
-                continue;
-            }
-        }
-        for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
-            if let Ok(r) =
-                pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
-                    nv_rs_os_busy_us(us)
-                })
-            {
-                let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
-                let loc_word = (port << 8) | u32::from(addr);
-                unsafe {
-                    nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+    with_pmgr_i2c_lock(|| {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
+        // Scan PMGR I2C ports (0 & 2 first for V100-SXM2, then any other idle-high pull-up
+        // port across 0..PMGR_I2C_MAX_PORTS for V100-PCIe and SXM2-to-PCIe adapter boards).
+        const PORT_ORDER: [u32; 10] = [0, 2, 1, 3, 4, 5, 6, 7, 8, 9];
+        for port in PORT_ORDER {
+            if port != 0 && port != 2 {
+                let Ok(snap) = pmgr_i2c::snapshot_port(regs, port) else {
+                    continue;
+                };
+                if !snap.lines_idle_high() {
+                    continue;
                 }
-                if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
-                    && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+            }
+            for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
+                if let Ok(r) =
+                    pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
+                        nv_rs_os_busy_us(us)
+                    })
                 {
-                    return Some((port, addr));
+                    let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+                    let loc_word = (port << 8) | u32::from(addr);
+                    unsafe {
+                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                    }
+                    if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
+                        && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
+                    {
+                        return Some((port, addr));
+                    }
                 }
             }
         }
-    }
-    unsafe {
-        nv_rs_pmgr_power_log(gpu_id, 0, 0xdead, 0, 0);
-    }
-    None
+        unsafe {
+            nv_rs_pmgr_power_log(gpu_id, 0, 0xdead, 0, 0);
+        }
+        None
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> Option<u32> {
-    let r = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 0, 1], |us| unsafe {
-        nv_rs_os_busy_us(us)
+    with_pmgr_i2c_lock(|| {
+        let r = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 0, 1], |us| unsafe {
+            nv_rs_os_busy_us(us)
+        })
+        .ok()?;
+        if (10_000..=350_000).contains(&r.total_mw) {
+            Some(r.total_mw)
+        } else {
+            None
+        }
     })
-    .ok()?;
-    if (10_000..=350_000).contains(&r.total_mw) {
-        Some(r.total_mw)
-    } else {
-        None
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -4404,6 +5962,7 @@ const _: () = assert!(gv100_pmu_tables::REQUEST_MAX <= POWER_REQ_BYTES);
 #[cfg(not(nv_rs_edu_guest))]
 struct PmuVbios {
     image: Storage,
+    captured: usize,
     len: usize,
     bit: u32,
     base: u32,
@@ -4414,14 +5973,11 @@ struct PmuVbios {
 #[cfg(not(nv_rs_edu_guest))]
 impl PmuVbios {
     fn bytes(&self) -> &[u8] {
-        // Exclusively owned and GV100_MAX_BYTES long. Return the full captured PROM
+        // Exclusively owned. Return only the initialized part of the captured PROM
         // (matching `rom_bit::locate(buf, 0)`), not the PDE-truncated `self.len`, so
         // BIT 'P' tokens or tables past the last PDE entry remain readable by `Vbios::new`.
         unsafe {
-            core::slice::from_raw_parts(
-                self.image.pointer.cast::<u8>().as_ptr(),
-                rom::GV100_MAX_BYTES,
-            )
+            core::slice::from_raw_parts(self.image.pointer.cast::<u8>().as_ptr(), self.captured)
         }
     }
 }
@@ -4444,26 +6000,22 @@ fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
     let source =
         rom::PromSelection::select(architecture, implementation, RuntimeVariant::PfMonolithic)
             .map_err(|_| 7u32)?;
-    let image = Storage::zeroed(rom::GV100_MAX_BYTES).ok_or(3u32)?;
-    // Exclusively owned, GV100_MAX_BYTES long and zeroed until `image` drops.
-    let buf = unsafe {
-        core::slice::from_raw_parts_mut(image.pointer.cast::<u8>().as_ptr(), rom::GV100_MAX_BYTES)
+    let image = Storage::zeroed(rom::GV100_VBIOS_CAPACITY).ok_or(3u32)?;
+    // The allocation remains exclusively owned until capture is complete.
+    let storage = unsafe {
+        core::slice::from_raw_parts_mut(
+            image.pointer.cast::<u8>().as_ptr(),
+            rom::GV100_VBIOS_CAPACITY,
+        )
     };
-    source.capture(&mut *io.registers, buf).map_err(|_| 4u32)?;
-    let parsed = rom_descriptors::parse_owned_gv100::<7>(buf);
-    let Ok(list) = &parsed else {
-        return Err(5);
-    };
-    let mut end = 0u32;
-    for entry in list.entries() {
-        end = end.max(entry.relative_offset.saturating_add(entry.bytes));
-    }
-    let (expansion, base) = gr_level::vbios_expansion(
-        list.entries()
-            .iter()
-            .map(|e| (e.relative_offset, e.bytes, e.code_type)),
-    );
-    let len = (end as usize).min(rom::GV100_MAX_BYTES);
+    let (buf, list) = source
+        .capture_gv100_vbios::<7>(&mut *io.registers, storage)
+        .map_err(|error| match error {
+            rom::CaptureError::Read(_) => 4u32,
+            _ => 5u32,
+        })?;
+    let (expansion, base) = (list.expansion, list.base);
+    let len = (list.end as usize).min(buf.len());
     // Stock `_nv000892rm` scans the ENTIRE PROM object for the BIT header, not just the
     // image-list span: on boards whose BIT 'P' v2 token or 'P' data lives past the last
     // PDE entry, an image-list-truncated scan finds nothing (stage=2 on V100-PCIe).
@@ -4486,6 +6038,7 @@ fn pmu_vbios_capture(io: &mut PmuIo<'_, '_>) -> Result<PmuVbios, u32> {
         }
     }
     Ok(PmuVbios {
+        captured: buf.len(),
         image,
         len,
         bit,
@@ -4586,11 +6139,12 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
 /// One live board-power read (mW) for the monitor tick. None until this session's boot
 /// sequence completed.
 ///
-/// A failed read (including a reply timeout, after which the transport refuses every
-/// later command, as the original does: a timed-out request may still act in the
-/// firmware) turns polling off for the rest of the session and is logged once (stage 8:
-/// status, CPUCTL), so the tick never keeps issuing commands to a PMU that stopped
-/// answering. The governor then falls back to its no-sensor behaviour.
+/// A failed read (including a reply timeout) turns polling off for the rest of the
+/// session and is logged once (stage 8: status, CPUCTL), so the tick never keeps
+/// issuing commands to a PMU that stopped answering. The governor then falls back
+/// to its no-sensor behaviour. The transport itself cancels the timed-out sequence
+/// (`_nv028625rm`) and stays usable for later RPCs; a timed-out request may still
+/// act in firmware until its late reply retires the slot.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
@@ -4639,85 +6193,59 @@ fn pmu_validate_groups(vb: &gv100_pmu_tables::Vbios<'_>) -> Result<(), u32> {
 /// for `pmu_power_read`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_built_sequence(
+fn pmu_upload_groups_sequence(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
     vb: &gv100_pmu_tables::Vbios<'_>,
-) -> (u32, u32) {
+) -> Option<(u32, u16, u32)> {
     let log = |stage: u32, a: u32, b: u32, c: u32| unsafe {
         nv_rs_pmu_power_log(gpu_id, stage, a, b, c);
     };
     let Some((mask, count)) = gv100_pmu_tables::pwr_device_status_shape(vb) else {
         log(2, 0xffff, 0, 0);
-        return (0, 0);
+        log(7, 0, 0, 0);
+        return None;
     };
     if let Err(bad_group) = pmu_validate_groups(vb) {
         log(3, bad_group, 4, 0);
-        return (0, 0);
+        log(7, 0, 0, 0);
+        return None;
     }
     log(2, mask, u32::from(count), 0);
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
     let mut k = 0u32;
-    let mut mw = 0u32;
-    while k < sets + 3 {
-        let cmd = if k < sets {
-            if let Err(e) = pmu_write_group(io, vb, k as usize) {
-                log(3, k + 1, e, 0);
-                return (k, 0);
-            }
-            k as usize
-        } else {
-            if pmu_write_copy_out(io, mask, count).is_err() {
-                log(3, k + 1, 0xc0, 0);
-                return (k, 0);
-            }
-            gv100_pmu_tables::COPY_OUT_CMD
-        };
-        let (st, cpuctl) = pmu_send_built(io, cmd);
+    while k < sets {
+        if let Err(e) = pmu_write_group(io, vb, k as usize) {
+            log(3, k + 1, e, 0);
+            log(7, k, 0, 0);
+            return None;
+        }
+        let (st, cpuctl) = pmu_send_built(io, k as usize);
         // Stage 4: (command number attempted, status, CPUCTL).
         log(4, k + 1, st, cpuctl);
         if st != 0 || cpuctl & 0x10 != 0 {
-            // PMU ICD: PC, SP, r14. A halt here is usually the ucode rejecting a group
-            // (it executes `exit` on bad input); the PC locates the check.
             if cpuctl & 0x10 != 0 {
-                let mut icd = |i: u32| {
-                    let _ = io.registers.write32(0x0010_a200, (i << 8) | 8);
-                    io.registers.read32(0x0010_a20c).unwrap_or(0xffff_ffff)
-                };
-                let (pc, sp, r14) = (icd(0x15), icd(0x14), icd(0xe));
-                log(6, pc, sp, r14);
+                pmu_log_halt_icd(io, gpu_id);
             }
-            // Only the commands that completed are counted.
-            return (k, 0);
+            log(7, k, 0, 0);
+            return None;
         }
         k += 1;
-        if k > sets {
-            // Stock reads the record about 1 s after each copy-out.
-            let mut t = 0;
-            while t < 1000 {
-                unsafe { nv_rs_os_busy_us(1_000) };
-                t += 1;
-            }
-            let (p, a) = pmu_status_record(io).unwrap_or((0, 0));
-            mw = p;
-            log(5, k, p, a);
-        }
     }
-    *field!(io, status_shape) = Some((mask, count));
-    (k, mw)
+    Some((mask, count, k))
 }
 
-/// Runs once per GPU after the PMU is up (only with `v100_pmu_power=1`, only on GV100).
+/// Uploads the VFE/PMGR board-object groups before `RM_PMU_UNIT_VOLT` startup (`VFE -> PMGR -> VOLT`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
+fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u32)> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     // Taken here, so the image is freed when this returns.
     let Some(captured) = field!(io, pmu_vbios).take() else {
         // Stage 1, code 8: VBIOS capture was skipped (e.g. PMU already running at init_locked)
         // or failed earlier; PMU power fallback cannot upload VBIOS tables.
         unsafe { nv_rs_pmu_power_log(gpu_id, 1, 8, 0, 0) };
-        return;
+        return None;
     };
     let Some(vb) = gv100_pmu_tables::Vbios::new(
         captured.bytes(),
@@ -4737,13 +6265,60 @@ fn runtime_pmu_power_bringup(io: &mut PmuIo<'_, '_>) {
         let summary = (captured.len as u32).min(0x0fff_ffff)
             | (u32::from(captured.base != 0) << 28);
         unsafe { nv_rs_pmu_power_log(gpu_id, 2, 0xffff, packed, summary) };
-        return;
+        return None;
     };
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
-    let (done, mw) = pmu_built_sequence(io, gpu_id, &vb);
+    let res = pmu_upload_groups_sequence(io, gpu_id, &vb);
     *field!(io, budget) = saved;
-    unsafe { nv_rs_pmu_power_log(gpu_id, 7, done, mw, 0) };
+    res
+}
+
+/// Runs optional PMGR power copy-out polling after `RM_PMU_UNIT_VOLT` startup so a PMGR
+/// copy-out timeout cannot mark the shared FBQ transport failed before VOLT initializes.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, mut k: u32) {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let log = |stage: u32, a: u32, b: u32, c: u32| unsafe {
+        nv_rs_pmu_power_log(gpu_id, stage, a, b, c);
+    };
+    let saved = *field!(io, budget);
+    *field!(io, budget) = None;
+    let target = k.saturating_add(3);
+    let mut mw = 0u32;
+    let mut completed_all = true;
+    while k < target {
+        if pmu_write_copy_out(io, mask, count).is_err() {
+            log(3, k + 1, 0xc0, 0);
+            completed_all = false;
+            break;
+        }
+        let (st, cpuctl) = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
+        log(4, k + 1, st, cpuctl);
+        if st != 0 || cpuctl & 0x10 != 0 {
+            if cpuctl & 0x10 != 0 {
+                pmu_log_halt_icd(io, gpu_id);
+            }
+            completed_all = false;
+            break;
+        }
+        k += 1;
+        // Stock reads the record about 1 s after each copy-out.
+        let mut t = 0;
+        while t < 1000 {
+            unsafe { nv_rs_os_busy_us(1_000) };
+            t += 1;
+        }
+        let (p, a) = pmu_status_record(io).unwrap_or((0, 0));
+        mw = p;
+        log(5, k, p, a);
+    }
+    if completed_all {
+        *field!(io, status_shape) = Some((mask, count));
+    }
+    *field!(io, budget) = saved;
+    log(7, k, mw, 0);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4825,8 +6400,355 @@ fn runtime_pmu_pmgr_poll(io: &mut PmuIo<'_, '_>) -> Option<u32> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn pmu_log_halt_icd(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
+    let mut icd = |i: u32| {
+        let _ = io.registers.write32(0x0010_a200, (i << 8) | 8);
+        io.registers.read32(0x0010_a20c).unwrap_or(0xffff_ffff)
+    };
+    let (pc, sp, r14) = (icd(0x15), icd(0x14), icd(0xe));
+    unsafe { nv_rs_pmu_power_log(gpu_id, 6, pc, sp, r14) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_stage_volt_group(
+    io: &mut PmuIo<'_, '_>,
+    surface_off: u32,
+    region_size: u32,
+    hdr: &[u8],
+    ent: &[u8],
+) -> bool {
+    let Ok(base) = io.surface_at(surface_off, region_size as usize) else {
+        return false;
+    };
+    if io.bar2_bytes(base, region_size as usize, |_| black_box(0)).is_err() {
+        return false;
+    }
+    if io.bar2_bytes(base, hdr.len(), |i| black_box(hdr[i])).is_err() {
+        return false;
+    }
+    if ent.is_empty() {
+        return true;
+    }
+    let Ok(ent_at) = io.surface_at(surface_off + hdr.len() as u32, ent.len()) else {
+        return false;
+    };
+    io.bar2_bytes(ent_at, ent.len(), |i| black_box(ent[i])).is_ok()
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_exec_unit_grp_rpc(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    unit_id: u8,
+    class_id: u8,
+    copy_out: bool,
+    scratch_bytes: usize,
+) -> u32 {
+    let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit_id, class_id, copy_out);
+    let st = match {
+        let transport = field!(io, transport);
+        transport.execute_with_scratch(io, pmu_fbq::Queue::Low, &mut rpc, scratch_bytes)
+    } {
+        Ok(NvStatus::OK) => 0,
+        Ok(st) => (st.0 & 0x7f).max(1),
+        Err(st) => 0x80 | (st.0 & 0x7f),
+    };
+    if st != 0 && io.registers.read32(0x0010_a100).unwrap_or(0) & 0x10 != 0 {
+        pmu_log_halt_icd(io, gpu_id);
+    }
+    st
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_exec_volt_grp_rpc(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    class_id: u8,
+    copy_out: bool,
+    scratch_bytes: usize,
+) -> u32 {
+    pmu_exec_unit_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::UNIT_VOLT,
+        class_id,
+        copy_out,
+        scratch_bytes,
+    )
+}
+
+/// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
+/// (`0x23`, bound to `THERM_DEVICE[0]`) to `RM_PMU_UNIT_THERM` (`0x14`).
+///
+/// Required before `VOLT_LOAD` whenever `PWR_DEVICE_BA14HW` + `PWR_EQUATION_LEAKAGE`
+/// are active (`v100_pmu_power=1`): after `VOLT_SET_VOLTAGE` updates the rail, PMGR
+/// invokes `voltRailGetLeakage` (`0x258bf`) -> `pwrEquationLeakageEvaluate` (`0x19b1a`),
+/// which halts at `0x19b80` if `Therm.thermChannels[thermChannelIdx]` is absent.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
+    let mut td_hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
+    pmu_volt::write_therm_device_grp_hdr(&mut td_hdr, 0x01);
+    let mut td_ent = [0u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES];
+    pmu_volt::write_therm_device_gpu_entry(&mut td_ent);
+    if !pmu_stage_volt_group(
+        io,
+        pmu_volt::SS_OFF_THERM_DEVICE_SET,
+        pmu_volt::SS_SIZE_THERM_DEVICE_SET,
+        &td_hdr,
+        &td_ent,
+    ) {
+        return 0x86;
+    }
+    let td_st = pmu_exec_unit_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::UNIT_THERM,
+        pmu_volt::CLASS_THERM_DEVICE,
+        false,
+        pmu_volt::THERM_DEVICE_ENTRY_BYTES,
+    );
+    if td_st != 0 {
+        return td_st;
+    }
+
+    let mask = (1u32 << pmu_volt::THERM_CHANNEL_SLOTS) - 1;
+    let mut tc_hdr = [0u8; pmu_volt::THERM_CHANNEL_HDR_BYTES];
+    pmu_volt::write_therm_channel_grp_hdr(&mut tc_hdr, mask);
+    if !pmu_stage_volt_group(
+        io,
+        pmu_volt::SS_OFF_THERM_CHANNEL_SET,
+        pmu_volt::SS_SIZE_THERM_CHANNEL_SET,
+        &tc_hdr,
+        &[],
+    ) {
+        return 0x87;
+    }
+    let mut tc_ent = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
+    pmu_volt::write_therm_channel_device_entry(&mut tc_ent, 0);
+    let mut slot = 0usize;
+    while slot < pmu_volt::THERM_CHANNEL_SLOTS {
+        let off = pmu_volt::SS_OFF_THERM_CHANNEL_SET
+            + (pmu_volt::THERM_CHANNEL_HDR_BYTES + slot * pmu_volt::THERM_CHANNEL_ENTRY_BYTES)
+                as u32;
+        let ok = io
+            .surface_at(off, tc_ent.len())
+            .and_then(|at| io.bar2_bytes(at, tc_ent.len(), |i| black_box(tc_ent[i])))
+            .is_ok();
+        if !ok {
+            return 0x87;
+        }
+        slot += 1;
+    }
+    pmu_exec_unit_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::UNIT_THERM,
+        pmu_volt::CLASS_THERM_CHANNEL,
+        false,
+        pmu_volt::THERM_CHANNEL_ENTRY_BYTES,
+    )
+}
+
+/// Queries live `VOLT_RAIL[0]` status via `BOARDOBJ_GRP_CMD` (`bCopyOut = 1`,
+/// `_nv060968rm` `0x9cafa3`, PMU `0x24d8c` -> `0x2499a`) and logs stage 9
+/// `(status, max_limit_uv, cur_uv)` so we verify `[pRail + 0x3c] != 0` before any
+/// `VOLT_SET_VOLTAGE` RPC touches the VRM.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_rail_status(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+) -> (u32, Option<pmu_volt::VoltRailStatus>) {
+    let mut hdr = [0u8; pmu_volt::VOLT_RAIL_STATUS_HDR_BYTES];
+    pmu_volt::write_volt_rail_status_grp_hdr(&mut hdr, 0x01);
+    if !pmu_stage_volt_group(
+        io,
+        pmu_volt::SS_OFF_VOLT_RAIL_GET_STATUS,
+        pmu_volt::SS_SIZE_VOLT_RAIL_GET_STATUS,
+        &hdr,
+        &[],
+    ) {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0x84, 0, 0) };
+        return (0x84, None);
+    }
+    let st = pmu_exec_volt_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::CLASS_VOLT_RAIL,
+        true,
+        pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES,
+    );
+    if st != 0 {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 9, st, 0, 0) };
+        return (st, None);
+    }
+    let mut entry = [0u8; pmu_volt::VOLT_RAIL_STATUS_ENTRY_BYTES];
+    let read_ok = io
+        .surface_at(
+            pmu_volt::SS_OFF_VOLT_RAIL_GET_STATUS + pmu_volt::VOLT_RAIL_STATUS_HDR_BYTES as u32,
+            entry.len(),
+        )
+        .and_then(|at| io.bar2_read_bytes(at, &mut entry))
+        .is_ok();
+    if !read_ok {
+        unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0x85, 0, 0) };
+        return (0x85, None);
+    }
+    let status = pmu_volt::parse_volt_rail_status_entry(&entry);
+    unsafe { nv_rs_pmu_power_log(gpu_id, 9, 0, status.max_limit_uv, status.cur_uv) };
+    (0, Some(status))
+}
+
+/// Queries the live LOGIC rail voltage via `VOLT_RAIL_GET_VOLTAGE` RPC (`unit=0x0e, func=4`)
+/// and returns `Some(uv)` when the reading is within `[500 mV, 1200 mV]`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_get_live_uv(io: &mut PmuIo<'_, '_>) -> Option<u32> {
+    let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+    if {
+        let transport = field!(io, transport);
+        matches!(transport.execute(io, &mut get_rpc), Ok(NvStatus::OK))
+    } {
+        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
+        (500_000..=1_200_000).contains(&uv).then_some(uv)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn vbios_vf_volt_bounds(
+    vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
+) -> (u32, u32) {
+    vbios_vf.map_or(
+        (pmu_volt::MIN_SAFE_VOLT_UV, pmu_volt::MAX_SAFE_VOLT_UV),
+        |vf| (vf.volt_min_uv, vf.volt_max_uv),
+    )
+}
+
+/// Ensures the live LOGIC rail meets the calibrated voltage required for `target_ndiv`,
+/// stepping up via PMU VOLT when needed and updating `pending_pmu_volt` + `live_volt_uv`.
+/// Returns `false` if the VBIOS ceiling cannot authorize `target_ndiv` or the rail step
+/// cannot be confirmed. Packs `(vbios_vmin, vbios_vmax)` and `(override_uv, target_ndiv)` into
+/// two `u64` registers so the call fits in 6 integer registers with zero stack pushes.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_ensure_for_ndiv(
+    regs: &mut LockedGpuRegisters,
+    parts_ptr: *mut Parts<'_>,
+    vbios_bounds_packed: u64,
+    override_and_ndiv: u64,
+    pending_pmu_volt: &mut Option<crate::gpu::PendingPmuVoltRestore>,
+    live_volt_uv: &mut Option<u32>,
+) -> bool {
+    let vbios_vmin = (vbios_bounds_packed >> 32) as u32;
+    let vbios_vmax = vbios_bounds_packed as u32;
+    let override_uv = (override_and_ndiv >> 32) as u32;
+    let target_ndiv = override_and_ndiv as u16;
+    let base_floor = pending_pmu_volt
+        .map_or(vbios_vmin, |p| p.target_uv.max(vbios_vmin))
+        .min(vbios_vmax);
+    let dst_v = if override_uv != 0 {
+        pmu_volt::clamp_safe_volt_uv(override_uv)
+    } else {
+        let Some(v) = pmu_volt::required_volt_uv_for_ndiv(target_ndiv, base_floor, vbios_vmax)
+        else {
+            return false;
+        };
+        v
+    };
+    if live_volt_uv.is_none_or(|cur_v| dst_v > cur_v) {
+        let mut pio = PmuIo {
+            registers: &mut *regs,
+            parts: unsafe { &mut *parts_ptr },
+        };
+        *live_volt_uv = runtime_pmu_volt_step_live(&mut pio, *live_volt_uv, dst_v);
+        if let (Some(new_v), Some(pv)) = (*live_volt_uv, pending_pmu_volt.as_mut()) {
+            pv.cur_uv = pv.cur_uv.max(new_v);
+            regs.retain_gv100_pmu_volt(*pv);
+        }
+    }
+    live_volt_uv.is_some_and(|v| v >= dst_v)
+}
+/// Steps the live LOGIC rail voltage toward `target_uv` in `<= 25 mV` increments.
+///
+/// If `cur_uv` is `None` (from an earlier ambiguous reply), reconciles the actual rail first
+/// via `VOLT_RAIL_GET_VOLTAGE`. If any `VOLT_SET_VOLTAGE` reply fails/is ambiguous, reconciles
+/// the live rail via `VOLT_RAIL_GET_VOLTAGE` and returns `None` if reconciliation fails so
+/// callers never authorize an upward clock step against a stale higher voltage estimate.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_step_live(
+    io: &mut PmuIo<'_, '_>,
+    cur_uv: Option<u32>,
+    target_uv: u32,
+) -> Option<u32> {
+    let clamped = pmu_volt::clamp_safe_volt_uv(target_uv);
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let mut cur_uv = match cur_uv {
+        Some(v) => v,
+        None => match runtime_pmu_volt_get_live_uv(io) {
+            Some(v) => v,
+            None => {
+                *field!(io, budget) = saved_budget;
+                return None;
+            }
+        },
+    };
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
+    let Some(max_limit_uv) = rail_status.map(|s| s.max_limit_uv) else {
+        *field!(io, budget) = saved_budget;
+        return Some(cur_uv);
+    };
+    let mut steps = 0u32;
+    let mut result = Some(cur_uv);
+    while cur_uv != clamped && steps < 16 {
+        // Validate the exact RPC-encoded voltage (after clamp_safe_volt_uv) against both the
+        // 25 mV per-step bound and the live rail ceiling in both upward and downward directions,
+        // matching teardown rollback so an out-of-range reading can never issue a > 25 mV jump.
+        let encoded_uv = pmu_volt::clamp_safe_volt_uv(pmu_volt::next_volt_step_uv(cur_uv, clamped));
+        if encoded_uv == cur_uv
+            || encoded_uv.abs_diff(cur_uv) > pmu_volt::MAX_VOLT_STEP_UV
+            || !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv)
+        {
+            break;
+        }
+        let rpc = field!(io, volt_rpc_buf);
+        pmu_volt::init_volt_set_voltage_rpc(
+            rpc,
+            pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+            0,
+            encoded_uv,
+        );
+        let ok = {
+            let transport = field!(io, transport);
+            matches!(transport.execute(io, rpc), Ok(NvStatus::OK))
+        };
+        if !ok {
+            // Reconcile the live rail after an ambiguous SET reply so a downward SET that
+            // executed without a reply cannot leave a stale higher voltage estimate.
+            result = runtime_pmu_volt_get_live_uv(io);
+            break;
+        }
+        cur_uv = encoded_uv;
+        result = Some(cur_uv);
+        unsafe { nv_rs_os_busy_us(2_000) };
+        steps += 1;
+    }
+    *field!(io, budget) = saved_budget;
+    result
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> (u32, u32) {
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let pwm0 = io.registers.read32(0x0002_0340).unwrap_or(u32::MAX);
     let pwm1 = io.registers.read32(0x0002_0344).unwrap_or(u32::MAX);
     let Some(measured_uv) = nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(pwm0, pwm1) else {
@@ -4838,40 +6760,34 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         None => measured_uv,
     };
 
+    // Upload THERM_DEVICE[0] (GPU TSENSE) + THERM_CHANNEL[0..16] before VOLT_LOAD so
+    // PMGR's BA14HW / PWR_EQUATION_LEAKAGE evaluator (`0x19b72`) never halts after a
+    // live voltage change.
+    let therm_st = runtime_pmu_therm_load(io, gpu_id);
+    if therm_st != 0 {
+        return (therm_st, 0x0800_0000 | (therm_st & 0xff));
+    }
+
     let mut dev_hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
     pmu_volt::write_volt_device_grp_hdr(&mut dev_hdr, 0x01);
     let mut dev_ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
     pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, raw_period, 300_000, 1_000_000);
-    // Abort before submitting any BOARDOBJGRP RPC if BAR2 staging fails so the PMU
-    // never ingests a partial or stale super-surface payload.
-    if io
-        .surface_at(pmu_volt::SS_OFF_VOLT_DEVICE_SET, dev_hdr.len())
-        .and_then(|at| io.bar2_bytes(at, dev_hdr.len(), |i| black_box(dev_hdr[i])))
-        .is_err()
-        || io
-            .surface_at(
-                pmu_volt::SS_OFF_VOLT_DEVICE_SET + pmu_volt::VOLT_DEVICE_HDR_BYTES as u32,
-                dev_ent.len(),
-            )
-            .and_then(|at| io.bar2_bytes(at, dev_ent.len(), |i| black_box(dev_ent[i])))
-            .is_err()
-    {
+    if !pmu_stage_volt_group(
+        io,
+        pmu_volt::SS_OFF_VOLT_DEVICE_SET,
+        pmu_volt::SS_SIZE_VOLT_DEVICE_SET,
+        &dev_hdr,
+        &dev_ent,
+    ) {
         return (0x81, 0x81);
     }
-    let mut dev_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_DEVICE);
-    let dev_st = match {
-        let transport = field!(io, transport);
-        transport.execute_with_scratch(
-            io,
-            pmu_fbq::Queue::Low,
-            &mut dev_rpc,
-            pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
-        )
-    } {
-        Ok(NvStatus::OK) => 0,
-        Ok(st) => (st.0 & 0x7f).max(1),
-        Err(st) => 0x80 | (st.0 & 0x7f),
-    };
+    let dev_st = pmu_exec_volt_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::CLASS_VOLT_DEVICE,
+        false,
+        pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
+    );
     if dev_st != 0 {
         return (dev_st, dev_st & 0xff);
     }
@@ -4880,70 +6796,61 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     pmu_volt::write_volt_rail_grp_hdr(&mut rail_hdr, 0x01, 0x01);
     let mut rail_ent = [0u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES];
     pmu_volt::write_volt_rail_logic_entry(&mut rail_ent, hw_boot_uv);
-    if io
-        .surface_at(pmu_volt::SS_OFF_VOLT_RAIL_SET, rail_hdr.len())
-        .and_then(|at| io.bar2_bytes(at, rail_hdr.len(), |i| black_box(rail_hdr[i])))
-        .is_err()
-        || io
-            .surface_at(
-                pmu_volt::SS_OFF_VOLT_RAIL_SET + pmu_volt::VOLT_RAIL_HDR_BYTES as u32,
-                rail_ent.len(),
-            )
-            .and_then(|at| io.bar2_bytes(at, rail_ent.len(), |i| black_box(rail_ent[i])))
-            .is_err()
-    {
+    if !pmu_stage_volt_group(
+        io,
+        pmu_volt::SS_OFF_VOLT_RAIL_SET,
+        pmu_volt::SS_SIZE_VOLT_RAIL_SET,
+        &rail_hdr,
+        &rail_ent,
+    ) {
         return (0x82, 0x82 << 8);
     }
-    let mut rail_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_RAIL);
-    let rail_st = match {
-        let transport = field!(io, transport);
-        transport.execute_with_scratch(
-            io,
-            pmu_fbq::Queue::Low,
-            &mut rail_rpc,
-            pmu_volt::VOLT_RAIL_ENTRY_BYTES,
-        )
-    } {
-        Ok(NvStatus::OK) => 0,
-        Ok(st) => (st.0 & 0x7f).max(1),
-        Err(st) => 0x80 | (st.0 & 0x7f),
-    };
+    let rail_st = pmu_exec_volt_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::CLASS_VOLT_RAIL,
+        false,
+        pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+    );
     if rail_st != 0 {
         return (rail_st, (rail_st & 0xff) << 8);
+    }
+    // Second `CLASS_VOLT_RAIL` SET updates rail 0 in-place with `objSlots == 1 != 0`,
+    // causing PMU `voltRailBoardObjGrpSet` (`0x25d43..0x25d47`) to invoke
+    // `voltRailsDynamicUpdate(bVfeEvaluate = 0)` (`0x24cb5` -> `0x2461d`) and populate
+    // `[pRail + 0x3c]` (`voltMaxLimituV = 0xffff_ffff`), avoiding the 0 uV clamp in
+    // `voltPolicySetVoltage_SINGLE_RAIL` (`0x254fe` -> `0x2550b`).
+    let rail_upd_st = pmu_exec_volt_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::CLASS_VOLT_RAIL,
+        false,
+        pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+    );
+    if rail_upd_st != 0 {
+        return (rail_upd_st, 0x0400_0000 | ((rail_upd_st & 0xff) << 8));
     }
 
     let mut pol_hdr = [0u8; pmu_volt::VOLT_POLICY_HDR_BYTES];
     pmu_volt::write_volt_policy_grp_hdr(&mut pol_hdr, 0x01, 0x00);
     let mut pol_ent = [0u8; pmu_volt::VOLT_POLICY_ENTRY_BYTES];
     pmu_volt::write_volt_policy_single_rail_entry(&mut pol_ent, 0x00);
-    if io
-        .surface_at(pmu_volt::SS_OFF_VOLT_POLICY_SET, pol_hdr.len())
-        .and_then(|at| io.bar2_bytes(at, pol_hdr.len(), |i| black_box(pol_hdr[i])))
-        .is_err()
-        || io
-            .surface_at(
-                pmu_volt::SS_OFF_VOLT_POLICY_SET + pmu_volt::VOLT_POLICY_HDR_BYTES as u32,
-                pol_ent.len(),
-            )
-            .and_then(|at| io.bar2_bytes(at, pol_ent.len(), |i| black_box(pol_ent[i])))
-            .is_err()
-    {
+    if !pmu_stage_volt_group(
+        io,
+        pmu_volt::SS_OFF_VOLT_POLICY_SET,
+        pmu_volt::SS_SIZE_VOLT_POLICY_SET,
+        &pol_hdr,
+        &pol_ent,
+    ) {
         return (0x83, 0x83 << 16);
     }
-    let mut pol_rpc = pmu_volt::build_volt_boardobjgrp_set_rpc(pmu_volt::CLASS_VOLT_POLICY);
-    let pol_st = match {
-        let transport = field!(io, transport);
-        transport.execute_with_scratch(
-            io,
-            pmu_fbq::Queue::Low,
-            &mut pol_rpc,
-            pmu_volt::VOLT_POLICY_ENTRY_BYTES,
-        )
-    } {
-        Ok(NvStatus::OK) => 0,
-        Ok(st) => (st.0 & 0x7f).max(1),
-        Err(st) => 0x80 | (st.0 & 0x7f),
-    };
+    let pol_st = pmu_exec_volt_grp_rpc(
+        io,
+        gpu_id,
+        pmu_volt::CLASS_VOLT_POLICY,
+        false,
+        pmu_volt::VOLT_POLICY_ENTRY_BYTES,
+    );
     if pol_st != 0 {
         return (pol_st, (pol_st & 0xff) << 16);
     }
@@ -4957,6 +6864,9 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         Ok(st) => (st.0 & 0x7f).max(1),
         Err(st) => 0x80 | (st.0 & 0x7f),
     };
+    if load_st != 0 && io.registers.read32(0x0010_a100).unwrap_or(0) & 0x10 != 0 {
+        pmu_log_halt_icd(io, gpu_id);
+    }
     (load_st, load_st)
 }
 
@@ -4970,7 +6880,7 @@ fn runtime_pmu_volt_init_and_scale(
     let pwm_before_res = io.registers.read32(0x0002_0344);
     let pwm_before = pwm_before_res.unwrap_or(0);
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
-    if target_uv <= pmu_volt::BOOT_VOLT_UV {
+    if target_uv <= pmu_volt::MIN_SAFE_VOLT_UV {
         return pmu_volt::PmuVoltInitResult {
             raised: false,
             volt_ambig_or_changed: false,
@@ -5028,40 +6938,59 @@ fn runtime_pmu_volt_init_and_scale(
     let mut set_submitted = false;
     let mut set_st = 0xffffu32;
     if volt_loaded && measured_boot_uv.is_some() && target_uv > boot_uv {
-        let mut steps = 0u32;
-        while cur_uv < target_uv && steps < 16 {
-            let next_uv = pmu_volt::next_volt_step_uv(cur_uv, target_uv);
-            if next_uv <= cur_uv {
-                break;
-            }
-            let rpc = field!(io, volt_rpc_buf);
-            pmu_volt::init_volt_set_voltage_rpc(
-                rpc,
-                pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
-                0,
-                next_uv,
-            );
-            let (exec_res, published) = {
-                let transport = field!(io, transport);
-                let res = transport.execute(io, rpc);
-                (res, transport.last_execute_published())
+        // Mandatory pre-SET gate: read live `VOLT_RAIL[0]` status from the PMU and
+        // confirm `[pRail + 0x3c]` (`max_limit_uv`) allows `target_uv` before sending
+        // any `VOLT_SET_VOLTAGE` RPC.
+        let (rail_status_st, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
+        let rail_limit_ok = matches!(
+            rail_status,
+            Some(s) if pmu_volt::volt_rail_max_limit_allows(s.max_limit_uv, target_uv)
+        );
+        if !rail_limit_ok {
+            set_st = if rail_status_st != 0 {
+                0xee00 | (rail_status_st & 0xff)
+            } else {
+                0xeeff
             };
-            if published {
-                set_submitted = true;
-                last_submitted_uv = next_uv;
+        } else {
+            let mut steps = 0u32;
+            while cur_uv < target_uv && steps < 16 {
+                let next_uv = pmu_volt::next_volt_step_uv(cur_uv, target_uv);
+                if next_uv <= cur_uv {
+                    break;
+                }
+                let rpc = field!(io, volt_rpc_buf);
+                pmu_volt::init_volt_set_voltage_rpc(
+                    rpc,
+                    pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+                    0,
+                    next_uv,
+                );
+                let (exec_res, published) = {
+                    let transport = field!(io, transport);
+                    let res = transport.execute(io, rpc);
+                    (res, transport.last_execute_published())
+                };
+                if published {
+                    set_submitted = true;
+                    last_submitted_uv = next_uv;
+                }
+                set_st = match exec_res {
+                    Ok(st) => st.0,
+                    Err(st) => st.0,
+                };
+                if set_st != 0 {
+                    if io.registers.read32(0x0010_a100).unwrap_or(0) & 0x10 != 0 {
+                        pmu_log_halt_icd(io, gpu_id);
+                    }
+                    break;
+                }
+                cur_uv = next_uv;
+                unsafe {
+                    nv_rs_os_busy_us(2_000);
+                }
+                steps += 1;
             }
-            set_st = match exec_res {
-                Ok(st) => st.0,
-                Err(st) => st.0,
-            };
-            if set_st != 0 {
-                break;
-            }
-            cur_uv = next_uv;
-            unsafe {
-                nv_rs_os_busy_us(2_000);
-            }
-            steps += 1;
         }
     }
 
@@ -5119,33 +7048,38 @@ fn runtime_pmu_volt_restore_to(
     }
     // Always start the downward ramp from a verified live PMU rail reading rather than a
     // stale retained estimate; if unavailable, keep rollback pending and issue no SETs.
-    let mut get_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-    let live_uv = if {
-        let transport = field!(io, transport);
-        matches!(transport.execute(io, &mut get_rpc), Ok(NvStatus::OK))
-    } {
-        let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&get_rpc);
-        (500_000..=1_200_000).contains(&uv).then_some(uv)
-    } else {
-        None
-    };
+    let live_uv = runtime_pmu_volt_get_live_uv(io);
     let Some(mut cur_uv) = live_uv else {
         *field!(io, budget) = saved_budget;
         return Err(pending_cur_uv);
     };
     let mut steps = 0u32;
     let mut step_ok = true;
-    // Skip SETs when the live reading is already within one 6,250 uV PWM quantum of
-    // `target_uv`; once outside the upper band, step all the way down to `target_uv`.
-    if cur_uv > target_uv.saturating_add(6_250) {
-        while cur_uv > target_uv && steps < 32 {
-            // Validate the step limit against the voltage actually encoded by
-            // `init_volt_set_voltage_rpc` (after `clamp_safe_volt_uv`) so an out-of-range
-            // GET reading (e.g. > 1,075 mV) never causes a > 25 mV voltage drop.
-            let Some(encoded_uv) = pmu_volt::next_safe_rollback_step_uv(cur_uv, target_uv) else {
+    // Skip SETs only when the live reading is already strictly within one 6,250 uV PWM
+    // quantum of `target_uv` (so `725_000 -> 718_750`, a full 1-tick difference, still steps
+    // all the way back to the exact boot PWM duty); otherwise verify `max_limit_uv` via
+    // `GET_STATUS` and step safely in `<= 25 mV` increments in EITHER direction.
+    if cur_uv.abs_diff(target_uv) >= pmu_volt::VOLT_STEP_UV {
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
+        let max_limit_uv = match rail_status {
+            Some(s) => s.max_limit_uv,
+            None => {
+                step_ok = false;
+                0
+            }
+        };
+        while step_ok && cur_uv.abs_diff(target_uv) >= pmu_volt::VOLT_STEP_UV && steps < 32 {
+            // Validate the step limit and rail ceiling against the voltage actually encoded by
+            // `init_volt_set_voltage_rpc` (after `clamp_safe_volt_uv`) in either direction.
+            let Some(encoded_uv) = pmu_volt::next_safe_restore_step_uv(cur_uv, target_uv) else {
                 step_ok = false;
                 break;
             };
+            if !pmu_volt::volt_rail_max_limit_allows(max_limit_uv, encoded_uv) {
+                step_ok = false;
+                break;
+            }
             let rpc = field!(io, volt_rpc_buf);
             pmu_volt::init_volt_set_voltage_rpc(
                 rpc,
@@ -5168,25 +7102,16 @@ fn runtime_pmu_volt_restore_to(
             steps += 1;
         }
     }
-    // Require the verified final rail reading to be within one 6,250 uV PWM quantum of
-    // `target_uv` in BOTH directions; never raise the rail automatically during rollback.
-    let verified = if step_ok && cur_uv <= target_uv.saturating_add(6_250) {
+    // Require the verified final rail reading to land on the exact PWM quantum
+    // (`< VOLT_STEP_UV` from `target_uv`) so `restore_gv100_p0` confirms the exact boot duty.
+    let verified = if step_ok && cur_uv.abs_diff(target_uv) < pmu_volt::VOLT_STEP_UV {
         let final_uv = if steps > 0 {
-            let mut verify_rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
-            if {
-                let transport = field!(io, transport);
-                matches!(transport.execute(io, &mut verify_rpc), Ok(NvStatus::OK))
-            } {
-                let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&verify_rpc);
-                (500_000..=1_200_000).contains(&uv).then_some(uv)
-            } else {
-                None
-            }
+            runtime_pmu_volt_get_live_uv(io)
         } else {
             Some(cur_uv)
         };
         match final_uv {
-            Some(uv) if uv.abs_diff(target_uv) <= 6_250 => Ok(()),
+            Some(uv) if uv.abs_diff(target_uv) < pmu_volt::VOLT_STEP_UV => Ok(()),
             Some(uv) => Err(uv),
             None => Err(pending_cur_uv),
         }

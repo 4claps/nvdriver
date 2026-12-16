@@ -1,7 +1,79 @@
 {
+ "control:0x2b5b80:0xa06c0107": {
+  "evidence": "73a14759ece1d2e4",
+  "note": "SET_INTERLEAVE_LEVEL dropped RS_ACCESS_NICE (acc=2) and 0x20 from the export table (0x10028 -> 0x10008); access control moved to kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449), allowing unprivileged LOW/MEDIUM while still requiring CAP_SYS_NICE or global HIGH policy for HIGH. Added interleave_table_requires_nice + interleave_level_permitted in gpu_nice.rs, wired into gsp_route.rs, rmapi_node.rs, and gsp_bringup.rs, and verified across 580/615/620/621 tables."
+ },
+ "control:0x4b01b3:0x20800102": {
+  "evidence": "61c37946546ec384",
+  "note": "GPU_GET_INFO_V2 grew 580 -> 588 B (NV2080_CTRL_GPU_INFO_MAX_LIST_SIZE 72 -> 73), adding index 0x48 GPU_CXL_DEVICE (ctrl2080gpu.h:128, subdevice_ctrl_gpu_kernel.c:494-500: osGpuIsCxlDevice -> NO = 0 on PCIe GPUs). Profile tables/layout size v1->v2 translation and validation to 588 B / 73 entries; added GPU_INFO_INDEX_GPU_CXL_DEVICE -> Some(0) in cpu_rm_info.rs and 0x48 -> 0 in rmapi/gpu.rs, with unit tests."
+ },
+ "control:0x4b01b3:0x2080012f": {
+  "evidence": "729c8adeda62c77f",
+  "note": "GPU_QUERY_ECC_STATUS grew 1664 -> 1824 B (NV2080_CTRL_GPU_ECC_UNIT_COUNT 41 -> 45, ctrl2080gpu.h). ROUTE_TO_PHYSICAL is set; profile table validates 1824 B and forwards directly to GSP-RM 620+, while abi::native_body_applies(Abi::Gmc, 0x2080_012f, 1824) is false so the 580 1464 B fallback never runs. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x20801112": {
+  "evidence": "d900b8e376435214",
+  "note": "FIFO_GET_DEVICE_INFO_TABLE grew 3340 -> 3468 B (entry 104 -> 108 B, engineData 17 -> 18). ga10x.rs already sizes the RPC and entry stride from rm_layout::device_info_table_bytes() (3468) and device_info_entry_bytes() (108), and RM_ENGINE_TYPE/RUNLIST field offsets are unchanged; native_body_applies is false. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x20801303": {
+  "evidence": "76df97d3041b8f11",
+  "note": "FB_GET_INFO_V2 added RMCTRL_FLAGS_CACHEABLE_BY_INPUT (0x20000: flags 0x10118 -> 0x30118, size 1028 B unchanged) for per-index caching of TOTAL_RAM_SIZE in stock rmapi_cache.c:722-731. gsp_route::validate ignores 0x20000, and nvdriver's ControlCache only hits by-input on CMD_BYTE_TABLE so 0x2080_1303 safely misses cache and always reaches live GSP/host handling (never returning stale HEAP_FREE). Verified in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x20803001": {
+  "evidence": "da7a9a3bab9fb673",
+  "note": "NVLINK_GET_NVLINK_CAPS grew 48 -> 64 B (NV2080_CTRL_NVLINK_MAX_MASK_SIZE 1 -> 2, two NV2080_CTRL_NVLINK_LINK_MASK fields grew 16 -> 24 B each). Profile table validates 64 B and forwards to GSP-RM 620+; abi::native_body_applies(Abi::Gmc, 0x2080_3001, 64) is false so the 580 48 B handler never runs. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x20803002": {
+  "evidence": "9ffc787a39d7e12f",
+  "note": "NVLINK_GET_NVLINK_STATUS grew 13864 -> 27704 B (NV2080_CTRL_NVLINK_MAX_ARR_SIZE doubled to 128). Profile table validates 27704 B and forwards to GSP-RM 620+ (stock 620 returns NV_OK in captures/golden/controls.tsv); abi::native_body_applies(Abi::Gmc, 0x2080_3002, 27704) is false so the 580 13344 B handler never runs. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x2080300c": {
+  "evidence": "666d21c84d3babb6",
+  "note": "NVLINK_SETUP_EOM added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x40 -> 0x1000040); access_right (0) and size (8 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves kernel-only privilege enforcement. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x2080300e": {
+  "evidence": "c953155ca7fa1f29",
+  "note": "NVLINK_READ_TP_COUNTERS added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x48 -> 0x1000048); access_right (0) and size (8 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves non-privileged forwarding. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x20803023": {
+  "evidence": "cccef162a71297bf",
+  "note": "NVLINK_GET_ERR_INFO added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x40 -> 0x1000040); access_right (0) and size (8 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves kernel-only privilege enforcement. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x2080303a": {
+  "evidence": "43eef299e6e48a39",
+  "note": "NVLINK_GET_LPWR_CAPS added informational category flag RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x40 -> 0x1000040); access_right (0) and size (0 B) unchanged. gsp_route::validate ignores 0x1000000 and preserves kernel-only privilege enforcement. Covered in abi_tests.rs."
+ },
+ "control:0x4b01b3:0x20803083": {
+  "evidence": "42246ddac221cbdd",
+  "note": "NVLINK_GET_PLATFORM_INFO added RMCTRL_FLAGS_NVLINK (0x1000000: flags 0x48 -> 0x1000048) and grew 39 -> 40 B (trailing NvU8 flags). Under Abi::Gmc, profile table validates 40 B (ROUTE_TO_PHYSICAL) and forwards directly to GSP-RM 620+, while abi::native_body_applies(Abi::Gmc, 0x2080_3083, 40) is false so the 580 39 B body never runs. Covered in abi_tests.rs."
+ },
+ "control:0x5d8d70:0xa06f0109": {
+  "evidence": "9e55272fd7bb7b81",
+  "note": "CHANNEL_SET_INTERLEAVE_LEVEL dropped RS_ACCESS_NICE (acc=2) and 0x20 from the export table (0x10028 -> 0x10008); access control moved to kfifoValidateInterleaveLevelAccess_IMPL (kernel_fifo.c:4408-4449), allowing unprivileged LOW/MEDIUM while still requiring CAP_SYS_NICE or global HIGH policy for HIGH. Added interleave_table_requires_nice + interleave_level_permitted in gpu_nice.rs, wired into gsp_route.rs, rmapi_node.rs, and gsp_bringup.rs, and verified across 580/615/620/621 tables."
+ },
+ "function:embeddedParamCopyIn": {
+  "evidence": "613819df306d95fe",
+  "note": "embedded_param_copy.c (620.73.04/620.85.02 identical body_sha256): diff added PRIVILEGED_SIZE_LIMIT on 0x0000_0602 / 0x2080_2402 and added 0xa083_0103 (VIRTUAL_DISPLAY_GET_DEFAULT_EDID) and 0x2080_01f2 (GSP_CRYPTO_CONTROL). All four are already in NVP64_CONTROLS_620 (gsp_pointer_controls.rs:50,68,74,88); verified with tools/check_pointer_controls.py against ogkm-620.73.04 (53 NvP64 + 13 pointer controls: ok)."
+ },
  "function:gmcapiDispatch": {
   "evidence": "d158600f7155a136",
   "note": "gmcapi_impl.c:47-147 (620.73.04/620.85.02 identical body_sha256): gmcapiDispatch now passes GMCAPI_CONTEXT directly to gpuSendGmcRpc (which also enforces maxOutParamSize <= largeRpcSize - sizeof(GMCAPI_HEADER) and returns pRpcHdr->response.status). Ported max_response_size check to stage_gmc_request and added check_gmc_request in gsp_gmc.rs; gsp_gmc_tests replays every profile's full vectors/gmcapi.rs (Event, Request, Drain)."
+ },
+ "function:nvGpuOpsRetainChannel": {
+  "evidence": "4185a9dc1a0b6879",
+  "note": "nv_gpu_ops.c (620.73.04/620.85.02 identical body_sha256): diff switched to dual-client lock, populated Hopper-only pWorkSubmissionToken (NULL on Ada/Blackwell+), and replaced pRunlistPRIBaseRegister with workSubmissionOffset. Cited only in rmapi/channel.rs:4688 (channel_info for nvdriver's in-tree UVM, which does not export the external 620 KAPI struct); no behavioral gap on Ada/Volta."
+ },
+ "function:nvUvmInterfaceSessionCreate": {
+  "evidence": "e0ab6b58d1672f75",
+  "note": "nv_uvm_interface.c (620.73.04/620.85.02 identical body_sha256): diff added READ_ONCE and nonAtsDevicePresent/cdmmEnabled/tdispEnabled fields to 620 UvmPlatformInfo. Cited in uvm/interface_dispatch.rs:511 for the 580 uvm_bridge ABI (size_of::<UvmPlatformInfo>() == 2 asserted in interface_abi.rs:250 and checked by check_uvm_symbol_conformance.py); nvdriver implements /dev/nvidia-uvm in-tree and does not link external 620 nvidia-uvm.ko."
+ },
+ "function:rpcRmApiControl_GSP": {
+  "evidence": "0573e784e00b6d0f",
+  "note": "rpc.c (620.73.04/620.85.02 identical body_sha256): diff is C-side cleanup only (pCallContext = NULL, bFreeSerializeStructures, NV_ASSERT_OR_ELSE goto done, late rpc_params assignment after rpcWriteCommonHeader). Zero wire-format, FINN serialization, or routing change."
+ },
+ "function:translateAllocFlagsToVASpaceFlags": {
+  "evidence": "86bd390ff013ca0d",
+  "note": "vaspace_api.c:545-638 (620.73.04/620.85.02 identical body_sha256): 620 deleted NV_VASPACE_ALLOCATION_FLAGS_IS_MIRRORED (0x20) and IS_FLA and removed the IS_EXTERNALLY_OWNED && SET_MIRRORED rejection; non-test ATS checks remain unchanged. Gated FLAG_MIRRORED checks in rmapi/vaspace.rs on active profile major < 620 (mirrored_flag_supported) with unit tests across 580/615/620/621."
  },
  "gmcapi:0x30002": {
   "evidence": "65d539dd7ac937a4",

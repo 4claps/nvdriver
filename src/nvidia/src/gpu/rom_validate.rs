@@ -31,6 +31,10 @@ pub(super) fn word(data: &[u8], offset: u32) -> Result<u16, SafetyError> {
 pub(super) fn dword(data: &[u8], offset: u32) -> Result<u32, SafetyError> {
     Ok(u32::from_le_bytes(read(data, offset)?))
 }
+/// An expansion-image signature stock accepts: `55 AA`, `56 4E`, `77 BB`.
+pub(super) fn is_image_signature(word: u32) -> bool {
+    [0xaa55, 0x4e56, 0xbb77].contains(&word)
+}
 fn put(record: &mut [u8; 0x58], offset: usize, value: u32) {
     record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -96,7 +100,7 @@ pub fn validate(
     loop {
         result.consumed = offset;
         let signature = word(data, offset)?;
-        if ![0xaa55, 0x4e56, 0xbb77].contains(&signature) {
+        if !is_image_signature(signature.into()) {
             result.diagnostics[0] = 0x24;
             put(&mut result.diagnostics, 0x50, u32::from(signature));
             break;

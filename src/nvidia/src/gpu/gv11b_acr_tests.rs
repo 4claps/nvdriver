@@ -75,6 +75,10 @@ struct Mock {
     fail_read_on: Option<(u32, NvStatus)>,
     fail_engine_readback: bool,
     drop_engine_reset_bit: bool,
+    engine_readback_override: Option<u32>,
+    cpuctl_after_start_override: Option<u32>,
+    pmu_engine_fault_at: Option<(usize, u32)>,
+    mailbox1_after_start_override: Option<u32>,
 }
 
 impl Mock {
@@ -110,6 +114,14 @@ impl RegisterIo for Mock {
                 return Err(st);
             }
         }
+        if offset == PMU_ENGINE {
+            let idx = self.reads.iter().filter(|&&r| r == PMU_ENGINE).count() - 1;
+            if let Some((fault_idx, val)) = self.pmu_engine_fault_at {
+                if idx == fault_idx {
+                    return Ok(val);
+                }
+            }
+        }
         let stored = self.regs.get(&offset).copied().unwrap_or(0);
         if offset == PMU_ENGINE
             && stored & ENGINE_RESET != 0
@@ -121,11 +133,32 @@ impl RegisterIo for Mock {
             if self.drop_engine_reset_bit {
                 return Ok(stored & !ENGINE_RESET);
             }
+            if let Some(val) = self.engine_readback_override {
+                return Ok(val);
+            }
         }
         Ok(match offset {
             PMU_DMACTL if self.scrub_stuck => DMACTL_SCRUBBING,
+            PMU_CPUCTL
+                if self.cpuctl_after_start_override.is_some()
+                    && self
+                        .writes
+                        .iter()
+                        .any(|&(r, v)| r == PMU_CPUCTL && (v & CPUCTL_STARTCPU) != 0) =>
+            {
+                self.cpuctl_after_start_override.unwrap()
+            }
             PMU_CPUCTL if self.halt => CPUCTL_HALTED,
             PMU_MAILBOX0 => self.mailbox0_after,
+            PMU_MAILBOX1
+                if self.mailbox1_after_start_override.is_some()
+                    && self
+                        .writes
+                        .iter()
+                        .any(|&(r, v)| r == PMU_CPUCTL && (v & CPUCTL_STARTCPU) != 0) =>
+            {
+                self.mailbox1_after_start_override.unwrap()
+            }
             PMU_BAR0_ERROR_STATUS => self.bar0_error,
             FB_MMU_WPR_INFO => {
                 if self.wpr_stale_reads > 0 {
@@ -174,6 +207,18 @@ fn gv11b_security_state_selects_image() {
     let s = read_security_state(&mut m).unwrap();
     assert!(!s.needs_acr());
     assert_eq!(s.image(), AcrImage::Prod);
+
+    for bad in [u32::MAX, 0xbad0_0000, 0xbadf_0001] {
+        for reg in [
+            FUSE_OPT_PRIV_SEC_EN,
+            FUSE_OPT_SEC_DEBUG_EN,
+            PWR_PMU_SCPCTL_STAT,
+        ] {
+            let mut m = Mock::default();
+            m.regs.insert(reg, bad);
+            assert_eq!(read_security_state(&mut m), Err(Error::Io(GENERIC)));
+        }
+    }
 }
 
 fn wpr_mock(lo: u32, hi: u32) -> Mock {
@@ -217,6 +262,11 @@ fn gv11b_wpr1_bounds_decode_and_validate() {
 
     let mut m = wpr_mock(0x0100_0002, 0xffff_ff03);
     assert_eq!(read_wpr1_bounds(&mut m), Err(Error::DmaOutOfRange));
+
+    let mut m = wpr_mock(0x00c9_8002, 0xbad0_0003);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::Io(GENERIC)));
+    let mut m = wpr_mock(0xffff_ffff, 0x0203_fe03);
+    assert_eq!(read_wpr1_bounds(&mut m), Err(Error::Io(GENERIC)));
 }
 
 #[test]
@@ -838,6 +888,25 @@ fn gv11b_run_pmu_hs_acr_failures() {
         ))
     );
 
+    // PRI error readbacks must be rejected even when ENGINE_RESET bit 0 happens to be set.
+    for bad in [0xbad0_0001u32, 0xbadf_0001, 0xffff_ffff] {
+        let mut m = Mock::pmu(0);
+        m.halt = false;
+        m.engine_readback_override = Some(bad);
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::HaltTimeoutUnquiesced(
+                QuiesceFailure::ResetNotAsserted(bad)
+            ))
+        );
+    }
+
+    // Ordinary readback with ENGINE_RESET bit 0 set confirms reset.
+    let mut m = Mock::pmu(0);
+    m.halt = false;
+    m.engine_readback_override = Some(0x1);
+    assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::HaltTimeout));
+
     // STARTCPU write error triggers reset and reports quiesced vs unquiesced cleanly.
     let mut m = Mock::pmu(0);
     m.fail_write = Some((PMU_CPUCTL, TEST_ERR_GENERIC));
@@ -933,10 +1002,199 @@ fn gv11b_run_pmu_hs_acr_failures() {
         ..NCOH_INST
     };
     assert_eq!(run(&mut m, &unaligned).0, Err(Error::InvalidBounds));
+    let mut m = Mock::pmu(0);
     let high = PmuInstBlock {
         phys: 1 << 40,
         ..NCOH_INST
     };
     assert_eq!(run(&mut m, &high).0, Err(Error::DmaOutOfRange));
     assert!(m.writes_to(PMU_IMEMC).is_empty());
+
+    // Initial PRI error on PMU_ENGINE must abort assert_pmu_reset without writing fault bits back.
+    for bad in [0xbad0_0000u32, u32::MAX] {
+        let mut m = Mock::default();
+        m.regs.insert(PMU_ENGINE, bad);
+        assert_eq!(
+            assert_pmu_reset(&mut m),
+            Err(QuiesceFailure::ResetNotAsserted(bad))
+        );
+        assert!(m.writes.is_empty());
+    }
+
+    // PRI error readback on PMU_CPUCTL must trigger assert_pmu_reset rather than reporting AcrFailed.
+    for bad in [u32::MAX, 0xbad0_0010u32] {
+        let mut m = Mock::pmu(0);
+        m.cpuctl_after_start_override = Some(bad);
+        assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::Io(GENERIC)));
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0, ENGINE_RESET]);
+
+        let mut m = Mock::pmu(0);
+        m.cpuctl_after_start_override = Some(bad);
+        m.drop_engine_reset_bit = true;
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::PostStartIoUnquiesced {
+                cause: GENERIC,
+                reset: QuiesceFailure::ResetNotAsserted(0),
+            })
+        );
+    }
+
+    // PRI fault on each of the 4 PMU_ENGINE reads in reset_pmu aborts cleanly before scrub poll.
+    for bad in [0xbad0_0000u32, u32::MAX] {
+        for fault_idx in 0..4usize {
+            let mut m = Mock::pmu(0);
+            m.pmu_engine_fault_at = Some((fault_idx, bad));
+            let mut delays = 0u32;
+            assert_eq!(
+                reset_pmu(&mut m, &mut |us| delays += us),
+                Err(Error::Io(GENERIC))
+            );
+            assert!(!m.reads.contains(&PMU_DMACTL));
+            match fault_idx {
+                0 => {
+                    assert!(m.writes.is_empty());
+                    assert_eq!(delays, 0);
+                }
+                1 => {
+                    assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET]);
+                    assert_eq!(delays, 0);
+                }
+                2 => {
+                    assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET]);
+                    assert_eq!(delays, RESET_HOLD_US);
+                }
+                3 => {
+                    assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0]);
+                    assert_eq!(delays, RESET_HOLD_US);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        // PRI fault on PMU_ITFEN in modify() aborts before writing PMU_ITFEN or PMU_NEW_INSTBLK.
+        let mut m = Mock::pmu(0);
+        m.regs.insert(PMU_ITFEN, bad);
+        let mut published = false;
+        let f = acr_file();
+        let img = parse_hs_acr_image(&f).unwrap();
+        assert_eq!(
+            run_pmu_hs_acr_with_publish(
+                &mut m,
+                |_| {},
+                &f,
+                &img,
+                AcrImage::Prod,
+                &NCOH_INST,
+                || published = true
+            ),
+            Err(Error::Io(GENERIC))
+        );
+        assert!(!published);
+        assert!(m.writes_to(PMU_ITFEN).is_empty());
+        assert!(m.writes_to(PMU_NEW_INSTBLK).is_empty());
+    }
+
+    // Post-halt PRI faults on mailbox1, bar0_error, and ecc_status assert PMU reset
+    // before assembling AcrStatus or emitting any W1C writeback.
+    for bad in [u32::MAX, 0xbad0_0000u32] {
+        let mut m = Mock::pmu(0);
+        m.mailbox1_after_start_override = Some(bad);
+        assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::Io(GENERIC)));
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0, ENGINE_RESET]);
+
+        let mut m = Mock::pmu(0);
+        m.mailbox1_after_start_override = Some(bad);
+        m.drop_engine_reset_bit = true;
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::PostStartIoUnquiesced {
+                cause: GENERIC,
+                reset: QuiesceFailure::ResetNotAsserted(0),
+            })
+        );
+
+        let mut m = Mock::pmu(0);
+        m.regs.insert(PMU_ECC_STATUS, bad);
+        assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::Io(GENERIC)));
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0, ENGINE_RESET]);
+
+        let mut m = Mock::pmu(0);
+        m.regs.insert(PMU_ECC_STATUS, bad);
+        m.drop_engine_reset_bit = true;
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::PostStartIoUnquiesced {
+                cause: GENERIC,
+                reset: QuiesceFailure::ResetNotAsserted(0),
+            })
+        );
+
+        let mut m = Mock::pmu(0);
+        m.bar0_error = bad;
+        assert_eq!(run(&mut m, &NCOH_INST).0, Err(Error::Io(GENERIC)));
+        assert!(m.writes_to(PMU_BAR0_ERROR_STATUS).is_empty());
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0, ENGINE_RESET]);
+
+        let mut m = Mock::pmu(0);
+        m.bar0_error = bad;
+        m.drop_engine_reset_bit = true;
+        assert_eq!(
+            run(&mut m, &NCOH_INST).0,
+            Err(Error::PostStartIoUnquiesced {
+                cause: GENERIC,
+                reset: QuiesceFailure::ResetNotAsserted(0),
+            })
+        );
+        assert!(m.writes_to(PMU_BAR0_ERROR_STATUS).is_empty());
+    }
+
+    // Stuck ENGINE_RESET readback after assert or deassert aborts reset_pmu cleanly before scrub poll.
+    {
+        let mut m = Mock::pmu(0);
+        m.pmu_engine_fault_at = Some((1, 0));
+        let mut delays = 0u32;
+        assert_eq!(
+            reset_pmu(&mut m, &mut |us| delays += us),
+            Err(Error::Io(GENERIC))
+        );
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET]);
+        assert_eq!(delays, 0);
+        assert!(!m.reads.contains(&PMU_DMACTL));
+
+        let mut m = Mock::pmu(0);
+        m.pmu_engine_fault_at = Some((3, ENGINE_RESET));
+        let mut delays = 0u32;
+        assert_eq!(
+            reset_pmu(&mut m, &mut |us| delays += us),
+            Err(Error::Io(GENERIC))
+        );
+        assert_eq!(m.writes_to(PMU_ENGINE), [ENGINE_RESET, 0]);
+        assert_eq!(delays, RESET_HOLD_US);
+        assert!(!m.reads.contains(&PMU_DMACTL));
+    }
+
+    // PRI faults on PMU_HWCFG abort with Error::Io(GENERIC) without invoking on_publish.
+    for bad in [u32::MAX, 0xbad0_0000u32] {
+        let mut m = Mock::pmu(0);
+        m.regs.insert(PMU_HWCFG, bad);
+        let mut published = false;
+        let f = acr_file();
+        let img = parse_hs_acr_image(&f).unwrap();
+        assert_eq!(
+            run_pmu_hs_acr_with_publish(
+                &mut m,
+                |_| {},
+                &f,
+                &img,
+                AcrImage::Prod,
+                &NCOH_INST,
+                || published = true
+            ),
+            Err(Error::Io(GENERIC))
+        );
+        assert!(!published);
+        assert!(m.writes_to(PMU_NEW_INSTBLK).is_empty());
+        assert!(m.writes_to(PMU_IMEMC).is_empty());
+    }
 }

@@ -83,8 +83,20 @@ _TEST_MODULE = re.compile(
 )
 
 
-def strip_rust_comments(text: str, *, mask_literals: bool = False) -> str:
-    """Remove Rust comments; optionally hide string and character literal contents."""
+def strip_rust_comments(
+    text: str,
+    *,
+    mask_literals: bool = False,
+    block_comment_gap: str = "",
+    offsets: list[int] | None = None,
+) -> str:
+    """Remove Rust comments; optionally hide string and character literal contents.
+
+    A block comment is replaced by block_comment_gap. The default joins the tokens on
+    either side of it, which every caller but the checked-read poll audit relies on.
+
+    When offsets is a list, it receives one entry for each character of the result: the
+    index in text that the character came from. The result itself does not change."""
     out: list[str] = []
     i = 0
     n = len(text)
@@ -94,6 +106,8 @@ def strip_rust_comments(text: str, *, mask_literals: bool = False) -> str:
             literal = _RUST_LITERAL.match(text, i)
             if literal:
                 out.append(re.sub(r"[^\n]", " ", literal[0]) if mask_literals else literal[0])
+                if offsets is not None:
+                    offsets.extend(range(i, literal.end()))
                 i = literal.end()
                 continue
         if ch == "/" and i + 1 < n and text[i + 1] == "/":
@@ -101,9 +115,14 @@ def strip_rust_comments(text: str, *, mask_literals: bool = False) -> str:
             if nl < 0:
                 break
             out.append("\n")
+            if offsets is not None:
+                offsets.append(nl)
             i = nl + 1
             continue
         if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append(block_comment_gap)
+            if offsets is not None:
+                offsets.extend([i] * len(block_comment_gap))
             depth = 1
             i += 2
             while i < n and depth > 0:
@@ -116,9 +135,13 @@ def strip_rust_comments(text: str, *, mask_literals: bool = False) -> str:
                 else:
                     if text[i] == "\n":
                         out.append("\n")
+                        if offsets is not None:
+                            offsets.append(i)
                     i += 1
             continue
         out.append(ch)
+        if offsets is not None:
+            offsets.append(i)
         i += 1
     return "".join(out)
 
@@ -841,6 +864,100 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
     return bool(body and re.search(r"!=\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b", body))
 
 
+# --- MMIO poll bus-loss audit -------------------------------------------------------------
+#
+# Two kinds of loop are inventoried, and each has its own verifier.
+#
+# Inherited loops: a `for _ in 0..N` loop with one of INHERITED_READ_HINTS and one of
+# MMIO_POLL_HINTS. Discovery, the text they run on, and _has_verified_bus_loss_exit are
+# unchanged, so these rows cannot change status. That verifier is a heuristic: it accepts
+# any `if .. == u32::MAX .. { .. break|return .. }` in the body without checking which value
+# is compared, whether the check is reached, or which loop the exit leaves.
+#
+# Checked-read loops: a `for _ in 0..N` loop that is not an inherited loop, calls
+# `pci_read32_checked` and has one of MMIO_POLL_HINTS. `pci_read32_checked`
+# (rmapi_engine.rs) returns Err for a removed device, an out-of-range offset or an unaligned
+# offset (kernel-open/nvidia/pci_adapter.c nv_rs_pci_access: -ENODEV / -ERANGE / -EINVAL).
+# A read from a GPU that has fallen off the bus still returns Ok(0xffff_ffff), so `?`
+# propagates Err but does not reject Ok(u32::MAX). These loops are certified only by the two
+# forms below; the inherited verifier never sees them. Anything else is reported MISSING.
+#
+#     for _ in 0..N {                             for _ in 0..N {
+#         let v = self.pci_read32_checked(A)?;        match self.pci_read32_checked(A) {
+#         if v == u32::MAX [|| v >> 20 == 0xbad] {        Ok(v) if v != u32::MAX [&& (v >> 20) != 0xbad] => { .. }
+#             EXIT                                        _ => EXIT,
+#         }                                           }
+#         ..                                          ..
+#     }                                           }
+#
+# N is one Rust integer literal: decimal, 0x, 0o or 0b digits with `_`, and optionally an
+# integer type suffix (`10_000`, `10_000u32`, `0x2710`). A name or an expression is not.
+# A is a path or integer, or one call of a path on a path or integer (`u64::from(REG)`).
+# EXIT is `break`, `return`, or `return` with a path or one call of a path on a path. No
+# `break`, `continue` or `return` may appear inside A or the return operand.
+#
+# Why Ok(0xffff_ffff) leaves the loop: the form is the first statement of the loop body, so
+# every iteration runs the read and nothing can skip, shadow or reassign before the test;
+# the compared name is bound by that statement; the sentinel test is the first operand of
+# `||` (or of `&&` in the guard, whose failure falls to the `_` arm that directly follows);
+# and the exit is a plain break or return in the loop body itself, so it leaves this loop.
+#
+# Limits. The audit is a source-pattern heuristic. It reads text; it does not parse Rust and
+# it does not resolve names.
+#   - Loop discovery is the inherited rule, for both kinds of loop: after `for _ in 0..`, the
+#     first `{` on the same line is taken as the start of the loop body. When the bound
+#     itself contains a brace (`0..f({ 2 })`), that brace is taken, so the block inside the
+#     bound is examined in place of the real body. The real body is not examined, and the
+#     loop gets a row only if the block inside the bound has the read and the poll hint
+#     itself. In practice such a loop has no row. The bound must be on the `for` line.
+#   - Binding assumption: `u32::MAX` is taken to be the constant of the primitive type. The
+#     audit does not check what `u32` is bound to in the file, so a file in which `u32`
+#     names something else (`use Marker as u32;`, a local type or module of that name) is
+#     audited as if it named the primitive. The same holds for the inherited verifier.
+#   - A loop is identified by its header, the span from its `for` to the `{` that opens its
+#     body, not by its line, so two loops on one line are two loops. The second and later ones get `#2`, `#3`, .. after the line in the row id.
+_MAX_LITERAL = r"(?:u32::MAX|0x[fF]{4}_?[fF]{4})"
+_NAME = r"(?!(?:break|continue|return)\b)[\w:]+"
+_CHECKED_READ = rf"self\s*\.\s*pci_read32_checked\s*\(\s*{_NAME}(?:\s*\(\s*{_NAME}\s*\))?\s*\)"
+_PLAIN_EXIT = rf"(?:break|return(?:\s+{_NAME}(?:\s*\(\s*{_NAME}\s*\))?)?)"
+_PRI_ERROR = r"(?:\(\s*(?P=v)\s*>>\s*20\s*\)|(?P=v)\s*>>\s*20)\s*{op}\s*0xbad"
+_CANONICAL_LET = re.compile(
+    rf"\s*let\s+(?P<v>\w+)\s*=\s*{_CHECKED_READ}\s*\?\s*;"
+    rf"\s*if\s+(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
+    rf"\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}"
+)
+_CANONICAL_MATCH_HEAD = re.compile(
+    rf"\s*match\s+{_CHECKED_READ}\s*\{{"
+    rf"\s*Ok\s*\(\s*(?P<v>\w+)\s*\)\s*if\s+(?P=v)\s*!=\s*{_MAX_LITERAL}"
+    rf"(?:\s*&&\s*{_PRI_ERROR.format(op='!=')})?\s*=>\s*(?=\{{)"
+)
+_CANONICAL_MATCH_TAIL = re.compile(
+    rf"\s*(?:,\s*)?_\s*=>\s*(?:{_PLAIN_EXIT}|\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}})\s*(?:,\s*)?\}}"
+)
+# Each pattern above has one way to consume a run of whitespace (an optional `,` or `;` takes
+# the whitespace after it with it), so a body that does not match is rejected in linear time.
+_INTEGER_LITERAL = (
+    r"(?:0x_*[0-9a-fA-F][0-9a-fA-F_]*|0o_*[0-7][0-7_]*|0b_*[01][01_]*|[0-9][0-9_]*)"
+    r"(?:[iu](?:8|16|32|64|128|size))?"
+)
+_LITERAL_BOUND_LOOP = re.compile(rf"for\s+_\s+in\s+0\.\.\s*{_INTEGER_LITERAL}\s*\{{")
+
+
+def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
+    """True when the loop body starts with one of the two certified forms above."""
+    if not _LITERAL_BOUND_LOOP.fullmatch(loop_header):
+        return False
+    if _CANONICAL_LET.match(loop_body):
+        return True
+    head = _CANONICAL_MATCH_HEAD.match(loop_body)
+    if not head:
+        return False
+    arm = _extract_balanced_brace_body(loop_body, head.end())
+    return arm is not None and bool(
+        _CANONICAL_MATCH_TAIL.match(loop_body, head.end() + len(arm) + 2)
+    )
+
+
 def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
     # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
@@ -868,36 +985,107 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
     return False
 
 
+MMIO_POLL_HINTS = (
+    "0..10_000",
+    "0..100_000",
+    "0..1_000_000",
+    "nv_rs_os_busy_us",
+    "udelay",
+)
+INHERITED_READ_HINTS = ("read32(", "rd32(", "bar0_read(", "read_pri_register(")
+_CHECKED_READ_CALL = re.compile(r"\bpci_read32_checked\s*\(")
+
+
+_HINT_BOUNDS = frozenset(int(h[3:].replace("_", "")) for h in MMIO_POLL_HINTS if h.startswith("0.."))
+_BOUND_LITERAL = re.compile(rf"for\s+_\s+in\s+0\.\.\s*(?P<n>{_INTEGER_LITERAL})\s*\{{")
+_INTEGER_SUFFIX = re.compile(r"[iu](?:8|16|32|64|128|size)$")
+
+
+def _bound_is_a_poll_hint(header: str) -> bool:
+    """The loop bound is an integer literal whose value is one of the bound hints, in any spelling
+    (`10000`, `10_000u32`, `0x2710`) and with any space after `0..`."""
+    m = _BOUND_LITERAL.fullmatch(header)
+    if not m:
+        return False
+    digits = _INTEGER_SUFFIX.sub("", m["n"]).replace("_", "")
+    base = {"0x": 16, "0o": 8, "0b": 2}.get(digits[:2], 10)
+    return int(digits[2:] if base != 10 else digits, base) in _HINT_BOUNDS
+
+
+def _poll_loops(clean: str, *, bound_by_value: bool = False):
+    """(start, brace, header, body) for each `for _ in 0..N` loop with a poll hint; start and
+    brace are the positions of its `for` and of the `{` that opens its body.
+
+    The inherited view matches the hints as written (`0..10_000`). In the checked-read view a
+    block comment can leave a space after `0..`, so the hints are matched with that space
+    removed (`0.. 10_000 + 1`), and a bound whose value is a bound hint also counts, in any
+    spelling (`_bound_is_a_poll_hint`)."""
+    for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
+        body = _extract_balanced_brace_body(clean, m.end() - 1)
+        if body is None:
+            continue
+        hinted = m.group(0)
+        if bound_by_value:
+            hinted = re.sub(r"0\.\.\s+", "0..", hinted, count=1)
+        if any(h in hinted + body for h in MMIO_POLL_HINTS) or (
+            bound_by_value and _bound_is_a_poll_hint(m.group(0))
+        ):
+            yield m.start(), m.end() - 1, m.group(0), body
+
+
+def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
+    """(line, guarded) for each MMIO poll loop in Rust source, in source order (see the
+    comment above). Two loops that start on one line give two entries with that line."""
+    # The two views can place one loop differently, because the inherited view does not mask
+    # literals: loop text in a string can move the `for` it finds, the `{` it finds, or both.
+    # So a loop is not matched by a position. Its header is the span from its `for` to the
+    # `{` taken as the start of its body, and a checked-read-view loop is an inherited loop
+    # when the two header spans overlap in source. The headers of two different loops cannot
+    # overlap: a loop's body brace comes before the `for` of any loop after it or inside it.
+    clean_at: list[int] = []
+    clean = strip_rust_comments(source, offsets=clean_at)
+    pri_helper_ok = _pri_helper_guards_bus_loss(clean)
+    inherited = [
+        (clean_at[start], clean_at[brace], _has_verified_bus_loss_exit(body, pri_helper_ok))
+        for start, brace, _header, body in _poll_loops(clean)
+        if any(r in body for r in INHERITED_READ_HINTS)
+    ]
+    loops = [(start, guarded) for start, _brace, guarded in inherited]
+    # The certified forms are matched token by token, so this view keeps the tokens on either
+    # side of a block comment apart and hides literal contents.
+    strict_at: list[int] = []
+    strict = strip_rust_comments(
+        source, mask_literals=True, block_comment_gap=" ", offsets=strict_at
+    )
+    for start, brace, header, body in _poll_loops(strict, bound_by_value=True):
+        start, brace = strict_at[start], strict_at[brace]
+        if any(start <= end and begin <= brace for begin, end, _guarded in inherited):
+            continue
+        if _CHECKED_READ_CALL.search(body):
+            loops.append((start, _has_canonical_checked_read_exit(header, body)))
+    return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops)]
+
+
+def _poll_row_ids(lines: list[int]) -> list[str]:
+    """`L<line>` for the first loop on a line, `L<line>#2`, `#3`, .. for the others."""
+    seen: dict[int, int] = {}
+    ids = []
+    for line in lines:
+        seen[line] = seen.get(line, 0) + 1
+        ids.append(f"L{line}" if seen[line] == 1 else f"L{line}#{seen[line]}")
+    return ids
+
+
 def audit_mmio_bus_loss_guards() -> list[dict]:
     """Audit MMIO polling loops in src/nvidia/kernel/ for 0xffff_ffff bus-loss guards."""
     entries = []
-    poll_hints = (
-        "0..10_000",
-        "0..100_000",
-        "0..1_000_000",
-        "nv_rs_os_busy_us",
-        "udelay",
-    )
-    read_hints = ("read32(", "rd32(", "bar0_read(", "read_pri_register(")
     for p in sorted((ROOT / "src" / "nvidia" / "kernel").glob("*.rs")):
-        raw = p.read_text()
-        clean = strip_rust_comments(raw)
-        pri_helper_ok = _pri_helper_guards_bus_loss(clean)
-        for m in re.finditer(r"\bfor\s+_\s+in\s+0\.\.[^\n{]*\{", clean):
-            line_no = clean.count("\n", 0, m.start()) + 1
-            loop_header = m.group(0)
-            body = _extract_balanced_brace_body(clean, m.end() - 1)
-            if body is None:
-                continue
-            full_loop = loop_header + body
-            if not any(r in body for r in read_hints):
-                continue
-            if not any(h in full_loop for h in poll_hints):
-                continue
-            guarded = _has_verified_bus_loss_exit(body, pri_helper_ok)
+        loops = scan_mmio_poll_loops(p.read_text())
+        row_ids = _poll_row_ids([line_no for line_no, _guarded in loops])
+        for (line_no, guarded), row_id in zip(loops, row_ids):
             entries.append(
                 {
-                    "id": f"{p.name}:L{line_no}",
+                    "id": f"{p.name}:{row_id}",
                     "domain": "mmio_bus_loss_guards",
                     "status": "PORTED" if guarded else "MISSING",
                     "stock_evidence": "target/stock-580-kmods/nvidia/nv-kernel.o_binary (GPU bus-loss 0xffffffff poll guard)",
@@ -1369,6 +1557,135 @@ def normalize_entry(e: dict) -> dict:
     return out
 
 
+# Source-location parts of a ledger row. Today only `mmio_bus_loss_guards` rows carry them:
+# `<file>.rs:L<line>` in `id`, `op_id`, `rust_location` and `rust_impl`, and the bare `L<line>`
+# that `normalize_entry` derives into `name`. Moving code changes those rows without changing
+# what the ledger says about the port. The `#<n>` of a second loop on one line
+# (`_poll_row_ids`) is masked with the line: a line break between the loops drops it.
+_SOURCE_LINE = re.compile(r"(\.rs:|^)L\d+(?:#\d+)?\b")
+_LOCATION_FIELDS = ("id", "op_id", "name", "rust_location", "rust_impl")
+
+
+def _without_source_lines(value):
+    return _SOURCE_LINE.sub(r"\1L*", value) if isinstance(value, str) else value
+
+
+def semantic_diff(old: dict, new: dict) -> dict:
+    """Compare two ledger reports and separate source-location drift from semantic changes.
+
+    Rows are matched on (domain, id with source line numbers masked). A key held by one row on
+    each side identifies that row, and a pair whose only differences are line numbers in its
+    location fields is location drift. Rows that share a masked key (several loops in one file)
+    are paired in file order, but the ledger cannot tell whether a pair describes the same
+    loop: a line-only pair there is "uncertain_correspondence", not location drift, and a
+    changed pair there is marked "uncertain_pairing". When such a group changes size, the
+    added or removed rows are marked "ambiguous". Added or removed rows are inventory changes;
+    any other field difference (status, verification, evidence, note, ...) is a verification
+    change, whether or not the lines also moved.
+    """
+
+    def keyed(report):
+        rows = {}
+        for entry in report.get("entries", []):
+            key = (entry.get("domain"), _without_source_lines(str(entry.get("id"))))
+            rows.setdefault(key, []).append(entry)
+        return rows
+
+    old_rows, new_rows = keyed(old), keyed(new)
+    location_drift, uncertain, added, removed, changed = [], [], [], [], []
+    for key in sorted(set(old_rows) | set(new_rows), key=lambda k: (str(k[0]), k[1])):
+        before, after = old_rows.get(key, []), new_rows.get(key, [])
+        unique = len(before) == 1 and len(after) == 1
+        for a, b in zip(before, after):
+            if a == b:
+                continue
+            fields = sorted(
+                field for field in set(a) | set(b)
+                if field not in _LOCATION_FIELDS and a.get(field) != b.get(field)
+            )
+            masked = [
+                field for field in _LOCATION_FIELDS
+                if _without_source_lines(a.get(field)) != _without_source_lines(b.get(field))
+            ]
+            pair = {"domain": key[0], "old_id": a.get("id"), "new_id": b.get("id")}
+            if fields or masked:
+                changed.append({**pair, "fields": sorted(fields + masked),
+                                **({} if unique else {"uncertain_pairing": True})})
+            elif unique:
+                location_drift.append(pair)
+            else:
+                uncertain.append(pair)
+        # A group of rows that differ only by source line cannot be matched row by row when
+        # its size changes: say so instead of naming one row as the added or removed one.
+        ambiguous = len(before) != len(after) and max(len(before), len(after)) > 1
+        removed += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                     **({"ambiguous": True} if ambiguous else {})}
+                    for e in before[len(after):]]
+        added += [{"domain": key[0], "id": e.get("id"), "status": e.get("status"),
+                   **({"ambiguous": True} if ambiguous else {})}
+                  for e in after[len(before):]]
+    summary_changed = {
+        field: {"old": old.get(field), "new": new.get(field)}
+        for field in ("reference_driver", "subsystem_owners", "summary", "totals")
+        if old.get(field) != new.get(field)
+    }
+    semantic = bool(added or removed or changed or summary_changed)
+    if semantic:
+        verdict = "semantic"
+    elif uncertain:
+        verdict = "uncertain"
+    else:
+        verdict = "location_drift" if location_drift else "identical"
+    return {
+        "verdict": verdict,
+        "location_drift": location_drift,
+        "uncertain_correspondence": uncertain,
+        "inventory_added": added,
+        "inventory_removed": removed,
+        "verification_changed": changed,
+        "summary_changed": summary_changed,
+    }
+
+
+def _ledger_shape_error(report) -> str | None:
+    """Why a decoded JSON value is not a ledger report, or None when it has the report shape."""
+    if not isinstance(report, dict):
+        return "the top level is not an object"
+    missing = [field for field in ("summary", "totals", "entries") if field not in report]
+    if missing:
+        return "missing " + ", ".join(missing)
+    if not isinstance(report["entries"], list):
+        return "entries is not a list"
+    for index, entry in enumerate(report["entries"]):
+        if not isinstance(entry, dict) or "domain" not in entry or "id" not in entry:
+            return f"entry {index} is not an object with domain and id"
+        if not isinstance(entry["domain"], str):
+            return f"entry {index} has a domain that is not a string"
+    return None
+
+
+def run_semantic_diff(old_path: pathlib.Path, new_path: pathlib.Path) -> int:
+    """`--semantic-diff OLD NEW`: print the comparison; exit 0 when nothing changed or only
+    source lines moved, 5 when the meaning changed, 6 when no meaning changed but some rows
+    could not be matched to one loop (uncertain correspondence).
+
+    Exit 2 when a file cannot be read or is not a ledger report.
+    """
+    try:
+        old, new = (json.loads(path.read_text()) for path in (old_path, new_path))
+    except (OSError, ValueError) as error:
+        print(f"ERROR: cannot read ledger: {error}", file=sys.stderr)
+        return 2
+    for path, report in ((old_path, old), (new_path, new)):
+        problem = _ledger_shape_error(report)
+        if problem:
+            print(f"ERROR: {path} is not a parity ledger report: {problem}", file=sys.stderr)
+            return 2
+    result = semantic_diff(old, new)
+    print(json.dumps(result, indent=2))
+    return {"semantic": 5, "uncertain": 6}.get(result["verdict"], 0)
+
+
 def render_markdown(report: dict) -> str:
     lines = [
         "# Stock 580.178.04 Closed-World Parity Ledger & Operation Inventory (#381)",
@@ -1453,11 +1770,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Verify reports/parity_ledger_580.json and docs/PARITY_LEDGER.md are up-to-date without modifying them",
     )
-    return ap.parse_args()
+    ap.add_argument(
+        "--semantic-diff",
+        nargs=2,
+        type=pathlib.Path,
+        metavar=("OLD", "NEW"),
+        help="Compare two ledger JSON files without the stock inputs: report source-line drift "
+        "separately from inventory and verification changes (exit 5 if the meaning changed)",
+    )
+    args = ap.parse_args()
+    if args.semantic_diff and (args.check or args.strict):
+        ap.error("--semantic-diff compares two files and cannot be combined with --check or --strict")
+    return args
 
 
 def main() -> int:
     args = parse_args()
+    if args.semantic_diff:
+        return run_semantic_diff(*args.semantic_diff)
     open_gpu_ctrl = args.open_gpu_root / "src" / "common" / "sdk" / "nvidia" / "inc" / "ctrl"
     userspace_paths = {
         "libcuda.so.580.178.04": args.libcuda or args.stock_dir / "libcuda.so.580.178.04",

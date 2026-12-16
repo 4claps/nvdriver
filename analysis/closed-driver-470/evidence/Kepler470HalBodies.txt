@@ -1,0 +1,370 @@
+Kepler HAL surface and the 470's per-chip table (NVIDIA 470.256.02)
+
+module: /tmp/opencode/kepler-470/nvidia.ko
+  size:   42732736
+  sha256: 4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
+
+=== 1. per-chip HAL name strings, by chip suffix ===
+    (the other families are the control: the 470 carries the same
+     diagnostic-label and per-chip-body mechanism for them)
+  GK104       41 name strings
+  GK110        5 name strings
+  GV100        5 name strings
+  GP100        3 name strings
+  GM200        3 name strings
+  GA10X        2 name strings
+  GA102        1 name strings
+  TU102        1 name strings
+
+=== 2. Kepler HAL names, their bodies, their installers and slots ===
+    body      = the function that carries the name string, and so
+               implements the operation for that chip
+    installer = the function that stores the body into the chip's HAL
+               structure
+    slot      = the offset in that structure the installer writes
+  _memmgrScrubMemoryCpu_GK104
+    string @ 0x135eac0, references: 5
+    _nv010183rm @ 0x3a0e80 (size 558), installed by (not installed)
+  busCreateFbSegment_GK104
+    string @ 0x1341f20, references: 10
+    _nv013792rm @ 0xf5a90 (size 1629), installed by _nv003085rm @ slot 0x438
+  busCreatePerfBuffer_GK104
+    string @ 0x1341e20, references: 4
+    _nv013797rm @ 0xfba10 (size 1101), installed by _nv003085rm @ slot 0x450
+  busDestroyFbSegment_GK104
+    string @ 0x1341f00, references: 3
+    _nv013804rm @ 0xf6190 (size 344), installed by _nv003085rm @ slot 0x448
+  busDestroyPerfBuffer_GK104
+    string @ 0x1341e00, references: 4
+    _nv013815rm @ 0xfbe60 (size 678), installed by _nv003085rm @ slot 0x458
+  busFlush_GK104
+    string @ 0x1341e88, references: 4
+    _nv013828rm @ 0xf7af0 (size 498), installed by _nv003085rm @ slot 0x410
+  busIFBInit_GK104
+    string @ 0x1341e70, references: 6
+    _nv013913rm @ 0xf80d0 (size 907), installed by _nv003084rm @ slot 0x4a0
+  busInitBar1_GK104
+    string @ 0x1341f40, references: 6
+    _nv013915rm @ 0xf2e00 (size 2509), installed by _nv003085rm @ slot 0x2b8
+  busInitInstBlk_GK104
+    string @ 0x1341f60, references: 5
+    _nv013928rm @ 0xf25e0 (size 1115), installed by _nv003085rm @ slot 0x2f0
+  busMapFbAperture_GK104
+    string @ 0x1341ec0, references: 10
+    _nv013959rm @ 0xf7000 (size 1313), installed by _nv003085rm @ slot 0x2a0
+  busPerfBufferInstBlkUpdate_GK104
+    string @ 0x1341e40, references: 7
+    _nv013971rm @ 0xfb670 (size 917), installed by _nv003085rm @ slot 0x460
+  busUnmapFbAperture_GK104
+    string @ 0x1341ea0, references: 7
+    _nv014100rm @ 0xf7530 (size 797), installed by _nv003085rm @ slot 0x2a8
+  busUpdateRmAperture_GK104
+    string @ 0x1341ee0, references: 4
+    _nv014113rm @ 0xf6760 (size 2064), installed by _nv003085rm @ slot 0x320
+  dmaAllocMapping_GK104
+    string @ 0x135c640, references: 22
+    _nv018999rm @ 0x339e00 (size 6534), installed by (not installed), called by _nv008822rm, _nv018998rm, _nv020973rm, _nv025273rm, _nv027078rm, _nv028864rm
+  dmaFreeMapping_GK104
+    string @ 0x135c620, references: 12
+    _nv019007rm @ 0x33b790 (size 1801), installed by (not installed), called by _nv009870rm, _nv014100rm, _nv014103rm, _nv014105rm, _nv019006rm, _nv021077rm, _nv025273rm
+  dmaMapBuffer_GK104
+    string @ 0x135c600, references: 12
+    _nv019017rm @ 0x33ce40 (size 2278), installed by (not installed), called by _nv014445rm, _nv020303rm, _nv020645rm, _nv023710rm, _nv025186rm, _nv025190rm, _nv028864rm
+  fifoChannelAllocMem_GK104
+    string @ 0x13603b0, references: 6
+    _nv020206rm @ 0x3eccc0 (size 1799), installed by _nv003106rm @ slot 0x538
+  fifoChannelDestroyMem_GK104
+    string @ 0x1360390, references: 4
+    _nv020216rm @ 0x3ed3f0 (size 692), installed by _nv003106rm @ slot 0x540
+  fifoChannelGroupDisable_GK110
+    string @ 0x1360f00, references: 4
+    _nv020231rm @ 0x3fc050 (size 697), installed by (not installed), called by _nv003105rm
+  fifoChannelGroupEnable_GK110
+    string @ 0x1360f20, references: 4
+    _nv020234rm @ 0x3fbbd0 (size 1141), installed by (not installed), called by _nv003105rm
+  fifoChannelGroupSetInterleaveLevel_GK104
+    string @ 0x1360d40, references: 9
+    _nv020248rm @ 0x3f8c60 (size 1122), installed by (not installed), called by _nv003105rm
+  fifoChannelGroupSetTimeslice_GK110
+    string @ 0x1360f40, references: 9
+    _nv020251rm @ 0x3fb6c0 (size 1047), installed by (not installed), called by _nv003105rm
+  fifoChannelHwStateAlloc_GK104
+    string @ 0x13603d0, references: 4
+    _nv020256rm @ 0x3ecaa0 (size 446), installed by _nv003107rm @ slot 0x8c0
+  fifoChannelSetInterleaveLevel_GK104
+    string @ 0x1360d00, references: 5
+    _nv020268rm @ 0x3f90d0 (size 593), installed by (not installed), called by _nv003105rm
+  fifoCommitEngineContext_GK104
+    string @ 0x1360350, references: 5
+    _nv020303rm @ 0x3ee070 (size 2714), installed by _nv003106rm @ slot 0x5e8
+  fifoReleaseChannel_GK104
+    string @ 0x1360370, references: 3
+    _nv020715rm @ 0x3ed870 (size 684), installed by _nv003106rm @ slot 0x548
+  fifoSetChannelGroupInUse_GK110
+    string @ 0x1360f70, references: 5
+    _nv020861rm @ 0x3fb270 (size 1103), installed by _nv003107rm @ slot 0x960
+  fifoSetChannelInUse_GK104
+    string @ 0x1360410, references: 4
+    _nv020862rm @ 0x3ea0b0 (size 492), installed by _nv003107rm @ slot 0x958
+  fifoSetEngineContextMemDesc_GK104
+    string @ 0x1360320, references: 4
+    _nv020866rm @ 0x3eeb40 (size 1866), installed by _nv003106rm @ slot 0x618
+  fifoUnparkChannelFromEngine_GK104
+    string @ 0x13602e0, references: 4
+    _nv020918rm @ 0x3f1d10 (size 776), installed by _nv003107rm @ slot 0x758
+  flcnBootstrapOS_GK104
+    string @ 0x1366710, references: 4
+    _nv020978rm @ 0x41b160 (size 1503), installed by _nv003108rm @ slot 0x358
+  flcnBootstrapWithNoLoader_GK104
+    string @ 0x1366740, references: 4
+    _nv020988rm @ 0x419760 (size 1343), installed by _nv003108rm @ slot 0x378, called by _nv020989rm
+  flcnEnable_GK104
+    string @ 0x13667a0, references: 4
+    _nv021062rm @ 0x41f020 (size 1582), installed by _nv003108rm @ slot 0x3d8
+  flcnHaltEngine_GK104
+    string @ 0x13667c0, references: 4
+    _nv021110rm @ 0x41eae0 (size 491), installed by _nv003108rm @ slot 0x510
+  flcnLoadUcode_GK104
+    string @ 0x13666f0, references: 6
+    _nv021170rm @ 0x41b8b0 (size 841), installed by _nv003108rm @ slot 0x3b0
+  flcnWaitForResetToFinish_GK104
+    string @ 0x13666d0, references: 4
+    _nv021366rm @ 0x41bf00 (size 591), installed by (not installed), called by _nv021368rm
+  grWaitIdleForSwMethod_GK104
+    string @ 0x13eb7e0, references: 4
+    _nv025371rm @ 0x4abb50 (size 599), installed by _nv003060rm @ slot 0xde8
+  grWaitIdle_GK104
+    string @ 0x13eb800, references: 4
+    _nv025373rm @ 0x4a79f0 (size 907), installed by _nv003060rm @ slot 0xde0
+  lpwrInitializeDoublePrecisionState_GK110
+    string @ 0x1415dc0, references: 4
+    _nv029143rm @ 0x653aa0 (size 685), installed by _nv003141rm @ slot 0x518
+  rcInitWatchdogPushbuffer_GK104
+    string @ 0x141a1e0, references: 9
+    _nv035876rm @ 0x6e89e0 (size 1546), installed by (not installed), called by _nv035877rm, _nv035899rm
+  rcInitWatchdog_GK104
+    string @ 0x141a220, references: 7
+    _nv035877rm @ 0x6e8ff0 (size 4161), installed by (not installed), called by _nv000712rm, _nv023657rm, _nv025691rm, _nv035899rm
+  rcTeardownWatchdog_GK104
+    string @ 0x141a200, references: 3
+    _nv035891rm @ 0x6e8760 (size 475), installed by (not installed), called by _nv035890rm
+  rcWatchdog_GK104
+    string @ 0x141a1a0, references: 9
+    _nv035899rm @ 0x6ea040 (size 1670), installed by (not installed), called by _nv035898rm
+  secCanStartDHKeyExchange_GK104
+    string @ 0x1342660, references: 4
+    _nv037459rm @ 0x117460 (size 823), installed by _nv003088rm @ slot 0x408
+  secDHKeyExchangeSetup_GK104
+    string @ 0x1342640, references: 7
+    _nv037474rm @ 0x117890 (size 1235), installed by _nv003088rm @ slot 0x380
+  secPokeDHKeyExchange_GK104
+    string @ 0x1342620, references: 4
+    _nv037514rm @ 0x118d70 (size 655), installed by _nv003088rm @ slot 0x400
+
+=== 3. the common HAL table (_nv036857rm) ===
+  _nv036857rm @ 0x21e00, size 7757
+  one 8-byte slot per entry of the chip HAL structure
+    slot 0x080 (index  16)  ->  _nv036408rm @ 0x7523d0
+    slot 0x088 (index  17)  ->  _nv036354rm @ 0x747a10
+    slot 0x090 (index  18)  ->  _nv036400rm @ 0x750920
+    slot 0x098 (index  19)  ->  _nv036495rm @ 0x74d9d0
+    slot 0x0a0 (index  20)  ->  _nv036450rm @ 0x74de00
+    slot 0x0a8 (index  21)  ->  _nv036499rm @ 0x74e850
+    slot 0x0b8 (index  23)  ->  _nv036396rm @ 0x750890
+    slot 0x0c0 (index  24)  ->  _nv036493rm @ 0x74eca0
+    slot 0x0c8 (index  25)  ->  _nv036365rm @ 0x751f60
+    slot 0x0d0 (index  26)  ->  _nv036485rm @ 0x74f4c0
+    slot 0x0d8 (index  27)  ->  _nv036334rm @ 0x748520
+    slot 0x0e0 (index  28)  ->  _nv036727rm @ 0x753d10
+    slot 0x0e8 (index  29)  ->  _nv036524rm @ 0x752110
+    slot 0x0f0 (index  30)  ->  _nv036515rm @ 0x74d6c0
+    slot 0x0f8 (index  31)  ->  _nv036503rm @ 0x74cec0
+    slot 0x100 (index  32)  ->  _nv036406rm @ 0x7509b0
+    slot 0x108 (index  33)  ->  _nv036700rm @ 0x75d920
+    slot 0x110 (index  34)  ->  _nv036356rm @ 0x749f20
+    slot 0x118 (index  35)  ->  _nv036578rm @ 0x7477e0
+    slot 0x120 (index  36)  ->  _nv036427rm @ 0x74e1e0
+    slot 0x128 (index  37)  ->  _nv036568rm @ 0x750460
+    slot 0x130 (index  38)  ->  _nv036383rm @ 0x750800
+    slot 0x138 (index  39)  ->  _nv036739rm @ 0x75c4f0
+    slot 0x140 (index  40)  ->  _nv036593rm @ 0x75be20
+    slot 0x148 (index  41)  ->  _nv036757rm @ 0x76cbe0
+    slot 0x150 (index  42)  ->  _nv036574rm @ 0x749fc0
+    slot 0x158 (index  43)  ->  _nv036679rm @ 0x753880
+    slot 0x160 (index  44)  ->  _nv036622rm @ 0x75c0d0
+    slot 0x168 (index  45)  ->  _nv036377rm @ 0x74f780
+    slot 0x170 (index  46)  ->  _nv036481rm @ 0x74cc70
+    slot 0x178 (index  47)  ->  _nv036394rm @ 0x74fbf0
+    slot 0x180 (index  48)  ->  _nv036522rm @ 0x74e010
+    slot 0x188 (index  49)  ->  _nv036455rm @ 0x74dbc0
+    slot 0x190 (index  50)  ->  _nv036696rm @ 0x75d940
+    slot 0x198 (index  51)  ->  _nv036367rm @ 0x74ebc0
+    slot 0x1a0 (index  52)  ->  _nv036715rm @ 0x75d520
+    slot 0x1a8 (index  53)  ->  _nv036497rm @ 0x74e900
+    slot 0x1b0 (index  54)  ->  _nv036473rm @ 0x74f410
+    slot 0x1b8 (index  55)  ->  _nv036487rm @ 0x74ee30
+    slot 0x1c0 (index  56)  ->  _nv036690rm @ 0x75cd00
+    slot 0x1c8 (index  57)  ->  _nv036576rm @ 0x752a80
+    slot 0x1d0 (index  58)  ->  _nv036600rm @ 0x75b7a0
+    slot 0x1d8 (index  59)  ->  _nv036745rm @ 0x75c310
+    slot 0x1e0 (index  60)  ->  _nv036677rm @ 0x748d40
+    slot 0x1e8 (index  61)  ->  _nv036469rm @ 0x74c9c0
+    slot 0x1f0 (index  62)  ->  _nv036369rm @ 0x74e9b0
+    slot 0x1f8 (index  63)  ->  _nv036465rm @ 0x74dca0
+    slot 0x200 (index  64)  ->  _nv036442rm @ 0x74d4a0
+    slot 0x208 (index  65)  ->  _nv036362rm @ 0x753bc0
+    slot 0x210 (index  66)  ->  _nv036507rm @ 0x74d830
+    slot 0x218 (index  67)  ->  _nv036729rm @ 0x75c580
+    slot 0x220 (index  68)  ->  _nv036381rm @ 0x74f8b0
+    slot 0x228 (index  69)  ->  _nv036375rm @ 0x74f830
+    slot 0x230 (index  70)  ->  _nv036582rm @ 0x75a750
+    slot 0x238 (index  71)  ->  _nv036467rm @ 0x74f350
+    slot 0x240 (index  72)  ->  _nv036761rm @ 0x76cad0
+    slot 0x248 (index  73)  ->  _nv036749rm @ 0x76cee0
+    slot 0x250 (index  74)  ->  _nv036753rm @ 0x76d6c0
+    slot 0x258 (index  75)  ->  _nv036616rm @ 0x75c130
+    slot 0x260 (index  76)  ->  _nv036413rm @ 0x751230
+    slot 0x268 (index  77)  ->  _nv036717rm @ 0x75c3f0
+    slot 0x270 (index  78)  ->  _nv036436rm @ 0x74e380
+    slot 0x278 (index  79)  ->  _nv036425rm @ 0x750a30
+    slot 0x280 (index  80)  ->  _nv036415rm @ 0x74e140
+    slot 0x288 (index  81)  ->  _nv036429rm @ 0x750b70
+    slot 0x290 (index  82)  ->  _nv036620rm @ 0x75c210
+    slot 0x298 (index  83)  ->  _nv036446rm @ 0x74c510
+    slot 0x2a0 (index  84)  ->  _nv036373rm @ 0x74f6d0
+    slot 0x2a8 (index  85)  ->  _nv036358rm @ 0x748860
+    slot 0x2b0 (index  86)  ->  _nv036584rm @ 0x74a150
+    slot 0x2b8 (index  87)  ->  _nv036755rm @ 0x76c9b0
+    slot 0x2c0 (index  88)  ->  _nv036402rm @ 0x74f1e0
+    slot 0x2c8 (index  89)  ->  _nv036731rm @ 0x753cb0
+    slot 0x2d8 (index  91)  ->  _nv036580rm @ 0x75ab90
+    slot 0x2e0 (index  92)  ->  _nv036491rm @ 0x74d260
+    slot 0x2e8 (index  93)  ->  _nv036725rm @ 0x754070
+    slot 0x2f0 (index  94)  ->  _nv036501rm @ 0x74ce10
+    slot 0x2f8 (index  95)  ->  _nv036444rm @ 0x74d770
+    slot 0x300 (index  96)  ->  _nv036719rm @ 0x75d600
+    slot 0x308 (index  97)  ->  _nv036759rm @ 0x76cdb0
+    slot 0x310 (index  98)  ->  _nv036432rm @ 0x750d70
+    slot 0x318 (index  99)  ->  _nv036526rm @ 0x7520a0
+    slot 0x320 (index 100)  ->  _nv036673rm @ 0x751a20
+    slot 0x328 (index 101)  ->  _nv036461rm @ 0x74f290
+    slot 0x330 (index 102)  ->  _nv036517rm @ 0x74c480
+    slot 0x338 (index 103)  ->  _nv036698rm @ 0x75d930
+    slot 0x340 (index 104)  ->  _nv036723rm @ 0x7539a0
+    slot 0x348 (index 105)  ->  _nv036626rm @ 0x75d750
+    slot 0x350 (index 106)  ->  _nv036713rm @ 0x75cc40
+    slot 0x358 (index 107)  ->  _nv036519rm @ 0x74f090
+    slot 0x360 (index 108)  ->  _nv036338rm @ 0x74a340
+    slot 0x368 (index 109)  ->  _nv036463rm @ 0x74ed70
+    slot 0x370 (index 110)  ->  _nv036471rm @ 0x74c710
+    slot 0x378 (index 111)  ->  _nv036477rm @ 0x74e2f0
+    slot 0x380 (index 112)  ->  _nv036388rm @ 0x74fa90
+    slot 0x388 (index 113)  ->  _nv036513rm @ 0x74d5e0
+    slot 0x398 (index 115)  ->  _nv036586rm @ 0x75d310
+    slot 0x3a0 (index 116)  ->  _nv036438rm @ 0x750ef0
+    slot 0x3a8 (index 117)  ->  _nv036612rm @ 0x759de0
+    slot 0x3b0 (index 118)  ->  _nv036682rm @ 0x7536d0
+    slot 0x3b8 (index 119)  ->  _nv036614rm @ 0x75b9d0
+    slot 0x3c0 (index 120)  ->  _nv036686rm @ 0x75b310
+    slot 0x3c8 (index 121)  ->  _nv036448rm @ 0x74cf70
+    slot 0x3d0 (index 122)  ->  _nv036350rm @ 0x749c10
+    slot 0x3d8 (index 123)  ->  _nv036336rm @ 0x747da0
+    slot 0x3e0 (index 124)  ->  _nv036743rm @ 0x75d390
+    slot 0x3e8 (index 125)  ->  _nv036457rm @ 0x74dd50
+    slot 0x3f0 (index 126)  ->  _nv036688rm @ 0x752480
+    slot 0x3f8 (index 127)  ->  _nv036489rm @ 0x74ef30
+    slot 0x400 (index 128)  ->  _nv036660rm @ 0x74a200
+    slot 0x410 (index 130)  ->  _nv036459rm @ 0x74c5b0
+    slot 0x420 (index 132)  ->  _nv036475rm @ 0x74f5c0
+    slot 0x428 (index 133)  ->  _nv036410rm @ 0x74c800
+    slot 0x430 (index 134)  ->  _nv036360rm @ 0x748b90
+    slot 0x438 (index 135)  ->  _nv036505rm @ 0x74db20
+    slot 0x440 (index 136)  ->  _nv036392rm @ 0x750530
+    slot 0x448 (index 137)  ->  _nv036352rm @ 0x7478a0
+    slot 0x450 (index 138)  ->  _nv036417rm @ 0x74d8d0
+    slot 0x460 (index 140)  ->  _nv036379rm @ 0x74d010
+    slot 0x468 (index 141)  ->  _nv036590rm @ 0x75cf00
+    slot 0x470 (index 142)  ->  _nv036440rm @ 0x750ab0
+    slot 0x478 (index 143)  ->  _nv036479rm @ 0x74cd50
+    slot 0x480 (index 144)  ->  _nv036404rm @ 0x7504b0
+    slot 0x488 (index 145)  ->  _nv036434rm @ 0x750fe0
+    slot 0x490 (index 146)  ->  _nv036385rm @ 0x750590
+    slot 0x498 (index 147)  ->  _nv036423rm @ 0x74efe0
+    slot 0x4a0 (index 148)  ->  _nv036509rm @ 0x74da80
+    slot 0x4a8 (index 149)  ->  _nv036671rm @ 0x747710
+    slot 0x4b0 (index 150)  ->  _nv036618rm @ 0x75bfe0
+    slot 0x4b8 (index 151)  ->  _nv036570rm @ 0x751440
+    slot 0x4c0 (index 152)  ->  _nv036735rm @ 0x748e00
+    slot 0x4c8 (index 153)  ->  _nv036483rm @ 0x74d1b0
+    slot 0x4d0 (index 154)  ->  _nv036398rm @ 0x7506c0
+    slot 0x4d8 (index 155)  ->  _nv036419rm @ 0x751300
+    slot 0x4e8 (index 157)  ->  _nv036741rm @ 0x75c270
+    slot 0x4f0 (index 158)  ->  _nv036371rm @ 0x74eb30
+    slot 0x4f8 (index 159)  ->  _nv036675rm @ 0x749dc0
+    slot 0x500 (index 160)  ->  _nv036721rm @ 0x75ccb0
+    slot 0x508 (index 161)  ->  _nv036511rm @ 0x74cbe0
+    slot 0x510 (index 162)  ->  _nv036733rm @ 0x749e80
+    slot 0x518 (index 163)  ->  _nv036702rm @ 0x75d950
+    slot 0x520 (index 164)  ->  _nv036708rm @ 0x752f80
+  populated slots: 142
+  the slot displacement is NOT the legacy PMC_BOOT_0 architecture
+  value: the architecture values are multiples of 0x10, and this
+  table's displacements are not
+
+=== 4. the chip HAL structure's slot map, and Kepler's overrides ===
+  offsets the module writes a function pointer at, in total: 880
+  (that total spans several structures: different installers
+   fill different-sized structures, and the same offset is
+   written by dozens of functions with different targets -- one
+   for each chip's own copy of the layout)
+  offsets the common table fills: 142 (0x080..0x520)
+  common-table offsets no code writes: 0
+  offsets Kepler installs a body into: 32
+    of which replace a common implementation: 19
+    of which are Kepler's own: 13
+
+  slot      common implementation   Kepler body            installer
+  0x2a0    _nv036373rm            _nv013959rm          _nv003085rm        busMapFbAperture_GK104
+  0x2a8    _nv036358rm            _nv014100rm          _nv003085rm        busUnmapFbAperture_GK104
+  0x2b8    _nv036755rm            _nv013915rm          _nv003085rm        busInitBar1_GK104
+  0x2f0    _nv036501rm            _nv013928rm          _nv003085rm        busInitInstBlk_GK104
+  0x320    _nv036673rm            _nv014113rm          _nv003085rm        busUpdateRmAperture_GK104
+  0x358    _nv036519rm            _nv020978rm          _nv003108rm        flcnBootstrapOS_GK104
+  0x378    _nv036477rm            _nv020988rm          _nv003108rm        flcnBootstrapWithNoLoader_GK104
+  0x380    _nv036388rm            _nv037474rm          _nv003088rm        secDHKeyExchangeSetup_GK104
+  0x3b0    _nv036682rm            _nv021170rm          _nv003108rm        flcnLoadUcode_GK104
+  0x3d8    _nv036336rm            _nv021062rm          _nv003108rm        flcnEnable_GK104
+  0x400    _nv036660rm            _nv037514rm          _nv003088rm        secPokeDHKeyExchange_GK104
+  0x408    (no common implementation) _nv037459rm          _nv003088rm        secCanStartDHKeyExchange_GK104
+  0x410    _nv036459rm            _nv013828rm          _nv003085rm        busFlush_GK104
+  0x438    _nv036505rm            _nv013792rm          _nv003085rm        busCreateFbSegment_GK104
+  0x448    _nv036352rm            _nv013804rm          _nv003085rm        busDestroyFbSegment_GK104
+  0x450    _nv036417rm            _nv013797rm          _nv003085rm        busCreatePerfBuffer_GK104
+  0x458    (no common implementation) _nv013815rm          _nv003085rm        busDestroyPerfBuffer_GK104
+  0x460    _nv036379rm            _nv013971rm          _nv003085rm        busPerfBufferInstBlkUpdate_GK104
+  0x4a0    _nv036509rm            _nv013913rm          _nv003084rm        busIFBInit_GK104
+  0x510    _nv036733rm            _nv021110rm          _nv003108rm        flcnHaltEngine_GK104
+  0x518    _nv036702rm            _nv029143rm          _nv003141rm        lpwrInitializeDoublePrecisionState_GK110
+  0x538    (no common implementation) _nv020206rm          _nv003106rm        fifoChannelAllocMem_GK104
+  0x540    (no common implementation) _nv020216rm          _nv003106rm        fifoChannelDestroyMem_GK104
+  0x548    (no common implementation) _nv020715rm          _nv003106rm        fifoReleaseChannel_GK104
+  0x5e8    (no common implementation) _nv020303rm          _nv003106rm        fifoCommitEngineContext_GK104
+  0x618    (no common implementation) _nv020866rm          _nv003106rm        fifoSetEngineContextMemDesc_GK104
+  0x758    (no common implementation) _nv020918rm          _nv003107rm        fifoUnparkChannelFromEngine_GK104
+  0x8c0    (no common implementation) _nv020256rm          _nv003107rm        fifoChannelHwStateAlloc_GK104
+  0x958    (no common implementation) _nv020862rm          _nv003107rm        fifoSetChannelInUse_GK104
+  0x960    (no common implementation) _nv020861rm          _nv003107rm        fifoSetChannelGroupInUse_GK110
+  0xde0    (no common implementation) _nv025373rm          _nv003060rm        grWaitIdle_GK104
+  0xde8    (no common implementation) _nv025371rm          _nv003060rm        grWaitIdleForSwMethod_GK104
+
+=== 5. what each chip family overrides ===
+  GA102    overrides   1 slots (1 of them have a common implementation, 0 are its own)
+  GA10X    overrides   2 slots (0 of them have a common implementation, 2 are its own)
+  GK104    overrides  30 slots (18 of them have a common implementation, 12 are its own)
+  GK110    overrides   2 slots (1 of them have a common implementation, 1 are its own)
+  GM200    overrides   3 slots (3 of them have a common implementation, 0 are its own)
+  GP100    overrides   3 slots (2 of them have a common implementation, 1 are its own)
+  TU102    overrides   1 slots (0 of them have a common implementation, 1 are its own)
+  offsets at least one family overrides: 40
+  of the 142 common offsets, 23 are overridden by some family and 119 are common to all
+

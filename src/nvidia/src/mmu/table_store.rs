@@ -963,6 +963,47 @@ mod tests {
 
         tree.nodes[leaf].as_mut().unwrap().handle = original;
         tree.drain().unwrap();
+    }
+
+    #[test]
+    fn thaw_partial_failure_retains_the_remaining_pins_for_retry() {
+        let (mut table, _) = new::<5>();
+        table.initialize().unwrap();
+        table.map_4k(0, pte()).unwrap();
+        let mut pins = match table.freeze() {
+            Ok(pins) => pins,
+            Err(_) => panic!("freeze"),
+        };
+        let last = pins.pins.iter().rposition(|p| p.is_some()).unwrap();
+        let original = pins.pins[last].take().unwrap();
+
+        let (mut other, _) = new::<5>();
+        other.initialize().unwrap();
+        other.map_4k(0, pte()).unwrap();
+        let mut other_pins = match other.freeze() {
+            Ok(pins) => pins,
+            Err(_) => panic!("freeze"),
+        };
+        let foreign_idx = other_pins.pins.iter().position(|p| p.is_some()).unwrap();
+        let foreign = other_pins.pins[foreign_idx].take().unwrap();
+        pins.pins[last] = Some(foreign);
+
+        // Unpinning the foreign pin fails after the earlier pins were released:
+        // the state stays Frozen and the remaining pins are returned for retry.
+        let mut failure = match table.thaw(pins) {
+            Ok(()) => panic!("thaw must fail"),
+            Err(failure) => failure,
+        };
+        assert!(matches!(failure.error, Error::Dma(_)));
+        assert_eq!(table.state(), State::Frozen);
+
+        let foreign = failure.pins.pins[last].take().unwrap();
+        other_pins.pins[foreign_idx] = Some(foreign);
+        failure.pins.pins[last] = Some(original);
+        assert!(other.thaw(other_pins).is_ok());
+        assert!(table.thaw(failure.pins).is_ok());
+        assert_eq!(table.state(), State::Editable);
+        table.drain().unwrap();
         other.drain().unwrap();
     }
 }

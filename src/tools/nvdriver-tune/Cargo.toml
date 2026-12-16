@@ -1,0 +1,12 @@
+[package]
+name = "nvdriver-tune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-touch per-GPU silicon calibrator, profile store, and live fault ratchet for nvidia_rs"
+
+[lints]
+workspace = true
+
+[dependencies]

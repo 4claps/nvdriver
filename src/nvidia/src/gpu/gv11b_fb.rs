@@ -47,6 +47,8 @@ const PAGE_ALIGN: u64 = 1 << 12;
 
 /// nvgpu `gm20b_priv_ring_enable` retry count.
 pub const PRIVRING_POLLS: u32 = 60;
+/// Delay in microseconds between privring enumeration polls.
+pub const PRIVRING_POLL_DELAY_US: u32 = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -70,6 +72,23 @@ pub struct Gv11bFbSysmem {
     pub debug_rd_phys: u64,
     pub aperture: Aperture,
     pub priv_sec_en: bool,
+}
+
+impl Gv11bFbSysmem {
+    /// Validates the sysmem aperture and alignment/range of every FB/MMU DMA
+    /// address before any hardware register is written.
+    pub fn validate(&self) -> Result<(), Error> {
+        let aperture = sys_aperture(self.aperture)?;
+        check_addr(self.flush_phys, FLUSH_ALIGN)?;
+        check_addr(self.debug_wr_phys, PAGE_ALIGN)?;
+        check_addr(self.debug_rd_phys, PAGE_ALIGN)?;
+        if crate::gpu::gv11b_acr::is_pri_error(debug_buffer(self.debug_wr_phys, aperture))
+            || crate::gpu::gv11b_acr::is_pri_error(debug_buffer(self.debug_rd_phys, aperture))
+        {
+            return Err(Error::AddressRange);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +122,14 @@ fn sys_aperture(aperture: Aperture) -> Result<u32, Error> {
     }
 }
 
+fn read_checked<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, Error> {
+    let value = io.read32(reg)?;
+    if crate::gpu::gv11b_acr::is_pri_error(value) {
+        return Err(Error::Io(NvStatus(0xffff)));
+    }
+    Ok(value)
+}
+
 /// Reads `reg` up to `polls` times until `reg & mask` is non-zero (`set`)
 /// or zero (`!set`).
 fn poll<R: RegisterIo>(
@@ -113,7 +140,7 @@ fn poll<R: RegisterIo>(
     polls: u32,
 ) -> Result<(), Error> {
     for _ in 0..polls {
-        if (io.read32(reg)? & mask != 0) == set {
+        if (read_checked(io, reg)? & mask != 0) == set {
             return Ok(());
         }
     }
@@ -121,15 +148,33 @@ fn poll<R: RegisterIo>(
 }
 
 fn set_bits<R: RegisterIo>(io: &mut R, reg: u32, mask: u32, bits: u32) -> Result<(), Error> {
-    let value = io.read32(reg)?;
+    let value = read_checked(io, reg)?;
     io.write32(reg, (value & !mask) | bits)?;
     Ok(())
 }
 
+/// Starts privring enumeration and waits for the command to clear, invoking
+/// `delay(PRIVRING_POLL_DELAY_US)` between poll attempts.
+pub fn privring_enumerate_with_delay<R: RegisterIo, D: FnMut(u32)>(
+    io: &mut R,
+    polls: u32,
+    mut delay: D,
+) -> Result<(), Error> {
+    io.write32(PRI_RINGMASTER_COMMAND, PRI_RINGMASTER_ENUMERATE_AND_START)?;
+    for i in 0..polls {
+        if read_checked(io, PRI_RINGMASTER_COMMAND)? == 0 {
+            return Ok(());
+        }
+        if i + 1 < polls {
+            delay(PRIVRING_POLL_DELAY_US);
+        }
+    }
+    Err(Error::Timeout)
+}
+
 /// Starts privring enumeration and waits for the command to clear.
 pub fn privring_enumerate<R: RegisterIo>(io: &mut R, polls: u32) -> Result<(), Error> {
-    io.write32(PRI_RINGMASTER_COMMAND, PRI_RINGMASTER_ENUMERATE_AND_START)?;
-    poll(io, PRI_RINGMASTER_COMMAND, u32::MAX, false, polls)
+    privring_enumerate_with_delay(io, polls, |_| {})
 }
 
 /// `(addr >> 8) | aperture`; `addr` must already be 4 KiB aligned.
@@ -141,10 +186,8 @@ fn debug_buffer(phys: u64, aperture: u32) -> u32 {
 /// (keeping `SYS_NCOH` atomic capability in L2 mode for both system apertures).
 /// Every input is validated before the first register write.
 pub fn fb_init_sysmem<R: RegisterIo>(io: &mut R, cfg: &Gv11bFbSysmem) -> Result<(), Error> {
+    cfg.validate()?;
     let aperture = sys_aperture(cfg.aperture)?;
-    check_addr(cfg.flush_phys, FLUSH_ALIGN)?;
-    check_addr(cfg.debug_wr_phys, PAGE_ALIGN)?;
-    check_addr(cfg.debug_rd_phys, PAGE_ALIGN)?;
 
     io.write32(FB_NISO_FLUSH_SYSMEM_ADDR, (cfg.flush_phys >> 8) as u32)?;
     io.write32(FB_MMU_DEBUG_WR, debug_buffer(cfg.debug_wr_phys, aperture))?;
@@ -344,6 +387,53 @@ mod tests {
     }
 
     #[test]
+    fn gv11b_privring_delay_behavior_on_clear_multipoll_and_timeout() {
+        // Immediate clear performs zero delays.
+        let mut io = Mock::new();
+        let mut delays = [0u32; 8];
+        let mut n = 0usize;
+        assert_eq!(
+            privring_enumerate_with_delay(&mut io, PRIVRING_POLLS, |us| {
+                delays[n] = us;
+                n += 1;
+            }),
+            Ok(())
+        );
+        assert_eq!(n, 0);
+
+        // Multi-poll clear delays 500 us between attempts, not after the final clearing read.
+        let mut io = Mock::new().busy(PRI_RINGMASTER_COMMAND, 4, 2);
+        let mut n = 0usize;
+        assert_eq!(
+            privring_enumerate_with_delay(&mut io, PRIVRING_POLLS, |us| {
+                delays[n] = us;
+                n += 1;
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            &delays[..n],
+            &[PRIVRING_POLL_DELAY_US, PRIVRING_POLL_DELAY_US]
+        );
+
+        // Timeout remains bounded and does not delay after the final exhausted poll.
+        let mut io = Mock::new().busy(PRI_RINGMASTER_COMMAND, 4, u32::MAX);
+        let mut n = 0usize;
+        assert_eq!(
+            privring_enumerate_with_delay(&mut io, 3, |us| {
+                delays[n] = us;
+                n += 1;
+            }),
+            Err(Error::Timeout)
+        );
+        assert_eq!(io.len, 4);
+        assert_eq!(
+            &delays[..n],
+            &[PRIVRING_POLL_DELAY_US, PRIVRING_POLL_DELAY_US]
+        );
+    }
+
+    #[test]
     fn gv11b_privring_never_touches_legacy_registers() {
         let mut io = Mock::new();
         privring_enumerate(&mut io, 1).unwrap();
@@ -414,6 +504,25 @@ mod tests {
             Err(Error::Io(NvStatus(0x65)))
         );
         assert_eq!(io.writes(), 2);
+    }
+
+    #[test]
+    fn gv11b_fb_set_bits_rejects_pri_errors_without_writeback() {
+        for reg in [FB_MMU_CTRL, FB_HSHUB_NUM_ACTIVE_LTCS] {
+            for bad in [0xffff_ffffu32, 0xbad0_0001] {
+                let mut io = Mock::new().with(reg, bad);
+                assert_eq!(
+                    fb_init_sysmem(&mut io, &sysmem(Aperture::SystemCoherent, false)),
+                    Err(Error::Io(NvStatus(0xffff)))
+                );
+                assert!(
+                    !io.ops()
+                        .iter()
+                        .any(|op| matches!(op, Some(Op::W(r, _)) if *r == reg)),
+                    "PRI fault 0x{bad:08x} on 0x{reg:06x} must not emit writeback"
+                );
+            }
+        }
     }
 
     #[test]
@@ -490,6 +599,41 @@ mod tests {
     }
 
     #[test]
+    fn gv11b_privring_rejects_pri_errors_immediately() {
+        for bad in [0xbad0_0001u32, u32::MAX] {
+            let mut io = Mock::new().busy(PRI_RINGMASTER_COMMAND, bad, 1);
+            let mut delays = 0u32;
+            assert_eq!(
+                privring_enumerate_with_delay(&mut io, PRIVRING_POLLS, |_| delays += 1),
+                Err(Error::Io(NvStatus(0xffff)))
+            );
+            assert_eq!(delays, 0);
+            assert_eq!(
+                io.ops(),
+                &[
+                    Some(Op::W(
+                        PRI_RINGMASTER_COMMAND,
+                        PRI_RINGMASTER_ENUMERATE_AND_START
+                    )),
+                    Some(Op::R(PRI_RINGMASTER_COMMAND)),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn gv11b_invalidate_rejects_pri_errors_in_poll() {
+        for bad in [0xbad0_0001u32, 0xbad0_8000u32, u32::MAX] {
+            let mut io = Mock::new().with(FB_MMU_CTRL, bad);
+            assert_eq!(
+                mmu_invalidate_pdb_sysmem(&mut io, 0x1000, Aperture::SystemCoherent, 4),
+                Err(Error::Io(NvStatus(0xffff)))
+            );
+            assert_eq!(io.ops(), &[Some(Op::R(FB_MMU_CTRL))]);
+        }
+    }
+
+    #[test]
     fn gv11b_invalidate_ignores_other_mmu_ctrl_bits() {
         let mut io = Mock::new().with(FB_MMU_CTRL, 0x0203_f800);
         assert_eq!(
@@ -537,6 +681,42 @@ mod tests {
         assert_eq!(e.fault_type, 5);
         assert!(!e.replayable);
         assert_eq!(e.client, 0x7f);
+    }
+
+    #[test]
+    fn gv11b_sysmem_rejects_pri_fault_alias_debug_buffers() {
+        let base = Gv11bFbSysmem {
+            flush_phys: 0x1_0000_1000,
+            debug_wr_phys: 0x1_0000_2000,
+            debug_rd_phys: 0x1_0000_3000,
+            aperture: Aperture::SystemCoherent,
+            priv_sec_en: true,
+        };
+        assert_eq!(base.validate(), Ok(()));
+        for bad in [0xba_d000_0000u64, 0xba_dfff_f000] {
+            for ap in [Aperture::SystemCoherent, Aperture::SystemNoncoherent] {
+                let wr_bad = Gv11bFbSysmem {
+                    debug_wr_phys: bad,
+                    aperture: ap,
+                    ..base
+                };
+                assert_eq!(wr_bad.validate(), Err(Error::AddressRange));
+                let rd_bad = Gv11bFbSysmem {
+                    debug_rd_phys: bad,
+                    aperture: ap,
+                    ..base
+                };
+                assert_eq!(rd_bad.validate(), Err(Error::AddressRange));
+            }
+        }
+        for ok in [0xba_cfff_f000u64, 0xba_e000_0000] {
+            let valid = Gv11bFbSysmem {
+                debug_wr_phys: ok,
+                debug_rd_phys: ok,
+                ..base
+            };
+            assert_eq!(valid.validate(), Ok(()));
+        }
     }
 
     #[test]

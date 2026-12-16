@@ -146,7 +146,9 @@ class RebootScriptOfflineTests(unittest.TestCase):
             fake_sysrq.write_text("176\n")
             marker = td / "in_dmesg"
             (fake_bin / "dmesg").write_text(
-                f"#!/bin/sh\ntouch {shlex.quote(str(marker))}\nsleep 5\n"
+                # Publish readiness in the process that waits. A child started
+                # after killpg could miss SIGINT and outlast the test deadline.
+                f"#!/bin/sh\n: > {shlex.quote(str(marker))}\nexec /bin/sleep 15\n"
             )
             with subprocess.Popen(
                 ["sh", str(copy), "--confirm"],

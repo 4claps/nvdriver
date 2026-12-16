@@ -27,10 +27,21 @@ bash() {
 }
 python3() {
     case "$*" in
+        tests/offline/test_dev_health_module_state.py) [ "$FAILED_STEP" != early_validation ] ;;
+        tests/offline/test_generation_integration.py) return 0 ;;
         tools/vm/run_guest.py) [ "$FAILED_STEP" != guest ] ;;
         tools/build_compat32_probe.py*) [ "$FAILED_STEP" != compat32_build ] ;;
         *) return 0 ;;
     esac
+}
+env() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            *=*) shift ;;
+            *) break ;;
+        esac
+    done
+    "$@"
 }
 sudo() { touch target/fixture-live-invoked; }
 modinfo() { return 0; }
@@ -89,6 +100,17 @@ class GuestStepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL guest ", result.stdout)
         self.assertIn("PASS guest_iommu\n", result.stdout)
+
+    def test_earlier_failure_stops_before_live_control(self):
+        result, root = self.simulate("early_validation")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL dev_health_module_state ", result.stdout)
+        self.assertIn("SKIP live (an earlier validation step failed)", result.stdout)
+        self.assertFalse((root / "target/fixture-live-invoked").exists())
+        self.assertEqual(
+            (root / "target/validate-logs/live.log").read_text(encoding="utf-8"),
+            "an earlier validation step failed\n",
+        )
 
     def test_offline_flag_skips_live_step(self):
         result, root = self.simulate("", extra_args=("--offline",))

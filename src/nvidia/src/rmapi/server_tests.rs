@@ -1193,16 +1193,388 @@ fn gsp_host_side_controls_keep_cpu_rm_compute_policy_off_gsp_rm() {
     for cmd in [
         0x0080_1401,
         0x0080_1402,
+        0x0080_180d,
         0x2080_8165,
         0x2080_183c,
         0x2080_0195,
+        0x2080_01a3,
     ] {
         assert!(gsp_host_side_control(cmd), "{cmd:#x}");
     }
     let flags = control_info(0x2080_0195).unwrap().flags;
     assert_eq!(flags & 0x40, 0, "no ROUTE_TO_PHYSICAL");
+    let fabric_flags = control_info(0x2080_01a3).unwrap().flags;
+    assert_eq!(
+        fabric_flags & 0x40,
+        0,
+        "0x208001a3 has no ROUTE_TO_PHYSICAL"
+    );
+    // DMA_GET_CAPS is a CPU-RM control too (`_nv022162rm`): stock answers 0x19 on AD106M, GSP-RM 0x18
+    assert_eq!(control_info(0x0080_180d).unwrap().flags & 0x40, 0);
     assert!(!gsp_host_side_control(0x2080_1303));
     assert!(!gsp_host_side_control(0x90e6_0102));
+
+    // The GSP-RM escape fallback must never forward host-side 0x2a controls (including 0x2080_01a3)
+    // when an active GSP session exists; short (< 12 B) buffers stay governed by ownership alone.
+    let mut node = std::boxed::Box::new(super::node::ControlNode::<4, 16>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let mine = client_for(&mut node.server, &mut objects, &CALLER);
+    for host_cmd in GSP_HOST_SIDE_CONTROLS {
+        let top = escape_top(&[mine, 0xcaf0_0001, host_cmd, 0, 0, 0, 0, 0]);
+        assert!(
+            !node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            "host-side cmd {host_cmd:#x} must not forward to GSP-RM"
+        );
+    }
+    let normal_top = escape_top(&[mine, 0xcaf0_0001, 0x2080_0102, 0, 0, 0, 0, 0]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &normal_top));
+    let short_top = escape_top(&[mine, 0xcaf0_0001]);
+    assert!(node.gsp_forward_allowed(&CALLER, 0x2a, &short_top));
+
+    // Under Gmc, GSS-legacy 0x2080_8165 (bit 15 set) remains GSP-RM-owned and must still forward, while
+    // every other host-side control stays host-only. Both forwarder checks (ioctl ownership and the flat
+    // check the modeset escape also takes) must agree.
+    use crate::gpu::{gsp_pointer_controls::escape_forwards_flat, gsp_rpc::GspAbiVersion};
+    use crate::rmapi::abi::{self, Abi};
+    abi::set_thread_override(Some(Abi::Gmc));
+    let got = GSP_HOST_SIDE_CONTROLS.map(|cmd| {
+        let top = escape_top(&[mine, 0xcaf0_0001, cmd, 0, 0, 0, 0, 0]);
+        (
+            cmd,
+            node.gsp_forward_allowed(&CALLER, 0x2a, &top),
+            escape_forwards_flat(GspAbiVersion::R580, 0x2a, &top),
+        )
+    });
+    abi::set_thread_override(None);
+    for (cmd, allowed, flat) in got {
+        assert_eq!(allowed, cmd == 0x2080_8165, "{cmd:#x} gsp_forward_allowed");
+        assert_eq!(flat, allowed, "{cmd:#x} escape_forwards_flat");
+    }
+}
+
+/// A user may not take a client handle the driver uses outside this server.
+/// Stock registers its internal clients in its one server, so the same request gets
+/// INSERT_DUPLICATE_NAME there.
+#[test]
+fn internal_client_handles_are_reserved() {
+    let mut server = std::boxed::Box::new(Server::<8, 64>::new());
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let alloc = |server: &mut Server<8, 64>, objects: &mut AnyClass, root: u32| {
+        let mut request = Alloc {
+            root,
+            parent: 0,
+            new: 0,
+            class: 0x41,
+            flags: 0,
+        };
+        let st = server.alloc(&CALLER, &mut request, false, &mut [], objects);
+        (st, request.new)
+    };
+    for reserved in [INTERNAL_CLIENT_GOLDEN, INTERNAL_CLIENT_MODESET_VRAM] {
+        assert_eq!(
+            alloc(&mut server, &mut objects, reserved).0,
+            status::INSERT_DUPLICATE_NAME,
+            "user took internal client {reserved:#x}"
+        );
+        assert!(!server.client_exists(reserved));
+        // the generator never hands one out either
+        assert_ne!(
+            reserved & !CLIENT_INDEX_MASK,
+            CLIENT_HANDLE_BASE,
+            "internal client {reserved:#x} is in the generated range"
+        );
+    }
+    // the rest of the stock internal base and generated handles still work (oracle parity)
+    assert_eq!(alloc(&mut server, &mut objects, 0xc1e0_0000).0, status::OK);
+    let (st, generated) = alloc(&mut server, &mut objects, 0);
+    assert_eq!(st, status::OK);
+    assert_eq!(generated & !CLIENT_INDEX_MASK, CLIENT_HANDLE_BASE);
+}
+
+/// Counts the controls that reach the object layer.
+struct Reached(u32);
+impl Objects for Reached {
+    fn construct(
+        &mut self,
+        _: &ObjectRef,
+        _: &'static ResourceDescriptor,
+        _: &mut [u8],
+        _: &Scope,
+    ) -> NvStatus {
+        status::OK
+    }
+    fn destruct(&mut self, _: &ObjectRef) {}
+    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        self.0 += 1;
+        status::OK
+    }
+}
+
+fn alloc_as<O: Objects>(
+    server: &mut Server<4, 64>,
+    objects: &mut O,
+    who: &Caller,
+    (root, parent, handle, class): (u32, u32, u32, u32),
+    params: &mut [u8],
+) -> (NvStatus, u32) {
+    let mut request = Alloc {
+        root,
+        parent,
+        new: handle,
+        class,
+        flags: 0,
+    };
+    let pointer = !params.is_empty();
+    let st = server.alloc(who, &mut request, pointer, params, objects);
+    (st, request.new)
+}
+
+/// A client of `who` with device 0x100 and subdevice 0x101.
+fn subdevice_tree<O: Objects>(server: &mut Server<4, 64>, objects: &mut O, who: &Caller) -> u32 {
+    let (st, root) = alloc_as(server, objects, who, (0, 0, 0, 0x41), &mut []);
+    assert_eq!(st, status::OK);
+    for (parent, handle, class) in [(root, 0x100, 0x80), (0x100, 0x101, 0x2080)] {
+        let size = resources::parameter_size(class, true).unwrap() as usize;
+        let mut params = std::vec![0u8; size];
+        let (st, _) = alloc_as(
+            server,
+            objects,
+            who,
+            (root, parent, handle, class),
+            &mut params,
+        );
+        assert_eq!(st, status::OK, "{handle:#x}");
+    }
+    root
+}
+
+fn subdevice_control<O: Objects>(
+    server: &mut Server<4, 64>,
+    objects: &mut O,
+    who: &Caller,
+    root: u32,
+    cmd: u32,
+    size: usize,
+) -> NvStatus {
+    let control = Control {
+        client: root,
+        object: 0x101,
+        cmd,
+        flags: 0,
+        params_size: size as u32,
+        pointer_nonnull: true,
+    };
+    server.control(
+        who,
+        &control,
+        &mut std::vec![0u8; size],
+        &EMPTY,
+        objects,
+        &mut UserWrites::default(),
+    )
+}
+
+// The native control path applies the RMCTRL flags (`rmControlValidateClientPrivilegeAccess`):
+// 0x2080012b PROMOTE_CTX is PRIVILEGED (0x10244) and 0x2080012c EVICT_CTX is kernel-only (0x1c240).
+#[test]
+fn native_control_refuses_privileged_and_kernel_only_controls_to_users() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    for (cmd, size) in [(0x2080_012b, 560), (0x2080_012c, 20)] {
+        assert_eq!(
+            subdevice_control(&mut server, &mut objects, &CALLER, root, cmd, size),
+            status::INSUFFICIENT_PERMISSIONS,
+            "{cmd:#x}"
+        );
+    }
+    assert_eq!(objects.0, 0, "no refused control reaches the object layer");
+}
+
+#[test]
+fn native_control_returns_not_supported_for_an_internal_method() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    // This method's only flag is INTERNAL (0x80).
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_0a02, 16),
+        status::NOT_SUPPORTED
+    );
+}
+
+#[test]
+fn native_control_keeps_non_privileged_admin_and_kernel_controls() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    // NON_PRIVILEGED (0x48) for a user.
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_0112, 12),
+        status::OK
+    );
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    // PRIVILEGED for an administrator.
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &admin, root, 0x2080_012b, 560),
+        status::OK
+    );
+    assert_eq!(objects.0, 2);
+}
+
+// A control with an access right (RS_ACCESS_NICE, 0x2) needs admin, as in the GSP route `validate`.
+// 0x20801115 has flags 0x68 (NON_PRIVILEGED) and access right 2.
+#[test]
+fn native_control_refuses_access_right_controls_to_users() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &CALLER, root, 0x2080_1115, 8),
+        status::INSUFFICIENT_PERMISSIONS
+    );
+    assert_eq!(objects.0, 0);
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    assert_eq!(
+        subdevice_control(&mut server, &mut objects, &admin, root, 0x2080_1115, 8),
+        status::OK
+    );
+    assert_eq!(objects.0, 1);
+}
+
+// SET_INTERLEAVE_LEVEL (access right 2) is gated by the kernel adapter (`on_interleave_request`), not here.
+#[test]
+fn native_control_leaves_interleave_level_to_the_kernel_gate() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let size = resources::parameter_size(0xa06c, true).unwrap() as usize;
+    let mut params = std::vec![0u8; size];
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (root, 0x100, 0x200, 0xa06c),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
+    let control = Control {
+        client: root,
+        object: 0x200,
+        cmd: 0xa06c_0107,
+        flags: 0,
+        params_size: 4,
+        pointer_nonnull: true,
+    };
+    let st = server.control(
+        &CALLER,
+        &control,
+        &mut [2, 0, 0, 0],
+        &EMPTY,
+        &mut objects,
+        &mut UserWrites::default(),
+    );
+    assert_eq!(st, status::OK);
+    assert_eq!(objects.0, 1);
+}
+
+// `ksmdbgssnConstruct_IMPL` (CPU-RM): the debugged client and its 3D object must exist and the
+// caller needs debug rights on the object. A user may not attach a debugger to another user's object.
+#[test]
+fn debugger_alloc_refuses_a_foreign_app_client() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let victim_caller = Caller { owner: 8, ..CALLER };
+    let victim = subdevice_tree(&mut server, &mut objects, &victim_caller);
+    let attacker = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&victim.to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (attacker, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
+    assert!(server.object(attacker, 0x200).is_none());
+    // A target object that does not exist under the app client.
+    params[4..8].copy_from_slice(&attacker.to_le_bytes());
+    params[8..12].copy_from_slice(&0x999u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (attacker, 0x100, 0x201, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INVALID_OBJECT_PARENT);
+}
+
+#[test]
+fn debugger_alloc_returns_invalid_client_for_a_missing_app_client() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = Reached(0);
+    let root = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&(root + 1).to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (root, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::INVALID_CLIENT);
+}
+
+#[test]
+fn debugger_alloc_keeps_own_client_and_admin() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let victim_caller = Caller { owner: 8, ..CALLER };
+    let victim = subdevice_tree(&mut server, &mut objects, &victim_caller);
+    let own = subdevice_tree(&mut server, &mut objects, &CALLER);
+    // hAppClient 0 names the caller's own client.
+    let mut params = [0u8; 12];
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &CALLER,
+        (own, 0x100, 0x200, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
+    params[4..8].copy_from_slice(&victim.to_le_bytes());
+    let admin = Caller {
+        admin: true,
+        ..CALLER
+    };
+    let (st, _) = alloc_as(
+        &mut server,
+        &mut objects,
+        &admin,
+        (own, 0x100, 0x201, 0x83de),
+        &mut params,
+    );
+    assert_eq!(st, status::OK);
 }
 
 #[test]
@@ -1267,4 +1639,70 @@ fn global_control_index_preserves_first_match_and_misses() {
             METHODS.iter().find(|entry| entry.id == command)
         );
     }
+}
+
+const FLAG_PRIVILEGED: u32 = 0x4;
+const FLAG_NON_PRIVILEGED: u32 = 0x8;
+
+/// The 580.178.04 commands a 615-or-later client may send without being an administrator, read from the
+/// tables: PRIVILEGED in 580.178.04, and NON_PRIVILEGED with the same parameter block in every compiled-in
+/// GMCAPI-generation profile.
+fn privileged_in_580_only() -> Vec<u32> {
+    use crate::rmapi::control_table::METHODS;
+    let mut found: Vec<u32> = METHODS
+        .iter()
+        .filter(|old| old.flags & FLAG_PRIVILEGED != 0)
+        .filter(|old| {
+            crate::profile::PROFILES.iter().all(|profile| {
+                profile.tables.methods.iter().any(|new| {
+                    new.id == old.id
+                        && new.class == old.class
+                        && new.param_size == old.param_size
+                        && new.flags & FLAG_NON_PRIVILEGED != 0
+                        && new.flags & FLAG_PRIVILEGED == 0
+                })
+            })
+        })
+        .map(|old| old.id)
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+#[test]
+fn r615_unprivileged_controls_are_the_ones_the_release_tables_relax() {
+    // NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO: 0x145 in 580.178.04, 0x149 from 615.71.09 on, 12 bytes in both.
+    let relaxed = privileged_in_580_only();
+    assert_eq!(relaxed, [0x2080_2a0c]);
+    for &cmd in &relaxed {
+        assert!(r615_unprivileged_control(cmd));
+    }
+    // A command the 615 generation relaxed with a different parameter block is not one of them
+    // (0x2080_1361: 16 bytes PRIVILEGED in 580.178.04, 8,208 bytes NON_PRIVILEGED from 615.71.09 on).
+    assert!(!r615_unprivileged_control(0x2080_1361));
+    assert!(!r615_unprivileged_control(0x2080_1362));
+}
+
+#[test]
+fn lce_shim_info_needs_no_administrator_under_the_580_interface_only() {
+    use crate::rmapi::abi::{set_thread_override, Abi};
+    const LCE_SHIM_INFO: u32 = 0x2080_2a0c;
+    // Still PRIVILEGED in 580.178.04's table: NV2080_CTRL_CMD_CE_UPDATE_PCE_LCE_MAPPINGS_V2 (the next entry).
+    const STILL_PRIVILEGED: u32 = 0x2080_2a0d;
+
+    set_thread_override(Some(Abi::R580));
+    let method = control_info(LCE_SHIM_INFO).unwrap();
+    assert_ne!(method.flags & FLAG_PRIVILEGED, 0);
+    assert!(unprivileged_since_r615(LCE_SHIM_INFO));
+    assert_ne!(
+        control_info(STILL_PRIVILEGED).unwrap().flags & FLAG_PRIVILEGED,
+        0
+    );
+    assert!(!unprivileged_since_r615(STILL_PRIVILEGED));
+
+    // Under a GMCAPI-generation interface the active table is the release's own: nothing is added.
+    set_thread_override(Some(Abi::Gmc));
+    assert!(!unprivileged_since_r615(LCE_SHIM_INFO));
+    set_thread_override(None);
 }

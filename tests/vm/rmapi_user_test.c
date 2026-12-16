@@ -7,6 +7,7 @@
  * reply layouts). */
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,13 +15,41 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define NODE "/dev/nvidia-rs-rmapi-ctl"
 #define GPU_NODE "/dev/nvidia-rs-rmapi-gpu0"
 #define ESC(nr, size) _IOC(_IOC_READ | _IOC_WRITE, 'F', (nr), (size))
 static unsigned checks;
-#define CHECK(x) do { if (!(x)) { printf("NV_RS_VM_RMAPI_FAIL line %d errno %d\n", __LINE__, errno); return 1; } checks++; } while (0)
+/* Result markers go to the kernel log as ONE write() per line. The serial console is shared with kernel
+ * messages, and a userspace line written through the tty can be split by a kernel line (the gate then lost or
+ * mangled a result); a /dev/kmsg record is atomic, so a marker can neither be split nor split another line.
+ * The guest boots with printk.devkmsg=on (no rate limit). A marker that cannot be written ends the test
+ * loudly instead of being dropped. */
+static void emit(const char *fmt, ...)
+{
+    static int kmsg = -1;
+    char line[512];
+    va_list ap;
+    int n;
+    ssize_t w;
+
+    va_start(ap, fmt);
+    n = vsnprintf(line, sizeof line - 1, fmt, ap);
+    if (n > 0 && n < (int)sizeof line - 1)
+        line[n++] = '\n'; /* a complete record: the console must not hold an unterminated one back */
+    va_end(ap);
+    if (kmsg < 0)
+        kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    w = n > 0 && n < (int)sizeof line && kmsg >= 0 ? write(kmsg, line, (size_t)n) : -1;
+    if (w != n) {
+        fprintf(stderr, "NV_RS_VM_RMAPI_FAIL cannot write marker to /dev/kmsg (errno %d)\n", errno);
+        _exit(1);
+    }
+}
+#define CHECK(x) do { if (!(x)) { emit("NV_RS_VM_RMAPI_FAIL line %d errno %d", __LINE__, errno); return 1; } checks++; } while (0)
 
 struct nvos64 { uint32_t root, parent, object, klass; uint64_t params, rights; uint32_t size, flags, status, pad; };
 struct nvos21 { uint32_t root, parent, object, klass; uint64_t params; uint32_t size, status; };
@@ -73,6 +102,108 @@ static uint32_t sysmem(int fd, uint32_t client, uint32_t device, uint32_t handle
     return make(fd, client, device, handle, 0x3e, m);
 }
 static uint8_t pattern(unsigned page) { return (uint8_t)(page * 7 + 1); }
+/* Compare the same native mapping context and pages within the same guest.
+ * Module parameter writes, contents checks and munmap are not timed. */
+static int batch_mode(int mode)
+{
+    int fd = open("/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_pages",
+                  O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t written = write(fd, mode ? "1\n" : "0\n", 2);
+    int closed = close(fd);
+    return written == 2 && !closed ? 0 : -1;
+}
+static uint64_t batch_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts))
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static int batch_sample(int fd, unsigned pages, int mode, uint64_t *total)
+{
+    if (batch_mode(mode))
+        return -1;
+    *total = 0;
+    for (unsigned rep = 0; rep < 8; ++rep) {
+        uint64_t start = batch_ns();
+        volatile uint8_t *alias = mmap(NULL, (size_t)pages * 4096,
+                                       PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        uint64_t end = batch_ns();
+        if (alias == MAP_FAILED)
+            return -1;
+        int bad = !start || end <= start;
+        for (unsigned page = 0; page < pages; ++page)
+            if (alias[page * 4096 + page] != pattern(page))
+                bad = 1;
+        if (munmap((void *)alias, (size_t)pages * 4096) || bad)
+            return -1;
+        *total += end - start;
+    }
+    return 0;
+}
+static int page_batch_benchmark(int fd)
+{
+    static const unsigned sizes[] = {16, 512};
+    /* Finish serial output before unload can write kernel markers into
+     * a partially transmitted timing record. No console I/O is timed. */
+    emit("NV_RS_VM_PAGE_BATCH_BEGIN");
+    for (unsigned size = 0; size < sizeof sizes / sizeof sizes[0]; ++size) {
+        for (unsigned pair = 0; pair < 16; ++pair) {
+            uint64_t scalar = 0, batch = 0;
+            int first = pair & 1;
+            if (batch_sample(fd, sizes[size], first, first ? &batch : &scalar) ||
+                batch_sample(fd, sizes[size], !first, first ? &scalar : &batch)) {
+                (void)batch_mode(0);
+                return -1;
+            }
+            emit("NV_RS_VM_PAGE_BATCH_PAIR {\"pages\":%u,\"pair\":%u,\"maps\":8,"
+                 "\"scalar_ns\":%llu,\"batch_ns\":%llu}", sizes[size], pair,
+                   (unsigned long long)scalar, (unsigned long long)batch);
+        }
+    }
+    if (batch_mode(1))
+        return -1;
+    emit("NV_RS_VM_PAGE_BATCH_END");
+    if (fflush(stdout) || tcdrain(STDOUT_FILENO))
+        return -1;
+    return 0;
+}
+
+
+static int batch_partial_failure(int fd)
+{
+    int control = open("/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_fail",
+                       O_WRONLY | O_CLOEXEC);
+    if (control < 0)
+        return -1;
+    ssize_t written = write(control, "1\n", 2);
+    int closed = close(control);
+    if (written != 2 || closed)
+        return -1;
+    void *failed = mmap(NULL, 16 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (failed != MAP_FAILED) {
+        munmap(failed, 16 * 4096);
+        return -1;
+    }
+    if (errno != EAGAIN)
+        return -1;
+    /* Same context can map the entire range after the failed attempt. */
+    volatile uint8_t *alias = mmap(NULL, 16 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (alias == MAP_FAILED)
+        return -1;
+    int bad = 0;
+    for (unsigned page = 0; page < 16; ++page)
+        if (alias[page * 4096 + page] != pattern(page))
+            bad = 1;
+    if (munmap((void *)alias, 16 * 4096) || bad)
+        return -1;
+    emit("NV_RS_VM_BATCH_RETRY_PASS");
+    return fflush(stdout) || tcdrain(STDOUT_FILENO) ? -1 : 0;
+}
+
+
 /* Compare the complete public tables through the same guest device and subdevice. */
 static int graphics_caps_match(int fd, uint32_t client, uint32_t device, uint32_t subdevice)
 {
@@ -604,6 +735,24 @@ int main(void)
     for (i = 0, status = 0; i < 0x200000; i += 0x400) status |= big[i];
     CHECK(status == 0);
     for (i = 0; i < 512; i++) big[i * 4096 + i] = pattern(i);
+    /* Absence is allowed only on scalar-only guest builds. Any other
+     * open failure is an error. Kernel capability evidence is independently
+     * compared with the userspace result by the host gate. */
+    {
+        int control = open("/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_pages",
+                           O_RDONLY | O_CLOEXEC);
+        int capable = control >= 0;
+        CHECK(capable || errno == ENOENT);
+        CHECK(!capable || close(control) == 0);
+        if (capable) {
+            CHECK(page_batch_benchmark(mfd) == 0);
+            CHECK(batch_partial_failure(mfd) == 0);
+            emit("NV_RS_VM_PAGE_BATCH_USER_MODE 1");
+        } else {
+            emit("NV_RS_VM_PAGE_BATCH_USER_MODE 0");
+        }
+        CHECK(fflush(stdout) == 0 && tcdrain(STDOUT_FILENO) == 0);
+    }
     /* A second mapping of the same object, from its fourth page, with an offset in the page;
      * the address comes back with that offset. */
     CHECK(map(fd, client, hdev, hbig, 0x3234, 0x2000, mfd2, &m2) == 0);
@@ -719,6 +868,8 @@ int main(void)
     big[0] = 0x33;
     CHECK(close(mfd) == 0 && close(fd) == 0 && close(gfd) == 0);
     CHECK(big[0] == 0x33 && part[4096 + 4] == pattern(4) && note[5] == 0x5a);
-    printf("NV_RS_VM_RMAPI_PASS {\"checks\":%u,\"gpus\":1,\"gpu_id\":%u}\n", checks, gpu);
+    emit("NV_RS_VM_RMAPI_PASS {\"checks\":%u,\"gpus\":1,\"gpu_id\":%u}", checks, gpu);
+    if (fflush(stdout) || tcdrain(STDOUT_FILENO))
+        return 1;
     return 0;
 }

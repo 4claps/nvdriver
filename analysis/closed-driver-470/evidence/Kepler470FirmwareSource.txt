@@ -1,0 +1,57 @@
+Kepler per-chip firmware: where it comes from and who provides it
+
+module:    /tmp/opencode/kepler-470/nvidia.ko
+  size:    42732736
+  sha256:  4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
+rm object: /tmp/opencode/470-extract/kernel/nvidia/nv-kernel.o_binary
+  size:    41624296
+  sha256:  f1a669292097e62ae6255cf5a62b5068cd5fe8a4157e5d0c38852d57d5038a43
+
+=== 1. who provides the per-chip firmware directory ===
+directory: /tmp/opencode/kepler-470/gk20a
+owner:     linux-firmware
+  fecs_data.bin
+  fecs_data.bin.zst
+  fecs_inst.bin
+  fecs_inst.bin.zst
+  gpccs_data.bin
+  gpccs_data.bin.zst
+  gpccs_inst.bin
+  gpccs_inst.bin.zst
+  sw_bundle_init.bin
+  sw_bundle_init.bin.zst
+  sw_ctx.bin
+  sw_ctx.bin.zst
+  sw_method_init.bin
+  sw_method_init.bin.zst
+  sw_nonctx.bin
+  sw_nonctx.bin.zst
+
+=== 2. firmware path strings in the built kernel module ===
+  nvidia/470.256.02/gsp.bin
+  nvidia/470.256.02/gsp_log.bin
+
+=== 3. request_firmware call sites in NVIDIA's 470 source ===
+  nvidia/nv.c:3686: if (request_firmware(&fw, nv_firmware_path(fw_type), nvl->dev) != 0)
+  firmware types served by nv_firmware_path:
+    nvidia/nv.c:81: #define NV_FIRMWARE_GSP_FILENAME     "nvidia/" NV_VERSION_STRING "/gsp.bin"
+    nvidia/nv.c:82: #define NV_FIRMWARE_GSP_LOG_FILENAME "nvidia/" NV_VERSION_STRING "/gsp_log.bin"
+    nvidia/nv.c:84: MODULE_FIRMWARE(NV_FIRMWARE_GSP_FILENAME);
+    nvidia/nv.c:3667: return NV_FIRMWARE_GSP_FILENAME;
+    nvidia/nv.c:3669: return NV_FIRMWARE_GSP_LOG_FILENAME;
+
+=== 4. are the per-chip images in the module or the RM blob? ===
+  fecs_data.bin: 1920 bytes, in module=False, in RM blob=False
+  fecs_inst.bin: 15356 bytes, in module=False, in RM blob=False
+  gpccs_data.bin: 1800 bytes, in module=False, in RM blob=False
+  gpccs_inst.bin: 8171 bytes, in module=False, in RM blob=False
+  sw_bundle_init.bin: 6696 bytes, in module=False, in RM blob=False
+  sw_ctx.bin: 4464 bytes, in module=False, in RM blob=False
+  sw_method_init.bin: 10304 bytes, in module=False, in RM blob=False
+  sw_nonctx.bin: 1360 bytes, in module=False, in RM blob=False
+
+=== 5. build stamps in the RM blob ===
+  Apr 28 2023 20:25:25
+  Jun 28 2019 12:06:24
+  per-chip image stamp 'Jan 17 2014' occurs in the RM blob: False
+

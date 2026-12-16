@@ -1091,6 +1091,9 @@ def check_rm_controls_unicorn_oracle() -> dict:
     emu.wq(dev + 0x128, gpures)
     emu.wq(gpures + 0xe0, gpu)
     emu.wq(gpu + 0x1e88, bif)
+    # OBJBIF StateInitLocked (`_nv017792rm`) sets bit 31 (NOT_IN_REGISTRY) of +0xbc8 when no
+    # PCIEPowerControl key is found (`tools/generate_pcie_power_control_oracle.py`).
+    emu.wb(bif + 0xbcb, 0x80)
     emu.wq(gpu + 0x1ed0, fb2)
     emu.wq(gpu + 0x1fb0, dma)
     emu.wq(gpu + 0x2068, perf)
@@ -1594,7 +1597,8 @@ def check_rm_controls_unicorn_oracle() -> dict:
         ("0x0080028e", "_nv022211rm", b"\xaa", None, 0x00, b"\x00"),
         ("0x00800290", "_nv022221rm", b"", None, 0x00, b""),
         ("0x00800298", "_nv022210rm", b"\xaa" * 8, None, 0x00, b"\x00" + b"\xaa" * 7),
-        ("0x00800106", "_nv022143rm", b"\xaa" * 12, None, 0x00, b"\x00" * 12),
+        ("0x00800106", "_nv022143rm", b"\xaa" * 12, None, 0x00,
+         struct.pack("<3I", 0x80000000, 0, 0)),
         ("0x00801201", "_nv022149rm", b"\xaa" * 32, None, 0x26, b"\xaa" * 32),
         ("0x00801202", "_nv022153rm", b"\xaa" * 16, None, 0x26, b"\xaa" * 16),
         ("0x00801205", "_nv022152rm", b"\xaa" * 4, None, 0x00, b"\x00" * 4),

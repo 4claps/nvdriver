@@ -39,6 +39,20 @@ pub struct ReleaseResult {
     pub charge: u64,
 }
 
+/// Outcome of planning a pool trim for a fresh charge that cannot reuse pooled pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreshTrimPlan {
+    /// Even an empty pool cannot admit the charge (exceeds `total_max` or `mem_max`),
+    /// or `pages == 0`: caller must fail without retrying.
+    CannotFit,
+    /// Current pool already sits at or below the maximum size that admits the charge
+    /// (e.g. a concurrent shrinker reclaimed idle pool pages): caller may run its
+    /// bounded retry immediately without trimming.
+    AlreadyFits,
+    /// Trimming the combined pool down to the returned page count makes the charge fit.
+    TrimTo(u64),
+}
+
 /// Slice-backed allocation lifecycle & budget state machine.
 ///
 /// Storage is owned by the caller (e.g. a growable `KernelVec<Option<AllocRecord>>`
@@ -307,6 +321,73 @@ impl AllocLedger {
         Some(target)
     }
 
+    /// Plans pool trimming before retrying a failed fresh charge of `pages` (which cannot come
+    /// from the page pool: a fresh driver alloc, a shortfall after pool pop, a second-device DMA
+    /// map, or a user-pinned / shared / external / KMS registration), distinguishing a charge that
+    /// already fits after concurrent reclaim from one that cannot fit even with an empty pool.
+    pub const fn fresh_trim_plan(
+        &self,
+        pages: u64,
+        user_pinned: bool,
+        pool_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> FreshTrimPlan {
+        if pages == 0 {
+            return FreshTrimPlan::CannotFit;
+        }
+        let footprint = self.footprint();
+        let Some(needed_total) = footprint.checked_add(pages) else {
+            return FreshTrimPlan::CannotFit;
+        };
+        if needed_total > total_max {
+            return FreshTrimPlan::CannotFit;
+        }
+        let slack_total = total_max - needed_total;
+        let for_total = self.pool_claim.saturating_add(slack_total);
+        let target = if user_pinned {
+            for_total
+        } else {
+            let user = self
+                .user_pinned_pages
+                .saturating_add(self.reserved_user_pinned_pages);
+            let driver_base = footprint.saturating_sub(user);
+            let Some(needed_mem) = driver_base.checked_add(pages) else {
+                return FreshTrimPlan::CannotFit;
+            };
+            if needed_mem > mem_max {
+                return FreshTrimPlan::CannotFit;
+            }
+            let slack_mem = mem_max - needed_mem;
+            let for_mem = self.pool_claim.saturating_add(slack_mem);
+            if for_mem < for_total {
+                for_mem
+            } else {
+                for_total
+            }
+        };
+        if target >= pool_pages {
+            return FreshTrimPlan::AlreadyFits;
+        }
+        FreshTrimPlan::TrimTo(target)
+    }
+
+    /// The pool size to trim to before retrying a failed fresh charge of `pages`, or `None` when
+    /// even an empty pool cannot admit `pages` or the pool already fits.
+    pub const fn pool_trim_target_fresh(
+        &self,
+        pages: u64,
+        user_pinned: bool,
+        pool_pages: u64,
+        total_max: u64,
+        mem_max: u64,
+    ) -> Option<u64> {
+        match self.fresh_trim_plan(pages, user_pinned, pool_pages, total_max, mem_max) {
+            FreshTrimPlan::TrimTo(target) => Some(target),
+            FreshTrimPlan::CannotFit | FreshTrimPlan::AlreadyFits => None,
+        }
+    }
+
     /// Returns a map reservation whose record was never inserted.
     pub fn unreserve_map(&mut self, pages: u64, user_pinned: bool) {
         self.reserved_pages = self.reserved_pages.saturating_sub(pages);
@@ -320,9 +401,16 @@ impl AllocLedger {
         self.pool_claim = self.pool_claim.saturating_sub(pages);
     }
 
+    /// Returns a reservation whose attempt did not produce a record, retiring `claim_release`
+    /// pages of aggregate `pool_claim` (pass `0` when per-pool claim tracking already retired
+    /// this reservation's credit via [`AllocLedger::pool_popped`]).
+    pub fn unreserve_with_claim(&mut self, count: u64, user_pinned: bool, claim_release: u64) {
+        self.release_reservation(count, user_pinned, claim_release);
+    }
+
     /// Returns a reservation whose attempt did not produce a record.
     pub fn unreserve(&mut self, count: u64, user_pinned: bool) {
-        self.release_reservation(count, user_pinned);
+        self.unreserve_with_claim(count, user_pinned, count);
     }
 
     /// Drops the charge a removed record handed back ([`AllocLedger::put_ptr`],
@@ -344,26 +432,21 @@ impl AllocLedger {
     }
 
     /// Drops `count` of the reservation, on insertion (the record takes the charge over) or on failure (nothing
-    /// did).
-    fn release_reservation(&mut self, count: u64, user_pinned: bool) {
+    /// did), retiring `claim_release` pages from `pool_claim` for non-user-pinned reservations.
+    fn release_reservation(&mut self, count: u64, user_pinned: bool, claim_release: u64) {
         self.reserved_pages = self.reserved_pages.saturating_sub(count);
         if user_pinned {
             self.reserved_user_pinned_pages = self.reserved_user_pinned_pages.saturating_sub(count);
-        } else {
-            // The record takes the charge over, or nothing does; either way the claim on the pool ends here. Pages it
-            // had already taken from the pool were given up as they left (`pool_popped`).
-            self.pool_claim = self.pool_claim.saturating_sub(count);
+        } else if claim_release != 0 {
+            self.pool_claim = self.pool_claim.saturating_sub(claim_release);
         }
     }
 
-    /// Inserts a newly allocated record into the first free slot in `slots`.
-    /// Returns `None` if `slots` has no free slot (caller should grow storage and retry)
-    /// or `ptr == 0` or `count == 0`.
-    /// `charge` is what the record takes from the budget; it is at most `count`, and it is what the caller reserved
-    /// ([`AllocLedger::reserve`]) before producing the pages, whose reservation this record takes over. A range of
-    /// one MAP_SHARED file pinned by several processes maps the same physical pages, so every registration after the
-    /// first is charged only the page array it allocates, not its pages (see `nv_rs_rmapi_shared_range`).
-    pub fn insert(
+    /// Inserts a newly allocated record into the first free slot in `slots`, retiring
+    /// `claim_release` pages of `pool_claim` (pass `0` when per-pool claim tracking already
+    /// retired this reservation's credit via [`AllocLedger::pool_popped`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_with_claim(
         &mut self,
         slots: &mut [Option<AllocRecord>],
         ptr: usize,
@@ -371,6 +454,7 @@ impl AllocLedger {
         charge: u64,
         map_charge: u64,
         user_pinned: bool,
+        claim_release: u64,
     ) -> Option<u64> {
         if ptr == 0 || count == 0 {
             return None;
@@ -397,7 +481,7 @@ impl AllocLedger {
         // The record pays what its admission reserved: the reservation becomes this record's charge instead of
         // staying beside it, so the budget moves by `charge` once and no longer holds the reservation. The map
         // reservation becomes part of the record's charge too, held by it for the first map that needs it.
-        self.release_reservation(charge, user_pinned);
+        self.release_reservation(charge, user_pinned, claim_release);
         self.unreserve_map(map_charge, user_pinned);
         let charged = charge.saturating_add(map_charge);
         self.total_pages = self.total_pages.saturating_add(charged);
@@ -410,6 +494,34 @@ impl AllocLedger {
             rec.map_charge = map_charge;
         }
         Some(token)
+    }
+
+    /// Inserts a newly allocated record into the first free slot in `slots`.
+    /// Returns `None` if `slots` has no free slot (caller should grow storage and retry)
+    /// or `ptr == 0` or `count == 0`.
+    /// `charge` is what the record takes from the budget; it is at most `count`, and it is what the caller reserved
+    /// ([`AllocLedger::reserve`]) before producing the pages, whose reservation this record takes over. A range of
+    /// one MAP_SHARED file pinned by several processes maps the same physical pages, so every registration after the
+    /// first is charged only the page array it allocates, not its pages (see `nv_rs_rmapi_shared_range`).
+    pub fn insert(
+        &mut self,
+        slots: &mut [Option<AllocRecord>],
+        ptr: usize,
+        count: u64,
+        charge: u64,
+        map_charge: u64,
+        user_pinned: bool,
+    ) -> Option<u64> {
+        let claim_release = if charge > count { count } else { charge };
+        self.insert_with_claim(
+            slots,
+            ptr,
+            count,
+            charge,
+            map_charge,
+            user_pinned,
+            claim_release,
+        )
     }
 
     /// The slot index a token names, if any.
@@ -452,6 +564,21 @@ impl AllocLedger {
         rec.charge = rec.charge.saturating_sub(taken);
         self.charge_detached(rest, user_pinned);
         Some(taken)
+    }
+
+    /// Returns the fresh page count [`AllocLedger::charge_map`] would need beyond the record's own
+    /// remaining `map_charge` reservation (0 if `token` is absent/stale or `pages == 0`).
+    pub fn map_fresh_need(&self, slots: &[Option<AllocRecord>], token: u64, pages: u64) -> u64 {
+        if pages == 0 {
+            return 0;
+        }
+        let Some(Some(rec)) = Self::slot_of(token).and_then(|i| slots.get(i)) else {
+            return 0;
+        };
+        if rec.token != token {
+            return 0;
+        }
+        pages.saturating_sub(rec.map_charge)
     }
 
     /// Gives a map charge back that never reached a map - the `pages` [`AllocLedger::charge_map`] reported as taken
@@ -1520,6 +1647,188 @@ mod tests {
         assert_eq!(ledger.pool_trim_target(11, 5, 10, 100, 1000), None);
     }
 
+    /// CodeRabbit on #1559 (finding 2): a second-device DMA map fails `charge_map` when live driver
+    /// charges leave 32 pages of headroom under `mem_max` and one idle 32-page PAT chunk occupies it.
+    /// `map_fresh_need` + `pool_trim_target_fresh` computes the trim target so reclaiming the idle
+    /// PAT chunk lets the second-device DMA map succeed.
+    #[test]
+    fn pool_trim_target_fresh_reclaims_for_second_device_driver_dma_map() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        // Live driver record: 64 pages + 2-page map reservation (first map consumes map_charge).
+        assert!(ledger.reserve(64, false, false, 0, 1000, 98));
+        assert!(ledger.reserve_map(2, false, 0, 1000, 98));
+        let tok = ledger.insert(&mut slots, 0x1000, 64, 64, 2, false).unwrap();
+        assert_eq!(
+            ledger.charge_map(&mut slots, tok, 2, false, 0, 1000, 98),
+            Some(2)
+        );
+        // Live driver charges = 66, mem_max = 98 (32 pages of headroom), one 32-page idle PAT chunk.
+        assert_eq!(
+            ledger.charge_map(&mut slots, tok, 2, false, 32, 1000, 98),
+            None
+        );
+        let fresh_need = ledger.map_fresh_need(&slots, tok, 2);
+        assert_eq!(fresh_need, 2);
+        assert_eq!(
+            ledger.pool_trim_target_fresh(fresh_need, false, 32, 1000, 98),
+            Some(30)
+        );
+        // After detaching the 32-page PAT chunk (pool = 0), second-device DMA map succeeds.
+        assert_eq!(
+            ledger.charge_map(&mut slots, tok, 2, false, 0, 1000, 98),
+            Some(0)
+        );
+        assert_eq!(ledger.total_pages(), 68);
+    }
+
+    /// When a record still holds a partial `map_charge` (e.g., returned `sg_pages`), `map_fresh_need`
+    /// reports only the unreserved remainder so trimming still runs even when full `pages` would not
+    /// fit an empty pool.
+    #[test]
+    fn pool_trim_target_fresh_handles_partial_record_map_charge() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        // Record holds 60 pages + 4 map_charge; total driver = 64, mem_max = 70 (6 headroom).
+        let tok = ledger.insert(&mut slots, 0x2000, 60, 60, 4, false).unwrap();
+        // Second map needs 10 pages total (4 from record, 6 fresh); 32 pooled blocks it.
+        assert_eq!(
+            ledger.charge_map(&mut slots, tok, 10, false, 32, 1000, 70),
+            None
+        );
+        let fresh_need = ledger.map_fresh_need(&slots, tok, 10);
+        assert_eq!(fresh_need, 6);
+        // Full 10 would be refused as unfittable, whereas exact fresh_need 6 trims to 0 and fits.
+        assert_eq!(ledger.pool_trim_target_fresh(10, false, 32, 1000, 70), None);
+        assert_eq!(
+            ledger.pool_trim_target_fresh(fresh_need, false, 32, 1000, 70),
+            Some(0)
+        );
+        assert_eq!(
+            ledger.charge_map(&mut slots, tok, 10, false, 0, 1000, 70),
+            Some(4)
+        );
+    }
+
+    /// CodeRabbit on #1559 (finding 2): user-pinned charges (private/shared pin, external DMA, KMS)
+    /// are bounded by `total_max`, not `mem_max`, so `pool_trim_target_fresh(..., true, ...)` must
+    /// still reclaim idle pool pages even when `need > mem_max`, and refuse when even an empty pool
+    /// would exceed `total_max`.
+    #[test]
+    fn pool_trim_target_fresh_for_user_pinned_ignores_mem_max_and_respects_total_max() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        // 40 driver pages live, 32 pooled, mem_max = 80, total_max = 200.
+        ledger.insert(&mut slots, 0x3000, 40, 40, 0, false).unwrap();
+        // A 150-page user-pinned request exceeds mem_max (80) and is blocked at total_max (40+32+150=222 > 200).
+        assert!(!ledger.reserve(150, true, false, 32, 200, 80));
+        assert_eq!(
+            ledger.pool_trim_target_fresh(150, true, 32, 200, 80),
+            Some(10)
+        );
+        // After trimming the 32-page chunk (pool = 0), 40 + 150 = 190 <= 200 succeeds.
+        assert!(ledger.reserve(150, true, false, 0, 200, 80));
+        ledger.unreserve(150, true);
+        // A 161-page request exceeds total_max even with an empty pool -> do not trim.
+        assert_eq!(ledger.pool_trim_target_fresh(161, true, 32, 200, 80), None);
+    }
+
+    /// In-flight reuse claims (`pool_claim`) remain accounted when computing fresh trim targets:
+    /// trimming stops at `pool_claim + slack` rather than evicting claimed pages, and refuses when
+    /// `driver_base + pages > mem_max`.
+    #[test]
+    fn pool_trim_target_fresh_preserves_in_flight_pool_claims() {
+        let mut ledger = AllocLedger::new();
+        // 64-page reuse reservation claims 64 out of 96 pooled pages; mem_max = 100, total_max = 1000.
+        assert!(ledger.reserve(64, false, true, 96, 1000, 100));
+        assert_eq!(ledger.pool_claim(), 64);
+        // 30 fresh pages do not fit while 32 unclaimed pages sit in pool (64 + 32 + 30 = 126 > 100),
+        // but trimming only 26 unclaimed pages to target = 70 lets 30 fit without evicting the claim.
+        assert!(!ledger.admits_fresh(30, false, 96, 1000, 100));
+        assert_eq!(
+            ledger.pool_trim_target_fresh(30, false, 96, 1000, 100),
+            Some(70)
+        );
+        assert!(ledger.admits_fresh(30, false, 70, 1000, 100));
+        // 40 fresh pages cannot fit even at pool = 0 (64 + 40 = 104 > 100) -> None.
+        assert_eq!(
+            ledger.pool_trim_target_fresh(40, false, 96, 1000, 100),
+            None
+        );
+    }
+
+    /// CodeRabbit on #1559 (finding 3): when admission counted pooled PAT pages as reuse but pop
+    /// returns fewer pages (worker took a dirty chunk, or clean-first pop left an oversized dirty
+    /// chunk), converting the unpopped shortfall to a fresh reservation enforces `mem_max`, trims
+    /// reclaimable pool chunks when possible, and cleanly unwinds on refusal with zero leaked
+    /// reservations.
+    #[test]
+    fn shortfall_after_pool_pop_requires_fresh_reservation_before_alloc() {
+        // Case A: clean-first pop took 32 of 64, leaving a 64-page dirty chunk in the pool.
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        assert!(ledger.reserve(64, false, true, 96, 1000, 98));
+        assert!(ledger.reserve_map(2, false, 96, 1000, 98));
+        // 32 pages popped from pool -> pool drops 96 -> 64, pool_claim drops 64 -> 32.
+        ledger.pool_popped(32);
+        // Shortfall = 32: release reuse reservation for 32, then try fresh reserve against pool=64.
+        ledger.unreserve(32, false);
+        assert_eq!(ledger.pool_claim(), 0);
+        assert_eq!(ledger.reserved_pages(), 34);
+        assert!(!ledger.reserve(32, false, false, 64, 1000, 98));
+        // Trim target for 32 fresh pages is 98 - 34 - 32 = 32 < 64; detaching 64-page chunk leaves 0.
+        assert_eq!(
+            ledger.pool_trim_target_fresh(32, false, 64, 1000, 98),
+            Some(32)
+        );
+        assert!(ledger.reserve(32, false, false, 0, 1000, 98));
+        assert_eq!(ledger.reserved_pages(), 66);
+        let tok = ledger.insert(&mut slots, 0x4000, 64, 64, 2, false).unwrap();
+        assert_ne!(tok, 0);
+        assert_eq!(ledger.reserved_pages(), 0);
+        assert_eq!(ledger.total_pages(), 66);
+
+        // Case B: worker path where fresh reservation still fails (e.g. concurrent live charge ate
+        // headroom): unwinding `count - shortfall` + `map_pages` leaves zero leaked reservations.
+        let mut fail_ledger = AllocLedger::new();
+        assert!(fail_ledger.reserve(64, false, true, 64, 1000, 66));
+        assert!(fail_ledger.reserve_map(2, false, 64, 1000, 66));
+        // Pop returned 0 (worker took the dirty 64-page chunk): shortfall = 64.
+        fail_ledger.unreserve(64, false);
+        assert!(!fail_ledger.reserve(64, false, false, 64, 1000, 66));
+        // Unwind remaining `count - shortfall` (0) + `map_pages` (2).
+        fail_ledger.unreserve_map(2, false);
+        assert_eq!(fail_ledger.reserved_pages(), 0);
+        assert_eq!(fail_ledger.pool_claim(), 0);
+    }
+
+    /// CodeRabbit on #1559 (finding 4): when attempt-0 reuse trim drops a 64-page chunk from a
+    /// 96-page pool (64 + 32) leaving 32 pooled pages, the retry falls back to fresh admission and
+    /// fails the 2-page map check at `mem_max = 96`; a bounded fresh-allocation trim pass targets
+    /// `96 - 66 = 30`, reclaims the remaining 32-page chunk, and lets admission succeed.
+    #[test]
+    fn retry_after_reuse_trim_recomputes_fresh_trim_target() {
+        let mut ledger = AllocLedger::new();
+        // Attempt 0: can_reuse = true with 96 pooled (64 + 32) at mem_max = 96.
+        assert!(ledger.reserve(64, false, true, 96, 1000, 96));
+        assert!(!ledger.reserve_map(2, false, 96, 1000, 96));
+        ledger.unreserve(64, false);
+        // Reuse trim target = 94; chunk detach removes 64-page chunk -> 32 pages remain pooled.
+        assert_eq!(ledger.pool_trim_target(64, 2, 96, 1000, 96), Some(94));
+        // Attempt 1: can_reuse = false (only 32 pooled < 64); fresh 64 fits, 2-page map fails.
+        assert!(ledger.reserve(64, false, false, 32, 1000, 96));
+        assert!(!ledger.reserve_map(2, false, 32, 1000, 96));
+        ledger.unreserve(64, false);
+        // Fresh trim recomputes target for 64 + 2 = 66 fresh pages -> target = 30 < 32.
+        assert_eq!(
+            ledger.pool_trim_target_fresh(66, false, 32, 1000, 96),
+            Some(30)
+        );
+        // Detaching the remaining 32-page chunk leaves 0 pooled -> attempt 2 succeeds.
+        assert!(ledger.reserve(64, false, false, 0, 1000, 96));
+        assert!(ledger.reserve_map(2, false, 0, 1000, 96));
+    }
+
     /// CodeRabbit on #566 (round 10): a record leaves the registry before its pages are back in the pool, so its
     /// charge stays counted until the caller releases it after pooling. Counting the page as neither charged nor
     /// pooled would let an admission pass the ceiling; counting it both ways until it lands can only refuse work the
@@ -1574,6 +1883,69 @@ mod tests {
             .unwrap();
         assert!(stale.reserve(16, false, true, 32, 224, 1000));
         assert!(stale.can_admit(33, true, false, 31, 224, 1000));
+    }
+
+    #[test]
+    fn fresh_trim_plan_distinguishes_already_fits_from_cannot_fit() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 2];
+        ledger.insert(&mut slots, 0x1000, 68, 68, 0, false).unwrap();
+        // With 32 idle PAT pages pooled and total_max=100, a 2-page private pin cannot fit yet.
+        assert_eq!(
+            ledger.fresh_trim_plan(2, true, 32, 100, 100),
+            FreshTrimPlan::TrimTo(30)
+        );
+        // If a concurrent shrinker frees the 32 idle PAT pages before the trim helper runs,
+        // the charge already fits and the caller must still run its bounded retry.
+        assert_eq!(
+            ledger.fresh_trim_plan(2, true, 0, 100, 100),
+            FreshTrimPlan::AlreadyFits
+        );
+        // Even with an empty pool, 33 pages exceeds total_max=100 -> CannotFit (no retry).
+        assert_eq!(
+            ledger.fresh_trim_plan(33, true, 0, 100, 100),
+            FreshTrimPlan::CannotFit
+        );
+        assert_eq!(
+            ledger.fresh_trim_plan(0, true, 0, 100, 100),
+            FreshTrimPlan::CannotFit
+        );
+    }
+
+    #[test]
+    fn unreserve_and_insert_with_claim_zero_preserve_sibling_pool_claim() {
+        let mut ledger = AllocLedger::new();
+        let mut slots = [None; 4];
+        // PAT alloc reserves 32 pooled pages and WB alloc reserves 32 pooled pages (pool = 64).
+        assert!(ledger.reserve(32, false, true, 64, 1000, 100));
+        assert!(ledger.reserve(32, false, true, 64, 1000, 100));
+        assert_eq!(ledger.pool_claim(), 64);
+
+        // Shrinker detaches the 32 PAT pages: per-pool tracker retires PAT's 32-page credit once.
+        ledger.pool_popped(32);
+        assert_eq!(ledger.pool_claim(), 32);
+
+        // PAT alloc resumes with a 32-page shortfall and converts it with claim_release=0:
+        // WB's 32-page claim must stay intact.
+        ledger.unreserve_with_claim(32, false, 0);
+        assert_eq!(ledger.pool_claim(), 32);
+        assert_eq!(ledger.reserved_pages(), 32);
+
+        // A concurrent fresh driver alloc reserves and inserts with claim_release=0:
+        // WB's 32-page claim still stays intact.
+        assert!(ledger.reserve(10, false, false, 32, 1000, 100));
+        assert!(ledger
+            .insert_with_claim(&mut slots, 0x2000, 10, 10, 0, false, 0)
+            .is_some());
+        assert_eq!(ledger.pool_claim(), 32);
+
+        // WB alloc pops its 32 pages and inserts with claim_release=0 -> claim reaches 0 cleanly.
+        ledger.pool_popped(32);
+        assert!(ledger
+            .insert_with_claim(&mut slots, 0x3000, 32, 32, 0, false, 0)
+            .is_some());
+        assert_eq!(ledger.pool_claim(), 0);
+        assert_eq!(ledger.reserved_pages(), 0);
     }
 
     /// CodeRabbit on #566 (round 8): a map this call created and mapped no page for is taken out of the registry
@@ -2117,6 +2489,69 @@ mod tests {
             }
         }
         assert_eq!(batch.live_count(), 0);
+    }
+
+    #[test]
+    fn detached_batch_preserves_order_and_interleaved_reuse() {
+        extern crate alloc;
+        use alloc::vec::Vec;
+        let insert =
+            |l: &mut UvmCpuDmaLedger, s: &mut Vec<UvmCpuDmaSlot>, r| match l.insert_reusing(s, r) {
+                Ok(()) => {}
+                Err(None) => {
+                    let idx = s.len();
+                    s.push(UvmCpuDmaSlot::new_pending(r));
+                    assert!(l.link_appended(s, idx));
+                }
+                Err(Some(_)) => panic!("duplicate"),
+            };
+        let rec = |i: usize, dev: usize| UvmCpuDmaRecord {
+            cpu_ptr: i * 4096,
+            page: i,
+            gpu_id: dev as u32,
+            dev,
+            dma: i as u64 * 4096,
+        };
+        for capacity in [1usize, 2, 7, 16] {
+            let mut a = UvmCpuDmaLedger::new();
+            let mut b = UvmCpuDmaLedger::new();
+            let mut sa = Vec::new();
+            let mut sb = Vec::new();
+            for i in 1..=257 {
+                let r = rec(i, i % 3 + 1);
+                insert(&mut a, &mut sa, r);
+                insert(&mut b, &mut sb, r);
+            }
+            let mut da = a.detach_for_dev(&mut sa, 2);
+            let mut db = b.detach_for_dev(&mut sb, 2);
+            assert_eq!(da, db);
+            assert_eq!(b.pop_detached_batch(&mut sb, &mut db, &mut []), 0);
+            assert_eq!(da, db);
+            let mut out = [UvmCpuDmaRecord::default(); 16];
+            let mut count = 0;
+            loop {
+                let n = b.pop_detached_batch(&mut sb, &mut db, &mut out[..capacity]);
+                if n == 0 {
+                    break;
+                }
+                for r in &out[..n] {
+                    assert_eq!(a.pop_detached(&mut sa, &mut da), Some(*r));
+                    assert_eq!(r.dev, 2);
+                    count += 1;
+                }
+                assert_eq!(da, db);
+                assert_eq!(sa, sb);
+                let r = rec(1000 + count, 3);
+                insert(&mut a, &mut sa, r);
+                insert(&mut b, &mut sb, r);
+                assert_eq!(a.find(&sa, r.cpu_ptr, r.gpu_id), Some(r.dma));
+                assert_eq!(b.find(&sb, r.cpu_ptr, r.gpu_id), Some(r.dma));
+            }
+            assert_eq!(count, 86);
+            assert_eq!(a.pop_detached(&mut sa, &mut da), None);
+            assert_eq!(a.live_count(), b.live_count());
+            assert_eq!(sa, sb);
+        }
     }
 
     #[test]
@@ -3347,8 +3782,8 @@ pub fn sysmem_may_release(kernel_uc: bool, attrs: &mut impl SysmemPageAttrs) -> 
     !kernel_uc || attrs.set_write_back()
 }
 
-/// The memory type of the kernel and user mappings of a range of user memory pinned for class 0x71
-/// (`nv_rs_rmapi_os_lock_user_pages`), from the user mappings of this driver's system memory the range lies in.
+/// The memory type the class 0x71 ioctl pre-pin uses for kernel and user mappings of a range.
+/// It comes from the user mappings of this driver's system memory that contain the range.
 ///
 /// The original pins the range (os_lock_user_pages, 580.178.04 os-mlock.c:216-309) without looking at what maps it,
 /// and gives every pinned range `NV_MEMORY_UNCACHED` (nv_register_user_pages, nv.c:3390), so its kernel mapping is
@@ -3407,9 +3842,9 @@ pub const fn pinned_area_bytes(start: u64, end: u64, vm_start: u64, vm_end: u64)
     high.saturating_sub(low)
 }
 
-/// The allocations of this driver a range of user memory pinned for class 0x71 holds (`nv_rs_rmapi_os_lock_user_pages`),
-/// gathered from the user areas of the range that map one (`nv_rs_rmapi_pin_scan`). The record takes one use of each
-/// and drops it when it is destroyed.
+/// The allocations of this driver held by the class 0x71 ioctl pre-pin.
+/// `nv_rs_rmapi_pin_scan` gathers them from the user mappings in the range.
+/// The record takes one reference to each allocation and drops it when the record is destroyed.
 ///
 /// The original keeps no such list: its record holds only the page references (os_lock_user_pages, 580.178.04
 /// os-mlock.c:216-309; 620.73.04 os-mlock.c:231-322). Here the record holds the allocations it was pinned through, so
@@ -3439,7 +3874,7 @@ pub struct PinnedSources<'a> {
 }
 
 /// A pinned range would lie in user mappings of more allocations, or hold more, than [`PinnedSources`] has room for.
-/// `nv_rs_rmapi_os_lock_user_pages` refuses it with NV_ERR_INSUFFICIENT_RESOURCES (0x1a, "Ran out of a critical
+/// The ioctl pre-pin refuses it with NV_ERR_INSUFFICIENT_RESOURCES (0x1a, "Ran out of a critical
 /// resource, other than memory", nvstatuscodes.h:55 in 580.178.04 and 620.73.04).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PinnedSourcesFull;
@@ -3667,7 +4102,7 @@ mod pinned_range_tests {
         );
     }
 
-    /// The cache type the record keeps and `nv_rs_rmapi_os_lock_user_pages` maps with: the `NV_MEMORY_*` values.
+    /// The record stores the `NV_MEMORY_*` cache type used by the ioctl pre-pin.
     #[test]
     fn memory_types_are_the_nv_memory_values() {
         assert_eq!(PinnedRangeCache::Cached.memory_type(), Some(0));
@@ -4130,6 +4565,26 @@ impl UvmCpuDmaLedger {
         slots[idx].next = self.free_head;
         self.free_head = cur;
         Some(slot.rec)
+    }
+
+    /// Drain a caller-owned detached chain into a bounded output slice.
+    /// Preserve the single-pop order; each returned record transfers its
+    /// page/device/DMA ownership to the caller, which releases it unlocked.
+    pub fn pop_detached_batch(
+        &mut self,
+        slots: &mut [UvmCpuDmaSlot],
+        dead_head: &mut u32,
+        out: &mut [UvmCpuDmaRecord],
+    ) -> usize {
+        let mut count = 0;
+        for entry in out {
+            let Some(rec) = self.pop_detached(slots, dead_head) else {
+                break;
+            };
+            *entry = rec;
+            count += 1;
+        }
+        count
     }
 
     /// Pops any remaining mapping (called in a loop on UVM node exit).

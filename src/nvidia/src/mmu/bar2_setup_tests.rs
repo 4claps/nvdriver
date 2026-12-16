@@ -1176,3 +1176,36 @@ fn compare_original_gp106_bar2_setup() {
         "{count} GP106 cases, {complete} complete, {stopped} stopped early, {accesses} accesses"
     );
 }
+
+#[test]
+fn gv100_hidden_bar2_method_buffer_ptes_fit_inside_rm_aperture() {
+    let plan = Plan::new(v100()).expect("V100 BAR2 plan");
+    let mb_bytes = u64::from(super::super::placement::ce_fault_method_buffer_bytes(0x1ff));
+    assert_eq!(mb_bytes, 0x4000);
+    let hidden_base = plan.inputs().hidden_base;
+    let hidden_limit = plan.inputs().hidden_limit;
+    assert_eq!((hidden_base, hidden_limit), (0x0200_0000, 0x0a09_0fff));
+
+    let rm_end = plan.bar2_mapping_bytes();
+    let levels_start = plan.page_levels_va();
+    // Sample first, middle, and final 16 KiB fault method buffer slots across hidden BAR2.
+    let slots = [
+        hidden_base,
+        hidden_base + mb_bytes,
+        hidden_base + 128 * mb_bytes,
+        (hidden_limit + 1 - mb_bytes) & !0xfff,
+    ];
+    for base_va in slots {
+        for page in 0..(mb_bytes / 0x1000) {
+            let va = base_va + page * 0x1000;
+            let bar2_off = u64::from(plan.entry_offset(va).expect("hidden BAR2 PTE offset"));
+            assert!(
+                bar2_off >= levels_start && bar2_off + 8 <= rm_end,
+                "VA {va:#x} PTE BAR2 offset {bar2_off:#x} outside [{levels_start:#x}..{rm_end:#x})"
+            );
+            assert_eq!(bar2_off & 7, 0);
+        }
+    }
+    // Past the final 2 MiB hidden page table must be rejected rather than aliasing another table.
+    assert!(plan.entry_offset((hidden_limit | 0x1f_ffff) + 1).is_err());
+}

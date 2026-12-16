@@ -1045,6 +1045,29 @@ pub fn drain_non_replayable_fault_queue<R: RegisterIo>(
     Ok(summary)
 }
 
+/// Which managed range a replayable fault maps. `candidates` are `(range, owner)`
+/// of the ranges that cover the fault's VA and have a page tree on the faulting GPU, in table
+/// order. `faulting` is the owner of the page tree of the faulting channel, found from the
+/// fault's instance pointer, or `None` when it names no known tree. A known owner takes only a
+/// range of its own (or of owner 0, as the tree test does). An unknown owner takes a range only
+/// when all candidates have one owner: two processes may use the same VA.
+pub fn pick_fault_range<T>(
+    candidates: impl IntoIterator<Item = (T, usize)>,
+    faulting: Option<usize>,
+) -> Option<T> {
+    let mut first: Option<(T, usize)> = None;
+    for (range, owner) in candidates {
+        match (faulting, &first) {
+            (Some(own), _) if owner == own || owner == 0 => return Some(range),
+            (Some(_), _) => {}
+            (None, None) => first = Some((range, owner)),
+            (None, Some((_, seen))) if *seen != owner => return None,
+            (None, Some(_)) => {}
+        }
+    }
+    first.map(|(range, _)| range)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1659,5 +1682,28 @@ mod tests {
         assert_eq!(ring_state2.pending_cancel_count, 0);
         assert!(ring_state2.pending_first_cancelled.is_none());
         assert_eq!(ring_state2.has_pending_faults(&mut io2, &ring2), Ok(false));
+    }
+
+    /// Two processes map managed memory at the same VA on one GPU. A fault of A's
+    /// channel must take A's range, not the first one in the table.
+    #[test]
+    fn a_fault_takes_the_range_of_its_own_channel() {
+        const A: usize = 0xa000;
+        const B: usize = 0xb000;
+        let both = [(1u32, B), (2, A)];
+        assert_eq!(pick_fault_range(both, Some(A)), Some(2));
+        assert_eq!(pick_fault_range(both, Some(B)), Some(1));
+        // A has no range at this VA: the fault is not B's to service.
+        assert_eq!(pick_fault_range([(1u32, B)], Some(A)), None);
+        // owner 0 matches any owner
+        assert_eq!(pick_fault_range([(1u32, B), (3, 0)], Some(A)), Some(3));
+        // unknown channel: one owner is safe, two is not
+        assert_eq!(pick_fault_range([(1u32, B)], None), Some(1));
+        assert_eq!(pick_fault_range([(1u32, B), (4, B)], None), Some(1));
+        assert_eq!(pick_fault_range(both, None), None);
+        assert_eq!(
+            pick_fault_range(core::iter::empty::<(u32, usize)>(), None),
+            None
+        );
     }
 }

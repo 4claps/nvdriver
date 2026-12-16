@@ -18,6 +18,14 @@
 //! - `_nv054887rm`: `rpcRmApiDupObject` (`DUP_OBJECT` `0x15`)
 //! - `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`)
 //! - `_nv054924rm`: `UNLOADING_GUEST_DRIVER` v1 (`0x2f`)
+#[cfg_attr(nv_rs_edu_guest, path = "gsp_bringup/ce_scrub.rs")]
+mod ce_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) use ce_scrub::{
+    async_scrub_video_memory_locked, bar1_identity_window_locked, has_async_scrub_ready_locked,
+    has_scrub_provider_locked, scrub_video_memory_for_kind_locked,
+};
+
 use crate::{
     dma::LinuxDma,
     firmware_pack::{self, RequestError, Requested},
@@ -56,6 +64,10 @@ use nv_rs_core::{
     },
 };
 use nv_rs_core::le::idx;
+
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "gsp_bringup/ga102_boot.rs"]
+pub(crate) mod ga102_boot;
 
 const GSP_RING_PAGES: u32 = 4;
 const GSP_RING_BYTES: usize = (GSP_RING_PAGES as usize) * MSG_PAGE_BYTES;
@@ -427,6 +439,9 @@ pub(crate) struct GspWorkspace {
     /// parent removes descendant TSG and subdevice tracking entries.
     #[cfg(not(nv_rs_edu_guest))]
     legacy_objects: LegacyObjectTable<MAX_LEGACY_OBJECTS>,
+    /// Scratch pushbuffer and async-scrub extent tracker for the GSP CE VRAM scrubber.
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    ce_scrub: ce_scrub::GspCeScrubWorkspace,
 }
 
 struct HeapWorkspace(NonNull<GspWorkspace>);
@@ -471,6 +486,11 @@ impl DmaBuffer {
             }
         };
         Ok(Self { backing, mapping })
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+    fn read_u32(&self, dma: &LinuxDma, offset: u64) -> Option<u32> {
+        unsafe { dma.read_shared_word(&self.backing, &self.mapping, offset) }.ok()
     }
 
     fn release(self, dma: &mut LinuxDma) {
@@ -1764,6 +1784,13 @@ struct LiveGspSession {
     access_bits_owners: [(u32, u32); ACCESS_BITS_OWNER_SLOTS],
     #[cfg(not(nv_rs_edu_guest))]
     access_bits_pending_free: u32,
+    /// BAR1 identity window, page-table VRAM allocator, and GSP CE VRAM scrubber state.
+    ///
+    /// Session install leaves both BAR1 windows empty and `scrub_ce.active == false` until
+    /// the follow-up GSP channel/VRAM bring-up stage provisions the BAR1 mapping and
+    /// `SCRUB_CE_CLIENT`; readiness predicates gate dispatch so uninitialized sessions are
+    /// never treated as active scrubbers.
+    ce_scrub: ce_scrub::GspBar1CeScrubState,
 }
 
 impl LiveGspSession {
@@ -1795,6 +1822,7 @@ impl LiveGspSession {
             access_bits_owners: [(0, 0); ACCESS_BITS_OWNER_SLOTS],
             #[cfg(not(nv_rs_edu_guest))]
             access_bits_pending_free: 0,
+            ce_scrub: ce_scrub::GspBar1CeScrubState::empty(),
         }
     }
 
@@ -1917,6 +1945,7 @@ impl LiveGspSession {
     }
 
     fn clear_dma_descriptors(&mut self) {
+        self.ce_scrub.scrub_ce.ctrl_dma = None;
         self.bootloader_dma = None;
         self.crash_report_dma = None;
         self.signature_dma = None;
@@ -1947,6 +1976,21 @@ impl LiveGspSession {
                 queue,
             };
             let ws = unsafe { &mut *self.workspace };
+            if self.ce_scrub.scrub_ce.client != 0 {
+                let sc_client = self.ce_scrub.scrub_ce.client;
+                self.ce_scrub.scrub_ce.active = false;
+                self.ce_scrub.scrub_ce.client = 0;
+                let _ = self.engine.rm_free_staged(
+                    &mut host,
+                    &mut ws.cmdq,
+                    &mut ws.msgq,
+                    &mut ws.scratch,
+                    &mut ws.tx_payload,
+                    &mut ws.rx_payload,
+                    sc_client,
+                    sc_client,
+                );
+            }
             let st = self.engine.unloading_guest_driver(
                 &mut host,
                 &mut ws.cmdq,
@@ -1987,6 +2031,9 @@ impl LiveGspSession {
         let mut dma_closed = true;
         if let Some(mut dma) = self.dma.take() {
             if engine_stopped {
+                if let Some(b) = self.ce_scrub.scrub_ce.ctrl_dma.take() {
+                    b.release(&mut dma);
+                }
                 if let Some(b) = self.bootloader_dma.take() {
                     b.release(&mut dma);
                 }
@@ -2018,6 +2065,7 @@ impl LiveGspSession {
             }
         }
         self.clear_dma_descriptors();
+        self.ce_scrub.reset();
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -2048,6 +2096,7 @@ impl LiveGspSession {
             dma.retire();
         }
         self.clear_dma_descriptors();
+        self.ce_scrub.reset();
         if !self.workspace.is_null() {
             let raw = self.workspace;
             self.workspace = ptr::null_mut();
@@ -2449,6 +2498,7 @@ fn retry_dma_leases(gpu_id: u32) -> bool {
     }
     #[cfg(not(nv_rs_edu_guest))]
     let rmapi_drained = {
+        drained &= ga102_boot::retry_retained_dma(gpu_id);
         drained &= crate::ga10x::retry_retained_dma(gpu_id);
         crate::rmapi_node::retire_removed_pci_engine(gpu_id)
     };
@@ -3114,7 +3164,12 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
         NATIVE_DMA_QUARANTINE.record(gpu_id);
     }
     #[cfg(not(nv_rs_edu_guest))]
-    crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+    {
+        crate::ga10x::mark_suspend_teardown_skipped(gpu_id);
+        // Lost-GPU suspend skips `nv_rs_gpu_pm_suspend_cleanup`; forget this load's
+        // heap-zero record here under the node lock so a later boot zeros VRAM again.
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
+    }
 }
 
 /// Retries releasing PCI leases from retained DMA contexts without freeing backing pages.
@@ -3130,6 +3185,21 @@ pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     }
 }
 
+/// Forgets this load's heap zero under the node lock, for a Nested suspend that skips
+/// `nv_rs_gpu_pm_suspend_cleanup`. The next boot zeros the heap again.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_gpu_pm_forget_heap_zero(gpu_id: u32) {
+    #[cfg(not(test))]
+    let _node_guard = NodeLockGuard::acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let _ = gpu_id;
+}
+
 /// Tears down any remaining GA10x or native GSP-RM session for `gpu_id` under
 /// `nv_rs_rmapi_node_lock` during PM suspend / runtime suspend / PCI remove.
 /// Returns `0` when all sessions stopped cleanly, or `-5` (`-EIO`) when either GA10x or native
@@ -3142,6 +3212,8 @@ pub extern "C" fn nv_rs_gpu_pm_suspend_cleanup(gpu_id: u32, removing: bool) -> i
     #[cfg(not(nv_rs_edu_guest))]
     let ga10x_err = {
         let r = crate::ga10x::end(gpu_id, removing);
+        // A hibernated card may come back from another OS, a D3cold one with VRAM lost.
+        unsafe { crate::rmapi_node::ga10x_forget_heap_zeroed(gpu_id) };
         crate::gsp_route::forget_gpu(gpu_id, None);
         r.err().unwrap_or(0)
     };
@@ -3838,12 +3910,15 @@ pub fn forward_escape(
             let client = idx::u32(top, 0);
             let object = idx::u32(top, 4);
             let cmd = idx::u32(top, 8);
-            // SET_INTERLEAVE_LEVEL: stock CPU-RM as a GSP client answers NOT_SUPPORTED for any failure of the RPC to
-            // GSP-RM, the level check included (it runs in GSP-RM after the RPC); see `gsp_route::pre`.
+            // SET_INTERLEAVE_LEVEL: under 580/615 (`table_nice == true`) stock CPU-RM answers NOT_SUPPORTED for any
+            // GSP-RM RPC failure (including `level > 2`); under 620.73.04+ (`table_nice == false`)
+            // `kfifoValidateInterleaveLevelAccess_IMPL` returns INVALID_ARGUMENT for `level > 2` and propagates
+            // RPC errors via `NV_CHECK_OK_OR_RETURN`. See `gsp_route::pre`.
             let st = if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) && params.len() >= 4 {
                 let req_level = idx::u32(params, 0);
+                let table_nice = nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd);
                 if req_level > 2 {
-                    NvStatus::NOT_SUPPORTED
+                    nv_rs_core::gpu_nice::interleave_invalid_level_status(table_nice)
                 } else {
                     #[cfg(not(nv_rs_edu_guest))]
                     let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
@@ -3857,7 +3932,13 @@ pub fn forward_escape(
                     };
                     #[cfg(nv_rs_edu_guest)]
                     let (has_nice_cap, can_unpriv_high, eff_level) = (true, true, req_level);
-                    if !has_nice_cap && (eff_level != 2 || !can_unpriv_high) {
+                    if !nv_rs_core::gpu_nice::interleave_level_permitted(
+                        table_nice,
+                        req_level,
+                        eff_level,
+                        has_nice_cap,
+                        can_unpriv_high,
+                    ) {
                         nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                     } else {
                         let mut p = eff_level.to_le_bytes();
@@ -3893,7 +3974,11 @@ pub fn forward_escape(
                             }
                             match rpc_res {
                                 Ok(NvStatus::OK) => NvStatus::OK,
-                                _ => NvStatus::NOT_SUPPORTED,
+                                Ok(st) | Err((st, _)) => {
+                                    nv_rs_core::gpu_nice::interleave_rpc_error_status(
+                                        table_nice, st,
+                                    )
+                                }
                             }
                         };
                         #[cfg(nv_rs_edu_guest)]
@@ -4389,6 +4474,77 @@ fn diagnostic_boot_result(result: Result<(), i32>, dma_released: bool) -> Result
     result.and(if dma_released { Ok(()) } else { Err(-5) })
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ga102R620Route {
+    /// Run the GA102/GA106 R620 diagnostic bring-up & teardown path (`level < 9`).
+    Diagnostic,
+    /// Reject runtime mode (`level >= 9`) because the diagnostic path tears down its
+    /// session and does not install a persistent live `GspRpcSession`.
+    RejectRuntime,
+    /// Use the native `boot_gsp_rm` path.
+    Native,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const fn ga102_r620_route(
+    fw_family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+    level: u32,
+) -> Ga102R620Route {
+    if matches!(fw_family, GspFirmwareChipFamily::Ga10x) && matches!(abi, GspAbiVersion::R620) {
+        if level >= 9 {
+            Ga102R620Route::RejectRuntime
+        } else {
+            Ga102R620Route::Diagnostic
+        }
+    } else {
+        Ga102R620Route::Native
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpenPrecheck {
+    Done(Result<(), i32>),
+    ContinueNative,
+}
+
+fn check_quarantine_and_dispatch_ga102_r620(
+    gpu_id: u32,
+    fw_family: GspFirmwareChipFamily,
+    abi: GspAbiVersion,
+    level: u32,
+    diagnostic_boot: impl FnOnce() -> Result<(), i32>,
+) -> OpenPrecheck {
+    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+        return OpenPrecheck::Done(Err(-16)); // -EBUSY
+    }
+    #[cfg(not(test))]
+    let already_live = {
+        let _node_guard = NodeLockGuard::acquire();
+        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+            return OpenPrecheck::Done(Err(-16));
+        }
+        level >= 9 && has_session_for(gpu_id)
+    };
+    #[cfg(test)]
+    let already_live = level >= 9 && has_session_for(gpu_id);
+    if already_live {
+        return OpenPrecheck::Done(Ok(()));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    match ga102_r620_route(fw_family, abi, level) {
+        Ga102R620Route::Diagnostic => return OpenPrecheck::Done(diagnostic_boot()),
+        Ga102R620Route::RejectRuntime => return OpenPrecheck::Done(Err(-95)),
+        Ga102R620Route::Native => {}
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (fw_family, abi, diagnostic_boot);
+
+    OpenPrecheck::ContinueNative
+}
+
 /// Executes the Turing–Blackwell GSP-RM firmware loader and boot handshake pipeline:
 /// 1. Resolves architecture family & firmware filename (`gsp_tu10x.bin` / `gsp_ga10x.bin`).
 /// 2. Requests firmware via the Linux `request_firmware` C bridge (outside the register lock).
@@ -4432,21 +4588,19 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
     // just created, publishing a session whose engine is stopped. Never reuse or re-boot a
     // GPU whose prior session is DMA-quarantined.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
-        return Err(-16); // -EBUSY
-    }
-    #[cfg(not(test))]
-    let already_live = {
-        let _node_guard = NodeLockGuard::acquire();
-        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
-            return Err(-16);
-        }
-        level >= 9 && has_session_for(gpu_id)
-    };
-    #[cfg(test)]
-    let already_live = level >= 9 && has_session_for(gpu_id);
-    if already_live {
-        return Ok(());
+    if let OpenPrecheck::Done(result) =
+        check_quarantine_and_dispatch_ga102_r620(gpu_id, fw_family, gsp_abi(), level, || {
+            #[cfg(all(not(nv_rs_edu_guest), not(test)))]
+            {
+                ga102_boot::boot_ga102_r620_diagnostic(lease, boot_id, level)
+            }
+            #[cfg(any(nv_rs_edu_guest, test))]
+            {
+                Err(-95)
+            }
+        })
+    {
+        return result;
     }
 
     let suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(pci) };
@@ -6022,6 +6176,82 @@ mod tests {
         );
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(active_gpu), -5);
         assert_eq!(nv_rs_gpu_pm_quarantine_state(idle_gpu), PM_QUARANTINE_NONE);
+
+        reset_native_quarantine_for_test();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn ga102_r620_route_distinguishes_diagnostic_and_runtime_levels() {
+        for level in 1..=8 {
+            assert_eq!(
+                ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, level),
+                Ga102R620Route::Diagnostic
+            );
+        }
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, 9),
+            Ga102R620Route::RejectRuntime
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R620, 10),
+            Ga102R620Route::RejectRuntime
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R580, 8),
+            Ga102R620Route::Native
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ga10x, GspAbiVersion::R580, 9),
+            Ga102R620Route::Native
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Tu10x, GspAbiVersion::R620, 8),
+            Ga102R620Route::Native
+        );
+        assert_eq!(
+            ga102_r620_route(GspFirmwareChipFamily::Ad10x, GspAbiVersion::R620, 8),
+            Ga102R620Route::Native
+        );
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn quarantined_gpu_blocks_subsequent_open_for_ga10x_r620() {
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        let gpu_id = 0x0003_0001u32;
+
+        // Clean GPU at diagnostic level invokes the GA10x/R620 diagnostic callback.
+        let mut called = false;
+        let clean_res = check_quarantine_and_dispatch_ga102_r620(
+            gpu_id,
+            GspFirmwareChipFamily::Ga10x,
+            GspAbiVersion::R620,
+            8,
+            || {
+                called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(clean_res, OpenPrecheck::Done(Ok(())));
+        assert!(called);
+
+        // Quarantined GPU at the same diagnostic level returns -EBUSY without calling it.
+        mark_native_quarantine_for_test(gpu_id);
+        let mut quarantined_called = false;
+        let blocked_res = check_quarantine_and_dispatch_ga102_r620(
+            gpu_id,
+            GspFirmwareChipFamily::Ga10x,
+            GspAbiVersion::R620,
+            8,
+            || {
+                quarantined_called = true;
+                Ok(())
+            },
+        );
+        assert_eq!(blocked_res, OpenPrecheck::Done(Err(-16)));
+        assert!(!quarantined_called);
 
         reset_native_quarantine_for_test();
     }

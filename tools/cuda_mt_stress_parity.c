@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -48,7 +49,7 @@ typedef uint64_t CUdeviceptr;
  *      v = in_ptr[i];
  *      out_ptr[i] = ((v ^ 0xA5C369E8u) + add_val) ^ (i * 2246822519u);
  */
-static const char PTX_MODULE[] =
+static char PTX_MODULE[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -660,6 +661,7 @@ int main(void) {
     char ctx_cycle_err[128] = "";
 
     if (rc_init == 0 && rc_count == 0 && rc_dev == 0) {
+        ptx_retarget_for_device(PTX_MODULE, dev);
         /* Retain primary context for Tests 1 & 2 */
         CUcontext pctx = NULL;
         CUmodule pmod = NULL;

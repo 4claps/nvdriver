@@ -14,6 +14,7 @@
 use crate::resources::{self, ResourceDescriptor};
 use crate::rmapi::abi;
 use crate::rmapi::client::{self, ShareList, SystemView, UserWrites};
+use crate::rmapi::control_access::PrivLevel;
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::{escape, r620_translate, status};
@@ -31,6 +32,21 @@ pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
 pub const RESTRICTED_LAST: u32 = 0xc9f7_ffff;
+/// Reserved range of internal client handles used by the driver outside the user handle
+/// allocator (`INTERNAL_CLIENT_MODESET_VRAM`, `INTERNAL_CLIENT_GOLDEN`, and future internal
+/// clients). Non-kernel callers may never allocate or collide with any handle in this range.
+pub const INTERNAL_CLIENT_FIRST: u32 = 0xc1e0_f000;
+pub const INTERNAL_CLIENT_LAST: u32 = 0xc1e0_ffff;
+/// Client handles the driver uses outside this server: the GSP-RM golden-context client
+/// (`ga10x_objects`) and the owner of the modeset scanout records (`rmapi_node`).
+pub const INTERNAL_CLIENT_GOLDEN: u32 = 0xc1e0_f001;
+pub const INTERNAL_CLIENT_MODESET_VRAM: u32 = 0xc1e0_f000;
+
+/// Returns `true` if `handle` falls in the driver's reserved internal client range (including
+/// the legacy `0xc1d0_f000` modeset handle).
+pub const fn is_reserved_internal_client(handle: u32) -> bool {
+    (handle >= INTERNAL_CLIENT_FIRST && handle <= INTERNAL_CLIENT_LAST) || handle == 0xc1d0_f000
+}
 /// NVOC class id of RmClientResource, the class of every client's root object.
 pub const CLIENT_CLASS_ID: u32 = 0x37a701;
 pub const ROOT_CLASS: u32 = escape::ROOT_CLIENT_CLASS;
@@ -66,6 +82,15 @@ impl Caller {
     /// True when the request originates from an in-kernel RM client (`RS_PRIV_LEVEL_KERNEL`).
     pub const fn is_kernel(&self) -> bool {
         self.owner == KERNEL_MODESET_OWNER
+    }
+
+    /// The privilege level the control prologue checks the caller at (`API_SECURITY_INFO.privLevel`).
+    pub const fn priv_level(&self) -> PrivLevel {
+        if self.is_kernel() {
+            PrivLevel::Kernel
+        } else {
+            PrivLevel::of_user(self.admin)
+        }
     }
 }
 
@@ -191,6 +216,25 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
+/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`),
+/// so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
+/// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
+pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
+    matches!(class, 0xc639 | 0xc640)
+}
+
+/// Validated destination/source authorization and `resCanCopy` state produced by
+/// [`Server::validate_dup`] for [`Server::commit_dup`].
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedDup {
+    dst_client_slot: usize,
+    dst_client: u32,
+    dst_parent: u32,
+    class: u32,
+    internal_class: u32,
+    high_priority: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Freed {
     pub status: NvStatus,
@@ -266,7 +310,7 @@ pub const fn is_null_command(cmd: u32) -> bool {
 }
 
 /// R620 (620.73.04) resized RM controls whose parameter struct size changed relative to
-/// the 580.178.04 export table (`captures/golden/controls.tsv`).
+/// the 580.178.04 export table (`captures/golden/controls.tsv`, `ctrl2080{gpu,fb,nvlink}.h`).
 pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
         0x0073_010c => Some(20),
@@ -275,8 +319,11 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_0110 => Some(68),
         0x2080_012f => Some(1_824),
         0x2080_019f => Some(688),
+        0x2080_01a3 => Some(320),
         0x2080_121b => Some(10_264),
+        0x2080_1361 => Some(8_208),
         0x2080_3002 => Some(27_704),
+        0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
         0x2080_a612 => Some(54_352),
@@ -302,6 +349,28 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
+}
+
+/// Controls that 580.178.04 exports PRIVILEGED (`RMCTRL_FLAGS_PRIVILEGED`, 0x4) and 615.71.09 and later export
+/// NON_PRIVILEGED (0x8) with the same parameter block. `0x2080_2a0c` is `NV2080_CTRL_CMD_CE_GET_LCE_SHIM_INFO`
+/// (`subdeviceCtrlCmdCeGetLceShimInfo`, 12 bytes): `g_subdevice_nvoc.c` gives it flags 0x145 through 610.57.04
+/// and 0x149 from 615.71.09 on. `libcuda.so` sends it from `cuInit` as any user from those releases on (620.85.02
+/// does, 580.178.04's never does) and reports `CUDA_ERROR_NO_DEVICE` when it is refused.
+pub const fn r615_unprivileged_control(cmd: u32) -> bool {
+    matches!(cmd, 0x2080_2a0c)
+}
+
+/// Whether `cmd` may be sent without being an administrator although the active table lists it PRIVILEGED:
+/// under the 580.178.04 interface, the commands of [`r615_unprivileged_control`], for every caller, the way
+/// the R620 parameter sizes are accepted next to the table's ([`extra_control_size_matches`]).
+///
+/// The caller's own release is not asked. It cannot be established: `libcuda.so` never sends
+/// `NV_ESC_CHECK_VERSION_STR`, and what a client does send is its own claim, so a rule keyed on it would not
+/// restrict anyone. This is a deliberate difference from 580.178.04, whose RM refuses these commands to a
+/// caller without administrator rights and whose own userspace never sends them. A GMCAPI-generation interface
+/// has its own exact table, so nothing is added there.
+pub fn unprivileged_since_r615(cmd: u32) -> bool {
+    abi::current() == abi::Abi::R580 && r615_unprivileged_control(cmd)
 }
 
 /// Whether `size` is a 620.73.04 or 595.112.07 extra size of `cmd`, accepted next to the
@@ -550,6 +619,30 @@ pub(crate) const OPEN_RM_DISP_METHODS: &[ControlMethod] = &[
     },
 ];
 
+/// `rmControlValidateClientPrivilegeAccess` for a user caller: an INTERNAL control is refused, a PRIVILEGED one
+/// needs admin, and one marked neither NON_PRIVILEGED nor PRIVILEGED is kernel-only. A control with an access right
+/// (RS_ACCESS_NICE) needs admin as in the GSP route `validate`, except SET_INTERLEAVE_LEVEL: the kernel adapter
+/// gates it before this (`on_interleave_request`, the CAP_SYS_NICE and desktop boost rules). Stock RM also grants
+/// RS_ACCESS_NICE to a CAP_SYS_NICE caller (`cliresAccessCallback`); `Caller` carries no such bit yet, so both
+/// routes are stricter there.
+#[inline(never)]
+fn user_control_access(method: &ControlMethod, admin: bool) -> Result<(), NvStatus> {
+    const PRIVILEGED: u32 = 0x4;
+    const NON_PRIVILEGED: u32 = 0x8;
+    const INTERNAL: u32 = 0x80;
+    let flags = method.flags;
+    if flags & INTERNAL != 0 {
+        return Err(status::NOT_SUPPORTED);
+    }
+    if flags & (PRIVILEGED | NON_PRIVILEGED) == 0 || (flags & PRIVILEGED != 0 && !admin) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    if method.access_right != 0 && !admin && !matches!(method.id, 0xa06c_0107 | 0xa06f_0109) {
+        return Err(status::INSUFFICIENT_PERMISSIONS);
+    }
+    Ok(())
+}
+
 /// `_nv054283rm` (rmapiutilGetControlInfo): the class is named by the command's upper half
 /// and only that class's own export table is searched.
 pub fn control_info(cmd: u32) -> Option<&'static ControlMethod> {
@@ -593,15 +686,42 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// gsp_route.rs does not forward them): v1 pointer control 0x00801401, `_nv057857rm` 0x20808165,
 /// 0x2080183c (BUS_GET_PCI_INFO_V2, newer than the 580.178.04 export table), 0x20800195
 /// GET_COMPUTE_POLICY_CONFIG, a CPU-RM control in 580.178.04 (no ROUTE_TO_PHYSICAL) that GSP-RM
-/// refuses with 0x57, and 0x00801402 HOST_GET_CAPS_V2 (flags 0x518, no ROUTE_TO_PHYSICAL), the
-/// CPU-RM's own `deviceCtrlCmdHostGetCapsV2_IMPL` -> `kbusGetDeviceCaps` in 580 and 615 alike: the
-/// host bridge and the chipset's IO coherence, which GSP-RM does not see (615 GSP-RM set
-/// EXPLICIT_CACHE_FLUSH_REQD, trial 615-9); `providers::kernel_bus` answers it, as the v1 form.
+/// refuses with 0x57, 0x208001a3 GET_GPU_FABRIC_PROBE_INFO (flags 0x118, no ROUTE_TO_PHYSICAL in
+/// 580 or 615/620/621; `subdeviceCtrlCmdGetGpuFabricProbeInfo_IMPL` answers NV_OK with
+/// `state = UNSUPPORTED (0)` locally on direct-attached GPUs), and 0x00801402 HOST_GET_CAPS_V2
+/// (flags 0x518, no ROUTE_TO_PHYSICAL), the CPU-RM's own `deviceCtrlCmdHostGetCapsV2_IMPL` ->
+/// `kbusGetDeviceCaps` in 580 and 615 alike: the host bridge and the chipset's IO coherence,
+/// which GSP-RM does not see (615 GSP-RM set EXPLICIT_CACHE_FLUSH_REQD, trial 615-9);
+/// `providers::kernel_bus` answers it, as the v1 form.
+/// 0x0080180d DMA_GET_CAPS (`_nv022162rm`, flags 0x10109, no ROUTE_TO_PHYSICAL) reads the CPU-RM's own
+/// OBJDMA flags, set per chip by the HAL init `_nv005860rm` (ChipHal idx masks, same numbering as `GB10x` 0x3d/0x3e):
+/// every Turing, Ampere, Ada, Hopper and Blackwell chip of 580.178.04 (idx 37..47, 52..56, 60..63, 65..66, 69..75)
+/// gets +0x12d (0x01), +0x12b (0x08) and +0x12f (0x10), never +0x12a (0x04): 0x19 [A]. GSP-RM's copy answers 0x18
+/// (no 0x01) where stock answers 0x19 [O, AD106M capture]. Volta also yields 0x19 [O mock_gv100_diff.py, A].
+/// 615.71.09 builds the same 0x0080180d answer: the same `deviceCtrlCmdDmaGetCaps_IMPL` body, flags 0x10109, and the
+/// same Turing+ ChipHal set for `bDmaEnforce32BitPointer` / `bDmaIsSupportedSparseVirtual` [S, open RM 615.71.09
+/// `dma.c`, `g_device_nvoc.c`, `g_virt_mem_allocator_nvoc.c`].
 pub fn gsp_host_side_control(cmd: u32) -> bool {
-    matches!(
-        cmd,
-        0x0080_1401 | 0x0080_1402 | 0x2080_8165 | 0x2080_183c | 0x2080_0195
-    )
+    GSP_HOST_SIDE_CONTROLS.contains(&cmd)
+}
+
+/// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 7] = [
+    0x0080_1401,
+    0x0080_1402,
+    0x0080_180d,
+    0x2080_8165,
+    0x2080_183c,
+    0x2080_0195,
+    0x2080_01a3,
+];
+
+/// Whether a legacy GSP-RM session's escape forwarder keeps `cmd` on nvdriver's own server: a
+/// [`gsp_host_side_control`], except a GSS-legacy command under 615 (`abi::gss_legacy`, e.g. 0x20808165), which
+/// GSP-RM owns there. Shared by both forwarder checks (`ControlNode::gsp_forward_allowed` and
+/// `gsp_pointer_controls::escape_forwards_flat`) so the ioctl and kernel-modeset sites agree.
+pub fn gsp_forwarder_keeps_host_side(cmd: u32) -> bool {
+    gsp_host_side_control(cmd) && !abi::gss_legacy(abi::current(), cmd)
 }
 
 fn find_method(t: &abi::Tables, class: u32, cmd: u32) -> Option<&'static ControlMethod> {
@@ -746,12 +866,47 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 r.shared_all || (r.shared_pid != 0 && caller.pid != 0 && r.shared_pid == caller.pid)
             })
     }
+    /// `ksmdbgssnConstruct_IMPL` (CPU-RM) for a `GT200_DEBUGGER` (`0x83de`) of a user: the debugged client
+    /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
+    /// rights on that object (`rsAccessCheckRights` RS_ACCESS_DEBUG, the share policy here).
+    #[inline(never)]
+    fn debugger_target(&self, caller: &Caller, root: u32, params: &[u8]) -> NvStatus {
+        // a short buffer reads as zero: the API checks the application's PID, never the layout
+        let field = |at: usize| crate::le::u32(params, at);
+        let app = match field(4) {
+            0 => root,
+            handle => handle,
+        };
+        let object = field(8);
+        if !self.client_exists(app) {
+            return status::INVALID_CLIENT;
+        }
+        if object == app || self.object(app, object).is_none() {
+            return status::INVALID_OBJECT_PARENT;
+        }
+        if !self.may_dup_from(caller, app, object) {
+            return status::INSUFFICIENT_PERMISSIONS;
+        }
+        status::OK
+    }
+
+    /// Returns `true` when `(client, handle)` resolves to a live resource whose class has
+    /// `resCanCopy == NV_FALSE` (`0xc639`/`0xc640`).
+    pub(crate) fn is_non_copyable_resource(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|r| is_non_copyable_class(r.class))
+    }
     /// `may_share_from` for `(src_client, src_handle)`, using the object's share flags when
-    /// this table holds it.
+    /// this table holds it. Declines non-copyable host-side classes (`0xc639`/`0xc640`) so
+    /// GSP forwarding falls through to `ControlNode::dup_object` / `validate_dup`.
     pub fn may_dup_from(&self, caller: &Caller, src_client: u32, src_handle: u32) -> bool {
         let src = self
             .resource_slot(src_client, src_handle)
             .and_then(|slot| self.resources[slot]);
+        if src.is_some_and(|r| is_non_copyable_class(r.class)) {
+            return false;
+        }
         self.may_share_from(caller, src_client, src.as_ref())
     }
     /// Parent and class of a live object; the client's root object has parent 0.
@@ -797,6 +952,101 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.share_check(caller, client, handle).map(|_| ())
     }
 
+    /// Validates destination ownership, source lookup, destination parent, `resCanCopy`, and
+    /// source share policy without mutating server state, matching stock `serverCopyResource`
+    /// (`rs_server.c:1701-1729`) and `clientCopyResource` (`rs_client.c:542-552`) status order.
+    /// `dst_parent_in_classes` lets the host preflight recognize a live GSP-forwarded parent
+    /// recorded only in `GpuClasses` so non-copyable SMC sources return `INVALID_ARGUMENT`
+    /// rather than `INVALID_OBJECT_PARENT`.
+    pub(crate) fn validate_dup(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_parent_in_classes: bool,
+        src_client: u32,
+        src_handle: u32,
+    ) -> Result<ValidatedDup, NvStatus> {
+        let Some(dst_client_slot) = self.client_slot(dst_client) else {
+            return Err(status::INVALID_CLIENT);
+        };
+        if !self.slot_owned_by(dst_client_slot, caller.owner) {
+            return Err(status::INVALID_CLIENT);
+        }
+        let Some(src_slot) = self.resource_slot(src_client, src_handle) else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let Some(src) = self.resources[src_slot] else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        let parent_in_server = self.object_exists(dst_client, dst_parent);
+        if !parent_in_server && !dst_parent_in_classes {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        // `MIGConfigSession` (`0xc639`) and `MIGMonitorSession` (`0xc640`) inherit
+        // `resCanCopy_IMPL == NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h:116-117`);
+        // stock `serverCopyResource` returns `NV_ERR_INVALID_ARGUMENT` (`rs_server.c:1725-1729`)
+        // before `clientCopyResource` runs `rsAccessCheckRights` (`rs_client.c:551`).
+        if is_non_copyable_class(src.class) {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if !parent_in_server {
+            return Err(status::INVALID_OBJECT_PARENT);
+        }
+        if !self.may_share_from(caller, src_client, Some(&src)) {
+            return Err(status::INSUFFICIENT_PERMISSIONS);
+        }
+        Ok(ValidatedDup {
+            dst_client_slot,
+            dst_client,
+            dst_parent,
+            class: src.class,
+            internal_class: src.internal_class,
+            high_priority: src.high_priority,
+        })
+    }
+
+    /// Commits a [`ValidatedDup`] by validating/generating `*dst_handle` and inserting the
+    /// duplicated resource record.
+    pub(crate) fn commit_dup(
+        &mut self,
+        validated: ValidatedDup,
+        dst_handle: &mut u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        let handle = if *dst_handle == 0 {
+            self.generate_resource_handle(validated.dst_client_slot)?
+        } else {
+            if *dst_handle == validated.dst_client
+                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
+            {
+                return Err(status::INVALID_OBJECT_HANDLE);
+            }
+            if self.object_exists(validated.dst_client, *dst_handle) {
+                return Err(status::INSERT_DUPLICATE_NAME);
+            }
+            *dst_handle
+        };
+        *dst_handle = handle;
+        let Some(slot) = self.resources.alloc_slot() else {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        };
+        let dup = Resource {
+            instance_id: 0,
+            client: validated.dst_client,
+            handle,
+            parent: validated.dst_parent,
+            class: validated.class,
+            internal_class: validated.internal_class,
+            high_priority: validated.high_priority,
+            invalidated: false,
+            shared_all: false,
+            shared_pid: 0,
+            child_count: 0,
+        };
+        self.insert_resource_at(slot, dup);
+        Ok(dup.object())
+    }
+
     /// `serverDupResource` (`NV_ESC_RM_DUP_OBJECT`): duplicates `(src_client, src_handle)`
     /// into `(dst_client, dst_parent, *dst_handle)`.
     pub fn dup_resource(
@@ -808,51 +1058,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_client: u32,
         src_handle: u32,
     ) -> Result<ObjectRef, NvStatus> {
-        let Some(dst_client_slot) = self.client_slot(dst_client) else {
-            return Err(status::INVALID_CLIENT);
-        };
-        if !self.slot_owned_by(dst_client_slot, caller.owner) {
-            return Err(status::INVALID_CLIENT);
-        }
-        if !self.object_exists(dst_client, dst_parent) {
-            return Err(status::INVALID_OBJECT_PARENT);
-        }
-        let src_slot = self.share_check(caller, src_client, src_handle)?;
-        let Some(src) = self.resources[src_slot] else {
-            return Err(status::OBJECT_NOT_FOUND);
-        };
-        let handle = if *dst_handle == 0 {
-            self.generate_resource_handle(dst_client_slot)?
-        } else {
-            if *dst_handle == dst_client
-                || (RESTRICTED_FIRST..=RESTRICTED_LAST).contains(dst_handle)
-            {
-                return Err(status::INVALID_OBJECT_HANDLE);
-            }
-            if self.object_exists(dst_client, *dst_handle) {
-                return Err(status::INSERT_DUPLICATE_NAME);
-            }
-            *dst_handle
-        };
-        *dst_handle = handle;
-        let Some(slot) = self.resources.alloc_slot() else {
-            return Err(status::INSUFFICIENT_RESOURCES);
-        };
-        let dup = Resource {
-            instance_id: 0,
-            client: dst_client,
-            handle,
-            parent: dst_parent,
-            class: src.class,
-            internal_class: src.internal_class,
-            high_priority: src.high_priority,
-            invalidated: false,
-            shared_all: false,
-            shared_pid: 0,
-            child_count: 0,
-        };
-        self.insert_resource_at(slot, dup);
-        Ok(dup.object())
+        let validated = self.validate_dup(
+            caller, dst_client, dst_parent, false, src_client, src_handle,
+        )?;
+        self.commit_dup(validated, dst_handle)
     }
 
     /// Allocates an internal duplicated resource handle (e.g. `semsurfCtrlCmdRefMemory_IMPL`
@@ -1152,7 +1361,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 Err(status) => return status,
             }
         } else {
-            if self.client_exists(request.root) {
+            if self.client_exists(request.root) || is_reserved_internal_client(request.root) {
                 return status::INSERT_DUPLICATE_NAME;
             }
             request.root
@@ -1284,6 +1493,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             if !descriptor.any_parent && !descriptor.parents.contains(&parent.internal_class) {
                 return status::INVALID_OBJECT_PARENT;
+            }
+        }
+        if request.class == 0x83de && !caller.is_kernel() {
+            let st = self.debugger_target(caller, request.root, params);
+            if st != status::OK {
+                return st;
             }
         }
         // clientAssignResourceHandle (_nv019503rm).
@@ -2191,6 +2406,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         let synth;
+        let mut converted = false;
         // the object's NVOC class in the active interface's tables (named by its external class: a few NVOC ids,
         // e.g. the event classes', differ between 580 and 615)
         let active = abi::current();
@@ -2230,6 +2446,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // 0x20801802 BUS_GET_INFO, 0x20800802 BIOS_GET_INFO, 0x00801b01 MSENC_GET_CAPS,
             // 0x00801c01 NVDEC_GET_CAPS (`_nv012973rm`, 24 B),
             // 0x20802002 PERF_GET_LEVEL_INFO (`_nv012984rm`, 24 B).
+            converted = true;
             synth = ControlMethod {
                 class: object.internal_class,
                 id: request.cmd,
@@ -2247,6 +2464,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
+        }
+        // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
+        // privilege flags, and access_right of the exported method. The deprecated v1
+        // converters above have no exported method of their own; they keep their synthetic
+        // descriptor's answer.
+        if !converted {
+            if let Err(status) = method.caller_check(caller.priv_level()) {
+                return status;
+            }
+            if !caller.is_kernel()
+                && let Err(status) = user_control_access(method, caller.admin)
+            {
+                return status;
+            }
         }
         if object.internal_class != CLIENT_CLASS_ID {
             return objects.control(&object, method, params);

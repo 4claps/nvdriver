@@ -1,0 +1,19 @@
+{
+ "original_elf_sha256": "4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac",
+ "table": {
+  "section": ".rodata",
+  "section_address": 0,
+  "section_file_offset": 10998976,
+  "section_offset": 96904,
+  "file_offset": 11095880,
+  "stride": 12,
+  "count": 82,
+  "architecture_offset": 0,
+  "implementation_offset": 4,
+  "soc_combined_offset": 8
+ },
+ "fixtures": {
+  "chip-tuples.json": "0f42939527655a68add0f2e22c67463e2d311950f1498e66484e585648e8ebd6"
+ },
+ "evidence": "analysis/closed-driver-470/evidence/Kepler470ChipTable.txt; exact 470.256.02 module, recovered from the driver's own initialised data"
+}

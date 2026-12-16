@@ -1,0 +1,409 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="1899" viewBox="0 0 1280 1899" role="img" aria-label="RTX 4090 Run 083 61-Metric Benchmark Parity Chart">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+      .group-bg { fill: #161b22; stroke: #21262d; stroke-width: 1; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 19px; font-weight: 700; fill: #f0f6fc; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 600; fill: #34d399; }
+      .meta { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #8b949e; }
+      .legend-txt { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 500; fill: #c9d1d9; }
+      .group-txt { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 700; fill: #e6edf3; letter-spacing: 0.3px; }
+      .axis-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .label-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #c9d1d9; }
+      .pill-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; }
+      .raw-txt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+      .grid { stroke: #21262d; stroke-width: 1; }
+      .grid-100 { stroke: #6e7681; stroke-width: 1.5; stroke-dasharray: 4 3; }
+      .row-alt { fill: #11161d; }
+    </style>
+  </defs>
+  <rect class="bg" x="0" y="0" width="1280" height="1899" rx="10" />
+  <rect class="panel" x="16" y="14" width="1248" height="106" rx="8" />
+  <text class="title" x="32" y="42">RTX 4090 (AD102) Run 083 · True Locked-Stock 620.85.02 vs. nvidia_rs Wave 13 R9</text>
+  <text class="subtitle" x="32" y="64">49/61 &gt;= Stock (80.3%) · 54/61 &gt;= 98% · -754.9 ms total ioctls (-23.3%) · 0 Xid</text>
+  <text class="meta" x="32" y="83">Paired idle headless benchmark (symmetric thermal eq &lt;= 38.5 C, clean PCI FLR, 100% = Stock baseline; higher % = faster nvidia_rs)</text>
+  <rect x="32" y="95" width="11" height="11" rx="2" fill="#10b981" />
+  <text class="legend-txt" x="49" y="104">&gt;= 100% Stock (49/61)</text>
+  <rect x="206.70000000000002" y="95" width="11" height="11" rx="2" fill="#60a5fa" />
+  <text class="legend-txt" x="223.70000000000002" y="104">98% - 99.9% Near-Parity (5/61)</text>
+  <rect x="441.70000000000005" y="95" width="11" height="11" rx="2" fill="#f59e0b" />
+  <text class="legend-txt" x="458.70000000000005" y="104">&lt; 98% Below Parity (7/61)</text>
+  <line x1="643.2" y1="94" x2="643.2" y2="106" stroke="#8b949e" stroke-width="2" stroke-dasharray="3 2" />
+  <text class="legend-txt" x="652.2" y="104">100% = True Locked-Stock 620.85.02 · Bars &gt;150% capped with &gt;&gt;</text>
+  <text class="axis-txt" x="282.0" y="138" text-anchor="middle">50%</text>
+  <text class="axis-txt" x="422.0" y="138" text-anchor="middle">75%</text>
+  <text class="axis-txt" x="506.0" y="138" text-anchor="middle">90%</text>
+  <text class="axis-txt" x="562.0" y="138" text-anchor="middle" font-weight="700" fill="#e6edf3">100%</text>
+  <text class="axis-txt" x="618.0" y="138" text-anchor="middle">110%</text>
+  <text class="axis-txt" x="702.0" y="138" text-anchor="middle">125%</text>
+  <text class="axis-txt" x="842.0" y="138" text-anchor="middle">150%+</text>
+  <text class="axis-txt" x="262" y="138" text-anchor="end">Metric</text>
+  <text class="axis-txt" x="917.0" y="138" text-anchor="middle">vs. Stock</text>
+  <text class="axis-txt" x="986" y="138" text-anchor="start">Wave 13 R9 vs. Stock</text>
+  <line class="grid" x1="282.0" y1="148" x2="282.0" y2="1855" />
+  <line class="grid" x1="422.0" y1="148" x2="422.0" y2="1855" />
+  <line class="grid" x1="506.0" y1="148" x2="506.0" y2="1855" />
+  <line class="grid-100" x1="562.0" y1="148" x2="562.0" y2="1855" />
+  <line class="grid" x1="618.0" y1="148" x2="618.0" y2="1855" />
+  <line class="grid" x1="702.0" y1="148" x2="702.0" y2="1855" />
+  <line class="grid" x1="842.0" y1="148" x2="842.0" y2="1855" />
+  <rect class="group-bg" x="16" y="156" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="173">PyTorch / CuBLAS / CuDNN (13)</text>
+  <text class="label-txt" x="262" y="199.5" text-anchor="end">matmul_fp32_tflops</text>
+  <rect x="559.9" y="189" width="2.5" height="13" rx="2.5" fill="#60a5fa" opacity="0.92" />
+  <rect x="860" y="187" width="114" height="17" rx="4" fill="#1e293b" stroke="#60a5fa" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="199.5" text-anchor="middle" fill="#93c5fd">99.63%</text>
+  <text class="raw-txt" x="986" y="199.5" text-anchor="start">54.22 vs 54.42 TFLOPS (↑)</text>
+  <rect class="row-alt" x="16" y="207" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="222.5" text-anchor="end">matmul_tf32_tflops</text>
+  <rect x="562" y="212" width="9.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="210" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="222.5" text-anchor="middle" fill="#6ee7b7">101.71%</text>
+  <text class="raw-txt" x="986" y="222.5" text-anchor="start">87.03 vs 85.57 TFLOPS (↑)</text>
+  <text class="label-txt" x="262" y="245.5" text-anchor="end">matmul_fp16_tflops</text>
+  <rect x="558.4" y="235" width="3.6" height="13" rx="2.5" fill="#60a5fa" opacity="0.92" />
+  <rect x="860" y="233" width="114" height="17" rx="4" fill="#1e293b" stroke="#60a5fa" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="245.5" text-anchor="middle" fill="#93c5fd">99.35%</text>
+  <text class="raw-txt" x="986" y="245.5" text-anchor="start">162.61 vs 163.68 TFLOPS (↑)</text>
+  <rect class="row-alt" x="16" y="253" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="268.5" text-anchor="end">matmul_bf16_tflops</text>
+  <rect x="562" y="258" width="2.5" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="256" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="268.5" text-anchor="middle" fill="#6ee7b7">100.41%</text>
+  <text class="raw-txt" x="986" y="268.5" text-anchor="start">165.79 vs 165.11 TFLOPS (↑)</text>
+  <text class="label-txt" x="262" y="291.5" text-anchor="end">vram_copy_gbs</text>
+  <rect x="562" y="281" width="5.2" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="279" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="291.5" text-anchor="middle" fill="#6ee7b7">100.92%</text>
+  <text class="raw-txt" x="986" y="291.5" text-anchor="start">908.03 vs 899.78 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="299" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="314.5" text-anchor="end">h2d_pinned_gbs</text>
+  <rect x="562" y="304" width="29.7" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="302" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="314.5" text-anchor="middle" fill="#6ee7b7">105.30%</text>
+  <text class="raw-txt" x="986" y="314.5" text-anchor="start">22.64 vs 21.5 GB/s (↑)</text>
+  <text class="label-txt" x="262" y="337.5" text-anchor="end">d2h_pinned_gbs</text>
+  <rect x="562" y="327" width="6.4" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="325" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="337.5" text-anchor="middle" fill="#6ee7b7">101.15%</text>
+  <text class="raw-txt" x="986" y="337.5" text-anchor="start">23.66 vs 23.39 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="345" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="360.5" text-anchor="end">h2d_pageable_gbs</text>
+  <rect x="466.7" y="350" width="95.3" height="13" rx="2.5" fill="#f59e0b" opacity="0.92" />
+  <rect x="860" y="348" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="360.5" text-anchor="middle" fill="#fcd34d">82.99%</text>
+  <text class="raw-txt" x="986" y="360.5" text-anchor="start">11.66 vs 14.05 GB/s (↑)</text>
+  <text class="label-txt" x="262" y="383.5" text-anchor="end">d2h_pageable_gbs</text>
+  <rect x="464.1" y="373" width="97.9" height="13" rx="2.5" fill="#f59e0b" opacity="0.92" />
+  <rect x="860" y="371" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="383.5" text-anchor="middle" fill="#fcd34d">82.51%</text>
+  <text class="raw-txt" x="986" y="383.5" text-anchor="start">7.17 vs 8.69 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="391" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="406.5" text-anchor="end">launch_us</text>
+  <rect x="562" y="396" width="31.8" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="394" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="406.5" text-anchor="middle" fill="#6ee7b7">105.67%</text>
+  <text class="raw-txt" x="986" y="406.5" text-anchor="start">4.06 vs 4.29 us (↓)</text>
+  <text class="label-txt" x="262" y="429.5" text-anchor="end">launch_sync_us</text>
+  <rect x="562" y="419" width="12.7" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="417" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="429.5" text-anchor="middle" fill="#6ee7b7">102.27%</text>
+  <text class="raw-txt" x="986" y="429.5" text-anchor="start">7.94 vs 8.12 us (↓)</text>
+  <rect class="row-alt" x="16" y="437" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="452.5" text-anchor="end">transformer_train_tokens_per_s</text>
+  <rect x="562" y="442" width="2.5" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="440" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="452.5" text-anchor="middle" fill="#6ee7b7">100.09%</text>
+  <text class="raw-txt" x="986" y="452.5" text-anchor="start">164,968.5 vs 164,827.4 tok/s (↑)</text>
+  <text class="label-txt" x="262" y="475.5" text-anchor="end">convnet_train_images_per_s</text>
+  <rect x="562" y="465" width="2.5" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="463" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="475.5" text-anchor="middle" fill="#6ee7b7">100.29%</text>
+  <text class="raw-txt" x="986" y="475.5" text-anchor="start">1,091.2 vs 1,088.0 img/s (↑)</text>
+  <rect class="group-bg" x="16" y="491" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="508">CUDA PCIe &amp; Zero-Copy Bandwidth (7)</text>
+  <text class="label-txt" x="262" y="534.5" text-anchor="end">h2d pinned sync</text>
+  <rect x="562" y="524" width="73.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="522" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="534.5" text-anchor="middle" fill="#6ee7b7">113.15%</text>
+  <text class="raw-txt" x="986" y="534.5" text-anchor="start">24.1 vs 21.3 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="542" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="557.5" text-anchor="end">d2h pinned sync</text>
+  <rect x="562" y="547" width="31.4" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="545" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="557.5" text-anchor="middle" fill="#6ee7b7">105.60%</text>
+  <text class="raw-txt" x="986" y="557.5" text-anchor="start">24.5 vs 23.2 GB/s (↑)</text>
+  <text class="label-txt" x="262" y="580.5" text-anchor="end">h2d pinned async</text>
+  <rect x="562" y="570" width="73.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="568" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="580.5" text-anchor="middle" fill="#6ee7b7">113.15%</text>
+  <text class="raw-txt" x="986" y="580.5" text-anchor="start">24.1 vs 21.3 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="588" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="603.5" text-anchor="end">d2h pinned async</text>
+  <rect x="562" y="593" width="31.4" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="591" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="603.5" text-anchor="middle" fill="#6ee7b7">105.60%</text>
+  <text class="raw-txt" x="986" y="603.5" text-anchor="start">24.5 vs 23.2 GB/s (↑)</text>
+  <text class="label-txt" x="262" y="626.5" text-anchor="end">h2d wc async</text>
+  <rect x="562" y="616" width="182.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="614" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="626.5" text-anchor="middle" fill="#6ee7b7">132.61%</text>
+  <text class="raw-txt" x="986" y="626.5" text-anchor="start">24.4 vs 18.4 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="634" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="649.5" text-anchor="end">d2h wc async</text>
+  <rect x="562" y="639" width="58.5" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="637" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="649.5" text-anchor="middle" fill="#6ee7b7">110.45%</text>
+  <text class="raw-txt" x="986" y="649.5" text-anchor="start">24.3 vs 22 GB/s (↑)</text>
+  <text class="label-txt" x="262" y="672.5" text-anchor="end">d2h SM zero-copy write</text>
+  <rect x="562" y="662" width="31.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="660" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="672.5" text-anchor="middle" fill="#6ee7b7">105.65%</text>
+  <text class="raw-txt" x="986" y="672.5" text-anchor="start">18.7 vs 17.7 GB/s (↑)</text>
+  <rect class="group-bg" x="16" y="688" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="705">CUDA Kernel Launch Latency (3)</text>
+  <text class="label-txt" x="262" y="731.5" text-anchor="end">enqueue_us</text>
+  <rect x="562" y="721" width="16.4" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="719" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="731.5" text-anchor="middle" fill="#6ee7b7">102.92%</text>
+  <text class="raw-txt" x="986" y="731.5" text-anchor="start">1.507 vs 1.551 us (↓)</text>
+  <rect class="row-alt" x="16" y="739" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="754.5" text-anchor="end">stream_us</text>
+  <rect x="562" y="744" width="15.8" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="742" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="754.5" text-anchor="middle" fill="#6ee7b7">102.83%</text>
+  <text class="raw-txt" x="986" y="754.5" text-anchor="start">1.483 vs 1.525 us (↓)</text>
+  <text class="label-txt" x="262" y="777.5" text-anchor="end">sync_us</text>
+  <rect x="562" y="767" width="4.3" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="765" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="777.5" text-anchor="middle" fill="#6ee7b7">100.76%</text>
+  <text class="raw-txt" x="986" y="777.5" text-anchor="start">3.924 vs 3.954 us (↓)</text>
+  <rect class="group-bg" x="16" y="793" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="810">CUDA Context Churn (1)</text>
+  <text class="label-txt" x="262" y="836.5" text-anchor="end">ctx_churn_50_wall_ms</text>
+  <rect x="562" y="826" width="184.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="824" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="836.5" text-anchor="middle" fill="#6ee7b7">132.86%</text>
+  <text class="raw-txt" x="986" y="836.5" text-anchor="start">4,605 vs 6,118 ms (↓)</text>
+  <rect class="group-bg" x="16" y="852" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="869">CUDA Driver API, Alloc &amp; Managed Memory (29)</text>
+  <text class="label-txt" x="262" y="895.5" text-anchor="end">init_plus_first_ctx</text>
+  <rect x="562" y="885" width="147.2" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="883" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="895.5" text-anchor="middle" fill="#6ee7b7">126.29%</text>
+  <text class="raw-txt" x="986" y="895.5" text-anchor="start">127.8 vs 161.4 ms (↓)</text>
+  <rect class="row-alt" x="16" y="903" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="918.5" text-anchor="end">ctx_create</text>
+  <rect x="562" y="908" width="183.2" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="906" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="918.5" text-anchor="middle" fill="#6ee7b7">132.71%</text>
+  <text class="raw-txt" x="986" y="918.5" text-anchor="start">41.4 vs 54.94 ms (↓)</text>
+  <text class="label-txt" x="262" y="941.5" text-anchor="end">memalloc_4k</text>
+  <rect x="562" y="931" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,931 852,937.5 844,944" fill="#10b981" />
+  <rect x="860" y="929" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="941.5" text-anchor="middle" fill="#6ee7b7">391.1% (3.9x)</text>
+  <text class="raw-txt" x="986" y="941.5" text-anchor="start">11.2 vs 43.8 us (↓)</text>
+  <rect class="row-alt" x="16" y="949" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="964.5" text-anchor="end">memfree_4k</text>
+  <rect x="562" y="954" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,954 852,960.5 844,967" fill="#10b981" />
+  <rect x="860" y="952" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="964.5" text-anchor="middle" fill="#6ee7b7">208.3% (2.1x)</text>
+  <text class="raw-txt" x="986" y="964.5" text-anchor="start">15.6 vs 32.5 us (↓)</text>
+  <text class="label-txt" x="262" y="987.5" text-anchor="end">memalloc_1m</text>
+  <rect x="562" y="977" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,977 852,983.5 844,990" fill="#10b981" />
+  <rect x="860" y="975" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="987.5" text-anchor="middle" fill="#6ee7b7">384.8% (3.8x)</text>
+  <text class="raw-txt" x="986" y="987.5" text-anchor="start">11.2 vs 43.1 us (↓)</text>
+  <rect class="row-alt" x="16" y="995" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1010.5" text-anchor="end">memalloc_64m</text>
+  <rect x="562" y="1000" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,1000 852,1006.5 844,1013" fill="#10b981" />
+  <rect x="860" y="998" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1010.5" text-anchor="middle" fill="#6ee7b7">1851.8% (18.5x)</text>
+  <text class="raw-txt" x="986" y="1010.5" text-anchor="start">59.9 vs 1,109.2 us (↓)</text>
+  <text class="label-txt" x="262" y="1033.5" text-anchor="end">memalloc_1g</text>
+  <rect x="562" y="1023" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,1023 852,1029.5 844,1036" fill="#10b981" />
+  <rect x="860" y="1021" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1033.5" text-anchor="middle" fill="#6ee7b7">2011.8% (20.1x)</text>
+  <text class="raw-txt" x="986" y="1033.5" text-anchor="start">82 vs 1,649.7 us (↓)</text>
+  <rect class="row-alt" x="16" y="1041" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1056.5" text-anchor="end">hostalloc_4k</text>
+  <rect x="562" y="1046" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,1046 852,1052.5 844,1059" fill="#10b981" />
+  <rect x="860" y="1044" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1056.5" text-anchor="middle" fill="#6ee7b7">252.7% (2.5x)</text>
+  <text class="raw-txt" x="986" y="1056.5" text-anchor="start">737.2 vs 1,862.5 us (↓)</text>
+  <text class="label-txt" x="262" y="1079.5" text-anchor="end">hostalloc_64m</text>
+  <rect x="562" y="1069" width="19.7" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1067" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1079.5" text-anchor="middle" fill="#6ee7b7">103.52%</text>
+  <text class="raw-txt" x="986" y="1079.5" text-anchor="start">26,706.6 vs 27,648 us (↓)</text>
+  <rect class="row-alt" x="16" y="1087" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1102.5" text-anchor="end">hostregister_64m</text>
+  <rect x="562" y="1092" width="72.9" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1090" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1102.5" text-anchor="middle" fill="#6ee7b7">113.02%</text>
+  <text class="raw-txt" x="986" y="1102.5" text-anchor="start">2,886.9 vs 3,262.8 us (↓)</text>
+  <text class="label-txt" x="262" y="1125.5" text-anchor="end">h2d_4b</text>
+  <rect x="559" y="1115" width="6" height="13" rx="3" fill="#10b981" />
+  <rect x="860" y="1113" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1125.5" text-anchor="middle" fill="#6ee7b7">100.00%</text>
+  <text class="raw-txt" x="986" y="1125.5" text-anchor="start">3.91 vs 3.91 us (↓)</text>
+  <rect class="row-alt" x="16" y="1133" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1148.5" text-anchor="end">d2h_4b</text>
+  <rect x="562" y="1138" width="4.3" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1136" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1148.5" text-anchor="middle" fill="#6ee7b7">100.77%</text>
+  <text class="raw-txt" x="986" y="1148.5" text-anchor="start">3.89 vs 3.92 us (↓)</text>
+  <text class="label-txt" x="262" y="1171.5" text-anchor="end">h2d_4k</text>
+  <rect x="559" y="1161" width="6" height="13" rx="3" fill="#10b981" />
+  <rect x="860" y="1159" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1171.5" text-anchor="middle" fill="#6ee7b7">100.00%</text>
+  <text class="raw-txt" x="986" y="1171.5" text-anchor="start">4.18 vs 4.18 us (↓)</text>
+  <rect class="row-alt" x="16" y="1179" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1194.5" text-anchor="end">d2h_4k</text>
+  <rect x="562" y="1184" width="12.9" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1182" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1194.5" text-anchor="middle" fill="#6ee7b7">102.30%</text>
+  <text class="raw-txt" x="986" y="1194.5" text-anchor="start">3.91 vs 4.00 us (↓)</text>
+  <text class="label-txt" x="262" y="1217.5" text-anchor="end">h2d_64k</text>
+  <rect x="562" y="1207" width="9.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1205" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1217.5" text-anchor="middle" fill="#6ee7b7">101.72%</text>
+  <text class="raw-txt" x="986" y="1217.5" text-anchor="start">6.97 vs 7.09 us (↓)</text>
+  <rect class="row-alt" x="16" y="1225" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1240.5" text-anchor="end">d2h_64k</text>
+  <rect x="562" y="1230" width="15.2" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1228" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1240.5" text-anchor="middle" fill="#6ee7b7">102.72%</text>
+  <text class="raw-txt" x="986" y="1240.5" text-anchor="start">6.26 vs 6.43 us (↓)</text>
+  <text class="label-txt" x="262" y="1263.5" text-anchor="end">h2d_pageable_4k</text>
+  <rect x="562" y="1253" width="7.4" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1251" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1263.5" text-anchor="middle" fill="#6ee7b7">101.33%</text>
+  <text class="raw-txt" x="986" y="1263.5" text-anchor="start">3.75 vs 3.80 us (↓)</text>
+  <rect class="row-alt" x="16" y="1271" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1286.5" text-anchor="end">managed_alloc_256m</text>
+  <rect x="562" y="1276" width="60.5" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1274" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1286.5" text-anchor="middle" fill="#6ee7b7">110.80%</text>
+  <text class="raw-txt" x="986" y="1286.5" text-anchor="start">25 vs 27.7 us (↓)</text>
+  <text class="label-txt" x="262" y="1309.5" text-anchor="end">managed_gpu_touch</text>
+  <rect x="562" y="1299" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,1299 852,1305.5 844,1312" fill="#10b981" />
+  <rect x="860" y="1297" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1309.5" text-anchor="middle" fill="#6ee7b7">171.9% (1.7x)</text>
+  <text class="raw-txt" x="986" y="1309.5" text-anchor="start">16.38 vs 9.53 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="1317" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1332.5" text-anchor="end">managed_gpu_retouch</text>
+  <rect x="561.3" y="1322" width="2.5" height="13" rx="2.5" fill="#60a5fa" opacity="0.92" />
+  <rect x="860" y="1320" width="114" height="17" rx="4" fill="#1e293b" stroke="#60a5fa" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1332.5" text-anchor="middle" fill="#93c5fd">99.88%</text>
+  <text class="raw-txt" x="986" y="1332.5" text-anchor="start">1,000.6 vs 1,001.8 GB/s (↑)</text>
+  <text class="label-txt" x="262" y="1355.5" text-anchor="end">managed_cpu_touch</text>
+  <rect x="556.2" y="1345" width="5.8" height="13" rx="2.5" fill="#60a5fa" opacity="0.92" />
+  <rect x="860" y="1343" width="114" height="17" rx="4" fill="#1e293b" stroke="#60a5fa" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1355.5" text-anchor="middle" fill="#93c5fd">98.96%</text>
+  <text class="raw-txt" x="986" y="1355.5" text-anchor="start">411.31 vs 415.65 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="1363" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1378.5" text-anchor="end">managed_cpu_full_read</text>
+  <rect x="562" y="1368" width="2.5" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1366" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1378.5" text-anchor="middle" fill="#6ee7b7">100.28%</text>
+  <text class="raw-txt" x="986" y="1378.5" text-anchor="start">21.76 vs 21.7 GB/s (↑)</text>
+  <text class="label-txt" x="262" y="1401.5" text-anchor="end">managed_cpu_full_write</text>
+  <rect x="561.3" y="1391" width="2.5" height="13" rx="2.5" fill="#60a5fa" opacity="0.92" />
+  <rect x="860" y="1389" width="114" height="17" rx="4" fill="#1e293b" stroke="#60a5fa" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1401.5" text-anchor="middle" fill="#93c5fd">99.87%</text>
+  <text class="raw-txt" x="986" y="1401.5" text-anchor="start">14.89 vs 14.91 GB/s (↑)</text>
+  <rect class="row-alt" x="16" y="1409" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1424.5" text-anchor="end">event_create_destroy</text>
+  <rect x="338.0" y="1414" width="224.0" height="13" rx="2.5" fill="#f59e0b" opacity="0.92" />
+  <rect x="860" y="1412" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1424.5" text-anchor="middle" fill="#fcd34d">60.00%</text>
+  <text class="raw-txt" x="986" y="1424.5" text-anchor="start">0.20 vs 0.12 us (↓)</text>
+  <text class="label-txt" x="262" y="1447.5" text-anchor="end">event_record_sync</text>
+  <rect x="533.5" y="1437" width="28.5" height="13" rx="2.5" fill="#f59e0b" opacity="0.92" />
+  <rect x="860" y="1435" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1447.5" text-anchor="middle" fill="#fcd34d">94.91%</text>
+  <text class="raw-txt" x="986" y="1447.5" text-anchor="start">4.32 vs 4.10 us (↓)</text>
+  <rect class="row-alt" x="16" y="1455" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1470.5" text-anchor="end">stream_create_destroy</text>
+  <rect x="307.5" y="1460" width="254.5" height="13" rx="2.5" fill="#f59e0b" opacity="0.92" />
+  <rect x="860" y="1458" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1470.5" text-anchor="middle" fill="#fcd34d">54.55%</text>
+  <text class="raw-txt" x="986" y="1470.5" text-anchor="start">1.10 vs 0.60 us (↓)</text>
+  <text class="label-txt" x="262" y="1493.5" text-anchor="end">module_load</text>
+  <rect x="548.4" y="1483" width="13.6" height="13" rx="2.5" fill="#f59e0b" opacity="0.92" />
+  <rect x="860" y="1481" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1493.5" text-anchor="middle" fill="#fcd34d">97.58%</text>
+  <text class="raw-txt" x="986" y="1493.5" text-anchor="start">16.5 vs 16.1 us (↓)</text>
+  <rect class="row-alt" x="16" y="1501" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1516.5" text-anchor="end">blocking_ctx_launch_sync</text>
+  <rect x="562" y="1506" width="45.2" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1504" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1516.5" text-anchor="middle" fill="#6ee7b7">108.08%</text>
+  <text class="raw-txt" x="986" y="1516.5" text-anchor="start">9.90 vs 10.7 us (↓)</text>
+  <text class="label-txt" x="262" y="1539.5" text-anchor="end">blocking_event_launch_sync</text>
+  <rect x="530.6" y="1529" width="31.4" height="13" rx="2.5" fill="#f59e0b" opacity="0.92" />
+  <rect x="860" y="1527" width="114" height="17" rx="4" fill="#451a03" stroke="#f59e0b" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1539.5" text-anchor="middle" fill="#fcd34d">94.39%</text>
+  <text class="raw-txt" x="986" y="1539.5" text-anchor="start">10.7 vs 10.1 us (↓)</text>
+  <rect class="group-bg" x="16" y="1555" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="1572">Vulkan Compute &amp; Instance Startup (3)</text>
+  <text class="label-txt" x="262" y="1598.5" text-anchor="end">vk_compute_probe_wall_ms</text>
+  <rect x="562" y="1588" width="152.4" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1586" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1598.5" text-anchor="middle" fill="#6ee7b7">127.21%</text>
+  <text class="raw-txt" x="986" y="1598.5" text-anchor="start">147 vs 187 ms (↓)</text>
+  <rect class="row-alt" x="16" y="1606" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1621.5" text-anchor="end">vk_full_probe_wall_ms</text>
+  <rect x="562" y="1611" width="173.8" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1609" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1621.5" text-anchor="middle" fill="#6ee7b7">131.03%</text>
+  <text class="raw-txt" x="986" y="1621.5" text-anchor="start">145 vs 190 ms (↓)</text>
+  <text class="label-txt" x="262" y="1644.5" text-anchor="end">vulkaninfo_wall_ms</text>
+  <rect x="562" y="1634" width="280.0" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <polygon points="844,1634 852,1640.5 844,1647" fill="#10b981" />
+  <rect x="860" y="1632" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1644.5" text-anchor="middle" fill="#6ee7b7">205.0% (2.1x)</text>
+  <text class="raw-txt" x="986" y="1644.5" text-anchor="start">139 vs 285 ms (↓)</text>
+  <rect class="group-bg" x="16" y="1660" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="1677">NVENC Hardware Video Encode (3)</text>
+  <text class="label-txt" x="262" y="1703.5" text-anchor="end">nvenc_h264_nvenc_fps</text>
+  <rect x="562" y="1693" width="47.3" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1691" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1703.5" text-anchor="middle" fill="#6ee7b7">108.45%</text>
+  <text class="raw-txt" x="986" y="1703.5" text-anchor="start">337.84 vs 311.53 fps (↑)</text>
+  <rect class="row-alt" x="16" y="1711" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1726.5" text-anchor="end">nvenc_hevc_nvenc_fps</text>
+  <rect x="562" y="1716" width="48.3" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1714" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1726.5" text-anchor="middle" fill="#6ee7b7">108.62%</text>
+  <text class="raw-txt" x="986" y="1726.5" text-anchor="start">327.15 vs 301.2 fps (↑)</text>
+  <text class="label-txt" x="262" y="1749.5" text-anchor="end">nvenc_av1_nvenc_fps</text>
+  <rect x="562" y="1739" width="55.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1737" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1749.5" text-anchor="middle" fill="#6ee7b7">109.93%</text>
+  <text class="raw-txt" x="986" y="1749.5" text-anchor="start">334.82 vs 304.57 fps (↑)</text>
+  <rect class="group-bg" x="16" y="1765" width="1248" height="26" rx="5" />
+  <text class="group-txt" x="28" y="1782">NVDEC Hardware Video Decode (2)</text>
+  <text class="label-txt" x="262" y="1808.5" text-anchor="end">nvdec_h264_cuvid_fps</text>
+  <rect x="562" y="1798" width="51.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1796" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1808.5" text-anchor="middle" fill="#6ee7b7">109.22%</text>
+  <text class="raw-txt" x="986" y="1808.5" text-anchor="start">531.91 vs 487.01 fps (↑)</text>
+  <rect class="row-alt" x="16" y="1816" width="1248" height="23" rx="2" />
+  <text class="label-txt" x="262" y="1831.5" text-anchor="end">nvdec_hevc_cuvid_fps</text>
+  <rect x="562" y="1821" width="90.6" height="13" rx="2.5" fill="#10b981" opacity="0.92" />
+  <rect x="860" y="1819" width="114" height="17" rx="4" fill="#064e3b" stroke="#10b981" stroke-width="0.8" />
+  <text class="pill-txt" x="917.0" y="1831.5" text-anchor="middle" fill="#6ee7b7">116.17%</text>
+  <text class="raw-txt" x="986" y="1831.5" text-anchor="start">808.63 vs 696.06 fps (↑)</text>
+  <text class="meta" x="28" y="1875">Source: Run 083-wave13-r9-parity (2026-12-11) · NVIDIA GeForce RTX 4090 (AD102) · Linux 7.3.6 · Stock 620.85.02 (ss0=0x0) vs nvidia_rs 0f8fbb32 · Field evidence [O]</text>
+  <text class="meta" x="1252" y="1875" text-anchor="end">↑ higher is better · ↓ lower is better</text>
+</svg>

@@ -94,6 +94,29 @@ class ReplayDiffTests(unittest.TestCase):
             self.assertEqual(rd.main(args), 0)
             self.assertEqual(json.loads(report.read_text())["fixed"], data["divergences"])
 
+    def test_update_baseline_requires_success_companion_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gold, ours, baseline = (Path(td) / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            verdict = ours.with_suffix(".verdict")
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--require-verdict", "--baseline", str(baseline),
+            ]
+
+            self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
+            self.assertFalse(baseline.exists())
+
+            verdict.write_text("exit=7 records=1\n")
+            self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
+            self.assertFalse(baseline.exists())
+
+            verdict.write_text("exit=0 records=1\n")
+            self.assertEqual(rd.main([*args, "--update-baseline"]), 0)
+            self.assertTrue(baseline.exists())
+
     def test_status_and_not_supported_metrics(self) -> None:
         s1 = rd.step_of(_rm_control_rec(0x20800102, 588, 0, b"\x00" * 16), keep_payload=True)
         s2 = rd.step_of(_rm_control_rec(0x20800102, 588, 0x56, b"\x00" * 16), keep_payload=True)

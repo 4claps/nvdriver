@@ -35,10 +35,11 @@ class CoreBoundsTests(unittest.TestCase):
         source = SOURCE.read_text()
         defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_"))
         cursor = function(source, "static void kms_hw_push_cursor_core(")
+        detach = function(source, "static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)\n{")
         commit = function(source, "static int kms_hw_commit_head(")
         # Keep the actual selection and method calls. Other methods in the commit
         # depend on the display channel and do not affect these payloads.
-        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", commit, re.S)
+        calls = re.findall(r"nvdisp_pb_push1\(.*?\);", detach + "\n" + commit, re.S)
         selected = [call for call in calls if any(method in call for method in (
             "NVDISP_CORE_WIN_FMT_BOUNDS_OFF", "NVDISP_CORE_WIN_USAGE_BOUNDS_OFF",
             "NVDISP_HEAD_SET_USAGE_BOUNDS", "NVDISP_HEAD_SET_CTRL_CURSOR"))]

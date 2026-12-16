@@ -254,6 +254,11 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
+        ArchFamily::Kepler => {
+            // Kepler's class is metadata only.  No local allocation path
+            // accepts it yet, so fail closed if this helper is reached.
+            return DispUserArea { offset: 0, size: 0 };
+        }
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
@@ -779,6 +784,18 @@ pub enum DispIrqEventKind {
     Hotplug = 1,
     Vblank = 2,
     RgLine = 3,
+}
+
+impl DispIrqEventKind {
+    /// Decodes the `kind` number the C side passes.
+    pub const fn from_u32(kind: u32) -> Option<Self> {
+        match kind {
+            1 => Some(Self::Hotplug),
+            2 => Some(Self::Vblank),
+            3 => Some(Self::RgLine),
+            _ => None,
+        }
+    }
 }
 
 /// Registered display IRQ callback slot (hotplug / vblank / RG-line).
@@ -3729,6 +3746,22 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The C side passes these numbers (`nv_rs_modeset_register_irq_callback`,
+    /// `nv_rs_modeset_dispatch_irq`), and the registry stores `kind as u32`.
+    #[test]
+    fn disp_irq_event_kind_values_are_pinned_and_decode_back() {
+        for (kind, value) in [
+            (DispIrqEventKind::Hotplug, 1),
+            (DispIrqEventKind::Vblank, 2),
+            (DispIrqEventKind::RgLine, 3),
+        ] {
+            assert_eq!(kind as u32, value);
+            assert_eq!(DispIrqEventKind::from_u32(kind as u32), Some(kind));
+        }
+        assert_eq!(DispIrqEventKind::from_u32(0), None);
+        assert_eq!(DispIrqEventKind::from_u32(4), None);
+    }
 
     #[test]
     fn disp_channel_class_mapping_matches_nv040104rm() {

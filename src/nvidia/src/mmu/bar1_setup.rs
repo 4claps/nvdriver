@@ -509,9 +509,23 @@ fn page_entry(address: u64, read_only: bool) -> Result<u64, NvStatus> {
     Ok(if read_only { entry | 0x40 } else { entry })
 }
 
+/// Encodes a GV100 MMU v2 `PDE0` dual entry `(lo, hi)` pointing to optional 64 KiB (`pieces`,
+/// 256-byte aligned) and 4 KiB (`table`, 4 KiB aligned) page tables in `VID_MEM`.
+#[inline]
+pub const fn dual_entry_words(pieces: Option<u64>, table: Option<u64>) -> (u64, u64) {
+    let low = match pieces {
+        Some(address) => ((address >> 8) << 4) | 2,
+        None => 0,
+    };
+    let high = match table {
+        Some(address) => bar2_setup::directory_pointer(address),
+        None => 0,
+    };
+    (low, high)
+}
+
 fn dual_entry(pieces: Option<u64>, table: Option<u64>) -> [u8; 16] {
-    let low = pieces.map_or(0, |address| ((address >> 8) << 4) | 2);
-    let high = table.map_or(0, bar2_setup::directory_pointer);
+    let (low, high) = dual_entry_words(pieces, table);
     words(low, high)
 }
 

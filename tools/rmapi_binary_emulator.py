@@ -254,10 +254,13 @@ class Emulator:
         for base, size in ((EXT, 0x10000), (HEAP, HEAP_SIZE), (STACK, 0x100000), (STOP, 0x1000)):
             self.cpu.mem_map(base, size)
         self.pristine = {name: bytes(sections[name]) for name in (".data", ".bss")}
+        self._text_size = len(sections[".text"])
         self.heap = HEAP
         self.calls = []
         self.handlers = {}
         self.continuations = []
+        self._cov_enabled = False
+        self._cov_executed: set[int] = set()
         for name, address in self.externals.items():
             if name.startswith("__x86_indirect_thunk_"):
                 register = THUNKS[name.rsplit("_", 1)[1]]
@@ -407,6 +410,27 @@ class Emulator:
         self.cpu.hook_add(
             UC_HOOK_CODE, record, begin=BASES[".text"], end=BASES[".text"] + 0x8000000
         )
+
+    def enable_coverage(self):
+        """Record every executed instruction address in `.text` across oracle calls."""
+        if self._cov_enabled:
+            return
+        self._cov_enabled = True
+        executed = self._cov_executed
+
+        def record(_emu, address, _size, _unused):
+            executed.add(address)
+
+        self.cpu.hook_add(
+            UC_HOOK_CODE,
+            record,
+            begin=BASES[".text"],
+            end=BASES[".text"] + max(self._text_size, 1),
+        )
+
+    def executed_addresses(self):
+        """Return the set of `.text` virtual addresses executed while coverage was enabled."""
+        return set(self._cov_executed)
 
     def _unexpected(self, emu, address, size, unused):
         for name, target in self.externals.items():

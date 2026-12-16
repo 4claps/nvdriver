@@ -106,18 +106,15 @@ impl PmuLoadRpc {
     }
 
     pub fn encode(&self, out: &mut [u8; 16]) {
-        out[0] = self.unit_id;
-        out[1] = self.func_id;
-        out[2] = self.flags;
+        // Exact stock 580.178.04 RPC header (`_nv060702rm`, `_nv052461rm`):
+        // [0] = flags, [1] = unit_id, [2] = func_id, [3] = flcn_status.
+        crate::le::idx::zero(out);
+        out[0] = self.flags;
+        out[1] = self.unit_id;
+        out[2] = self.func_id;
         out[3] = self.flcn_status;
-        let sz = self.payload_size.to_le_bytes();
-        out[4] = sz[0];
-        out[5] = sz[1];
-        out[6] = 0;
-        out[7] = 0;
-        let a0 = self.arg0.to_le_bytes();
-        out[8..12].copy_from_slice(&a0);
-        out[12..16].copy_from_slice(&[0u8; 4]);
+        crate::le::set::u16(out, 4, self.payload_size);
+        crate::le::set::u32(out, 8, self.arg0);
     }
 }
 
@@ -237,8 +234,9 @@ mod tests {
         for stage in PmuTaskStage::ORDER {
             let mut buf = [0u8; 16];
             PmuLoadRpc::for_stage(stage).encode(&mut buf);
-            assert_eq!(buf[0], stage.unit_id());
-            assert_eq!(buf[1], stage.load_func_id());
+            assert_eq!(buf[0], 0);
+            assert_eq!(buf[1], stage.unit_id());
+            assert_eq!(buf[2], stage.load_func_id());
             assert_eq!(stack.mark_stage_loaded(stage), NvStatus::OK);
         }
         assert!(stack.is_full_stack_ready());
@@ -248,7 +246,7 @@ mod tests {
         assert_eq!(stack.set_power_limit_mw(250_000), NvStatus::OK);
         assert_eq!(stack.power_limit_mw, 250_000);
 
-        // Ramp UP from 172 (1290 MHz, 830 mV) to 204 (1530 MHz, 1015 mV):
+        // Ramp UP from 172 (1290 MHz, 750 mV) to 204 (1530 MHz, 862.5 mV):
         // voltage steps MUST precede SetGpcNdiv(204).
         let mut steps = [VfStep::SetGpcNdiv(0); 16];
         let count = stack.plan_vf_transition(204, &mut steps);
@@ -258,9 +256,9 @@ mod tests {
             assert!(matches!(s, VfStep::SetVoltageUv(_)));
         }
 
-        // Commit 1530 MHz @ 1015 mV, then ramp DOWN to 172:
+        // Commit 1530 MHz @ 862.5 mV, then ramp DOWN to 172:
         // SetGpcNdiv(172) MUST precede voltage drops.
-        stack.commit_vf(204, 1_015_000);
+        stack.commit_vf(204, 862_500);
         let down = stack.plan_vf_transition(172, &mut steps);
         assert!(down >= 2);
         assert_eq!(steps[0], VfStep::SetGpcNdiv(172));

@@ -44,7 +44,7 @@ use nv_rs_core::{
         memsys_zbc,
         registers::RegisterIo,
         rom::PromSelection,
-        rom_bit, rom_descriptors, RuntimeVariant,
+        rom_bit, RuntimeVariant,
     },
     mmu::{engine_discovery::EngineRecord, placement},
 };
@@ -52,6 +52,10 @@ use nv_rs_core::{
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
 }
+
+/// Only emitted for a VBIOS that extends beyond the initial PROM capture.
+const NOTE_EXTENDED_PROM_SIZE: u32 = 0x5642_0010;
+const NOTE_LAST_EXTENSION: u32 = 0x5642_0011;
 
 /// Note codes of this level. tools/run_hardware_first_open.py names them.
 pub(crate) const NOTE_STAGE: u32 = 0x4752_0001;
@@ -622,32 +626,25 @@ fn vbios_overrides(
     guard: &mut LockedGpuRegisters,
     notes: &Notes,
     image: &Storage,
-    bytes: usize,
 ) -> Result<Result<load::Overrides, NvStatus>, u32> {
     let (architecture, implementation) = lease.identity().map_err(|_| REFUSAL_VBIOS_IMAGE)?;
     let source = PromSelection::select(architecture, implementation, RuntimeVariant::PfMonolithic)
         .map_err(|_| REFUSAL_VBIOS_IMAGE)?;
-    // Exclusively owned, `bytes` long and zeroed, until the caller drops it.
-    let image =
-        unsafe { core::slice::from_raw_parts_mut(image.pointer.cast::<u8>().as_ptr(), bytes) };
-    source
-        .capture(guard, image)
-        .map_err(|_| REFUSAL_VBIOS_IMAGE)?;
-    // Borrowed where the parser returned it: moving the list would call the
-    // compiler's copy routine.
-    let parsed = rom_descriptors::parse_owned_gv100::<MAX_IMAGES>(image);
-    let Ok(list) = &parsed else {
-        return Err(REFUSAL_VBIOS_IMAGE);
+    // Callers own a zeroed GV100_VBIOS_CAPACITY buffer for this entire call.
+    let image = unsafe {
+        core::slice::from_raw_parts_mut(
+            image.pointer.cast::<u8>().as_ptr(),
+            nv_rs_core::gpu::rom::GV100_VBIOS_CAPACITY,
+        )
     };
-    let mut end = 0u32;
-    for entry in list.entries() {
-        end = end.max(entry.relative_offset.saturating_add(entry.bytes));
+    let (image, list) = source
+        .capture_gv100_vbios::<MAX_IMAGES>(guard, image)
+        .map_err(|_| REFUSAL_VBIOS_IMAGE)?;
+    if image.len() > nv_rs_core::gpu::rom::GV100_MAX_BYTES {
+        notes.note(NOTE_EXTENDED_PROM_SIZE, image.len() as u32);
+        notes.note(NOTE_LAST_EXTENSION, list.last_extension);
     }
-    let (expansion, base) = gr_level::vbios_expansion(
-        list.entries()
-            .iter()
-            .map(|entry| (entry.relative_offset, entry.bytes, entry.code_type)),
-    );
+    let (expansion, base, end) = (list.expansion, list.base, list.end);
     notes.note(NOTE_VBIOS_BASE, base);
     notes.note(NOTE_VBIOS_EXPANSION, expansion);
     let Some(image) = image.get(..end as usize) else {
@@ -1027,7 +1024,7 @@ impl Buffers {
             netlist: Storage::zeroed(NETLIST_BYTES)?,
             workspace: Storage::zeroed(core::mem::size_of::<Workspace>())
                 .filter(|storage| storage.aligned_for::<Workspace>())?,
-            image: Storage::zeroed(nv_rs_core::gpu::rom::GV100_MAX_BYTES)?,
+            image: Storage::zeroed(nv_rs_core::gpu::rom::GV100_VBIOS_CAPACITY)?,
             prepared: Storage::zeroed(core::mem::size_of::<gr_init::Prepared>())
                 .filter(|storage| storage.aligned_for::<gr_init::Prepared>())?,
             tables: Storage::zeroed(core::mem::size_of::<memsys_zbc::Tables>())
@@ -1073,13 +1070,7 @@ fn level_body(
         Ok(parsed) => parsed,
         Err(reason) => return refuse(notes, reason),
     };
-    let vbios = match vbios_overrides(
-        level.lease,
-        guard,
-        notes,
-        &buffers.image,
-        nv_rs_core::gpu::rom::GV100_MAX_BYTES,
-    ) {
+    let vbios = match vbios_overrides(level.lease, guard, notes, &buffers.image) {
         Ok(vbios) => vbios,
         Err(reason) => return refuse(notes, reason),
     };

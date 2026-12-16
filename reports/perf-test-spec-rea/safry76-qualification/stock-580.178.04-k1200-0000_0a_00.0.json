@@ -1,0 +1,18 @@
+{
+ "driver": "NVRM version: NVIDIA UNIX x86_64 Kernel Module  580.178.04  Tue Jul  7 12:38:21 UTC 2026",
+ "rm_api_version": "580.178.04",
+ "gpu_id": "0xa00",
+ "bdf": "0000:0a:00.0",
+ "device_minor": 4,
+ "attach_status": 0,
+ "device_instance": 4,
+ "subdevice_instance": 0,
+ "a034_fill_00": {
+  "status": 0,
+  "bytes": "00 4c 00 00 00 00 00 00 3f 42 0f 00 01 82 00 1e 00 51 00 00"
+ },
+ "a034_fill_a5": {
+  "status": 0,
+  "bytes": "00 4c 00 00 00 00 a5 a5 3f 42 0f 00 01 82 00 1e 00 51 00 00"
+ }
+}

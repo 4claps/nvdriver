@@ -203,6 +203,18 @@ pub const fn make_pte(
         | peer_bits
 }
 
+/// The 4 KiB PTE of page `page` (0..512) of the 2 MiB window that the 2 MiB PTE `pte_2m` maps: the same aperture, PCF,
+/// kind and peer bits, the address advanced by `page` pages. Stock builds 2 MiB and 4 KiB PTEs with the same
+/// `make_pte_hopper` (580.178.04 uvm_hopper_mmu.c:174-218; Blackwell copies Hopper's HAL and replaces only
+/// `page_table_depth`, uvm_blackwell_mmu.c:68-86), whose address field holds `phys >> 12` from bit 12 for every
+/// aperture (`ADDRESS_VID` 39:12, uvm_hopper_mmu.c:46; `ADDRESS` 51:12, hwref gh100 dev_mmu.h:536). A 2 MiB-aligned
+/// address leaves bits 20:12 zero, so OR-ing the page index in equals `make_pte` of `phys + page * 4 KiB`. The V2
+/// counterpart is `mmu_v2::split_2m_pte`, whose address field starts at bit 8.
+#[inline]
+pub const fn split_2m_pte(pte_2m: u64, page: usize) -> u64 {
+    pte_2m | ((page as u64 & 0x1ff) << 12)
+}
+
 /// A PTE as NVIDIA's kernel side writes it (`kgmmuTranslatePtePcfFromSw_GH100`): access counters off, system memory
 /// coherent and uncached, video memory cached, read-only without atomics. `kind`: `NV_MMU_PTE_KIND_*` (4 bits here).
 #[inline]
@@ -299,6 +311,25 @@ pub const fn make_sked_reflected_pte() -> u64 {
 #[inline]
 pub const fn make_sparse_pte() -> u64 {
     PTE_PCF_SPARSE << 3
+}
+
+/// Sparse single-PDE entry (`IS_PTE=0 | APERTURE=INVALID(0) | PCF=SPARSE_ATS_*`).
+#[inline]
+pub const fn make_sparse_single_pde(ats_allowed: bool) -> u64 {
+    let pcf = if ats_allowed {
+        PDE_PCF_SPARSE_ATS_ALLOWED
+    } else {
+        PDE_PCF_SPARSE_ATS_NOT_ALLOWED
+    };
+    pcf << 3
+}
+
+/// Returns `true` when `entry` is a sparse MMU v3 PDE (`IS_PTE=0, APERTURE=INVALID, PCF=SPARSE_*`).
+#[inline]
+pub const fn is_sparse_single_pde(entry: u64) -> bool {
+    let pcf = (entry >> 3) & 0x7;
+    (entry & 0x7) == 0
+        && (pcf == PDE_PCF_SPARSE_ATS_ALLOWED || pcf == PDE_PCF_SPARSE_ATS_NOT_ALLOWED)
 }
 
 /// Exact `unmapped_pte_hopper` (`uvm_hopper_mmu.c:239-251`):

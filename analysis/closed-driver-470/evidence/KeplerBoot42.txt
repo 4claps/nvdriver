@@ -1,0 +1,144 @@
+ === compares against 0x1xx-style architecture constants ===
+   nvidia_isr  @001018d0
+       CMP qword ptr [RAX + 0x10],0x1869f
+       CMP qword ptr [RAX + 0x8],0x1863c
+       CMP RSI,0x186a0
+   nvidia_soc_isr  @00101b70
+       MOV R15D,dword ptr [R13 + 0x1fc]
+       MOV dword ptr [R13 + 0x1f8],R14D
+       MOV dword ptr [R13 + 0x1f8],0xffffffff
+       MOV EAX,dword ptr [R13 + 0x1fc]
+   nv_power_management  @001023c0
+       MOV RSI,0x101750
+   nv_free_file_private  @00102950
+       MOV RDI,qword ptr [RBX + 0x160]
+   nv_request_soc_irq  @00102b40
+       CMP dword ptr [RDI + 0x1fc],0x5
+       MOV RDX,0x1020b0
+       MOV RSI,0x101b70
+       MOV ESI,dword ptr [RBX + 0x1fc]
+       MOV dword ptr [RDX + 0x198],R14D
+       MOV dword ptr [RDX + 0x19c],R12D
+       MOV dword ptr [RBX + 0x1fc],EAX
+       MOV dword ptr [RDX + 0x1a4],R13D
+   nv_open_device  @00102d00
+       MOV EDI,dword ptr [R13 + 0x184]
+       MOV EDI,dword ptr [R13 + 0x184]
+       MOV RSI,0x101750
+       MOV EAX,dword ptr [R13 + 0x184]
+       MOV EDI,dword ptr [R13 + 0x184]
+       MOV RDX,0x1020b0
+       MOV RSI,0x1018d0
+       MOV EDI,dword ptr [R13 + 0x184]
+   nvidia_open  @00103690
+       MOV RDI,qword ptr [RBX + 0x160]
+       MOV RDI,qword ptr [RBX + 0x160]
+       MOV qword ptr [RBX + 0x1a0],R14
+   nv_get_current_irq_type  @00103c80
+       MOV R14D,dword ptr [RDI + 0x1fc]
+       MOV EAX,dword ptr [R13 + 0x1f8]
+       CMP dword ptr [RBX + 0x198],EAX
+       MOV EAX,dword ptr [RBX + 0x19c]
+   nv_get_current_irq_priv_data  @00103d40
+       CMP dword ptr [RDI + 0x1f8],-0x1
+       MOV EDX,dword ptr [RDI + 0x1fc]
+       CMP R12D,dword ptr [R14 + 0x1fc]
+       MOV ECX,dword ptr [R14 + 0x1f8]
+       CMP dword ptr [RBX + 0x198],ECX
+       MOV R15D,dword ptr [RBX + 0x19c]
+       MOV EDX,dword ptr [RBX + 0x1a4]
+       CMP R12D,dword ptr [R14 + 0x1fc]
+   nv_get_num_dpaux_instances  @00103ed0
+       MOV EAX,dword ptr [RDI + 0x180]
+   nv_shutdown_adapter  @00103f50
+       MOV EDI,dword ptr [R13 + 0x184]
+   nvidia_close_callback  @00104300
+       MOV RDI,qword ptr [RBX + 0x160]
+   nv_alloc_kernel_mapping  @00104f20
+       CMP R8,0x1000
+   nv_lock_init_locks  @00105530
+       MOV RCX,0x100000000
+   nv_start_rc_timer  @00105ae0
+       MOV qword ptr [R12 + 0x28],0x101d40
+       MOV RSI,0x101570
+   nv_start_snapshot_timer  @00105c10
+       MOV RSI,0x101570
+       MOV qword ptr [0x02106d28],0x101cc0
+   nvidia_ioctl  @00106660
+       MOV RAX,-0x1c71c71c71c71c71
+       MOV ESI,dword ptr [RAX + 0x184]
+       MOV RSI,qword ptr [RAX + 0x118]
+       MOV RSI,qword ptr [RAX + 0x118]
+       MOV RSI,qword ptr [RAX + 0x148]
+       MOV RSI,qword ptr [RAX + 0x148]
+       CMP qword ptr [R14 + 0x148],0x0
+       MOV qword ptr [R14 + 0x140],RAX
+       MOV qword ptr [R14 + 0x148],RAX
+       CMP R15,qword ptr [R14 + 0x148]
+       MOV RAX,qword ptr [R14 + 0x140]
+       MOV RDI,qword ptr [R14 + 0x140]
+       MOV RDI,qword ptr [R14 + 0x140]
+       MOV RAX,qword ptr [R15 + 0x118]
+       MOV EAX,dword ptr [RAX + 0x100]
+       MOV qword ptr [R14 + 0x148],0x0
+   nvidia_close  @00106e80
+       MOV RSI,0x104500
+       CMP qword ptr [RBX + 0x148],0x0
+       MOV RDI,qword ptr [RBX + 0x160]
+       MOV RAX,qword ptr [RBX + 0x140]
+       CMP R13,qword ptr [RBX + 0x148]
+       MOV RAX,qword ptr [RBX + 0x140]
+       MOV qword ptr [RBX + 0x148],0x0
+   nv_indicate_idle  @00107410
+       MOV EAX,dword ptr [RDX + 0x1b0]
+       CMPXCHG.LOCK dword ptr [RDX + 0x1b0],ECX
+   nv_control_soc_irqs  @00107690
+       MOV EAX,dword ptr [RDI + 0x1fc]
+       MOV EDI,dword ptr [R12 + RBX*0x1 + 0x198]
+       CMP R13D,dword ptr [RBX + 0x1fc]
+       MOV byte ptr [R12 + 0x1a0],0x0
+       MOV dword ptr [RBX + 0x1f8],0xffffffff
+       MOV EDI,dword ptr [R12 + 0x198]
+       CMP R13D,dword ptr [RBX + 0x1fc]
+   (total shown: 20)
+ === architecture/implementation constants used in comparisons ===
+   CMP AX,0x1000                                                            x4
+   CMP AX,0x1005                                                            x1
+   CMP AX,0x1028                                                            x4
+   CMP AX,0x103c                                                            x5
+   CMP AX,0x106f                                                            x1
+   CMP AX,0x10b5                                                            x8
+   CMP AX,0x10de                                                            x20
+   CMP AX,0x1179                                                            x1
+   CMP AX,0x11f8                                                            x4
+   CMP CX,0x100                                                             x1
+   CMP CX,0x10b5                                                            x1
+   CMP CX,0x10de                                                            x1
+   CMP CX,0x11f8                                                            x1
+   CMP DL,byte ptr [RBX + 0x10e4]                                           x1
+   CMP DL,byte ptr [RBX + RAX*0x8 + 0x10dc]                                 x1
+   CMP DX,0x100                                                             x2
+   CMP DX,0x1000                                                            x1
+   CMP DX,0x103                                                             x2
+   CMP DX,0x1043                                                            x1
+   CMP DX,0x10b5                                                            x2
+   CMP DX,0x10de                                                            x5
+   CMP DX,0x11f8                                                            x1
+   CMP EAX,0x100                                                            x23
+   CMP EAX,0x1000                                                           x33
+   CMP EAX,0x10000                                                          x12
+   CMP EAX,0x1000000                                                        x1
+   CMP EAX,0x10000000                                                       x3
+   CMP EAX,0x10001                                                          x3
+   CMP EAX,0x100010                                                         x2
+   CMP EAX,0x10001000                                                       x1
+   CMP EAX,0x10005                                                          x68
+   CMP EAX,0x10006                                                          x16
+   CMP EAX,0x10007                                                          x3
+   CMP EAX,0x10008000                                                       x2
+   CMP EAX,0x1001                                                           x1
+   CMP EAX,0x1005                                                           x1
+   CMP EAX,0x101                                                            x4
+   CMP EAX,0x1010                                                           x2
+   CMP EAX,0x10100                                                          x1
+   CMP EAX,0x102                                                            x2

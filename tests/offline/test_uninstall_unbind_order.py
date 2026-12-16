@@ -75,7 +75,7 @@ sudo() {
                     [ "$node" != "$FUSER_MATCH_NODE" ] || return 0
                 done
                 return 1
-            elif [ "$FUSER_LATE" = 1 ]; then grep -q '^unbind:' /work/events
+            elif [ "$FUSER_LATE" = 1 ]; then grep -qE '^(plat-)?unbind:' /work/events
             else [ "$FUSER_BUSY" = 1 ]; fi ;;
         tee)
             local bdf; read -r bdf
@@ -85,6 +85,12 @@ sudo() {
                     [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
                 /sys/bus/pci/drivers/nvidia_rs/bind)
                     printf 'bind:%s\n' "$bdf" >> /work/events
+                    [ "$FAIL_BIND" != 1 ] ;;
+                /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind)
+                    printf 'plat-unbind:%s\n' "$bdf" >> /work/events
+                    [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
+                /sys/bus/platform/drivers/nvidia_rs_gv11b/bind)
+                    printf 'plat-bind:%s\n' "$bdf" >> /work/events
                     [ "$FAIL_BIND" != 1 ] ;;
                 *) printf 'unexpected:%s\n' "$*" >> /work/events; return 98 ;;
             esac ;;
@@ -124,6 +130,7 @@ INSTALL_DIRS = [d for d in ('/usr/lib/modules', '/usr/local/sbin', '/usr/lib/fir
 @unittest.skipUnless(sandbox_works(), 'requires bubblewrap and unprivileged user namespaces')
 class UninstallUnbindOrder(unittest.TestCase):
     def exercise(self, modules=MODULES, devices=('0000:01:00.0', '0000:02:00.0'),
+                 plat_devices=(),
                  unload='1', fail_unbind='0', fail_rmmod='', dangling=False,
                  fuser_busy='0', fail_bind='0', fuser_missing='0', fuser_late='0',
                  stop_persistenced=None, fail_initial_lsmod='0', compat_chardev=None,
@@ -156,6 +163,18 @@ class UninstallUnbindOrder(unittest.TestCase):
             (driver / 'unbind').touch()
             if dangling:
                 (driver / '0000:03:00.0').symlink_to('/missing-device')
+            if plat_devices:
+                plat_driver = work / 'sys/bus/platform/drivers/nvidia_rs_gv11b'
+                plat_driver.mkdir(parents=True)
+                (plat_driver / 'unbind').touch()
+                (plat_driver / 'bind').touch()
+                mod_target = work / 'sys/module/nvidia_rs'
+                mod_target.mkdir(parents=True, exist_ok=True)
+                (plat_driver / 'module').symlink_to('/work/sys/module/nvidia_rs')
+                for pdev in plat_devices:
+                    plat_dev = work / 'sys/devices/platform' / pdev
+                    plat_dev.mkdir(parents=True, exist_ok=True)
+                    (plat_driver / pdev).symlink_to(f'/work/sys/devices/platform/{pdev}')
             (work / 'modules').write_text(''.join(f'{m} 4096 2\n' for m in modules))
             (work / 'hooks.sh').write_text(HOOKS)
             (work / 'events').touch()
@@ -250,7 +269,7 @@ class UninstallUnbindOrder(unittest.TestCase):
             alias_unmounts = [e for e in events if e.startswith('alias-umount:')]
             self.assertEqual(alias_unmounts,
                              ['alias-umount:/dev/nvidia0'] if alias_case in ('owned', 'owned-busy', 'owned-stack', 'owned-inspect-error-after') else [], events)
-            operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'rmmod:'))]
+            operations = [e for e in events if e.startswith(('unbind:', 'bind:', 'plat-unbind:', 'plat-bind:', 'rmmod:'))]
             if expected_rc:
                 self.assertEqual(operations, [], events)
                 self.assertNotIn('== remove modules ==', proc.stdout)
@@ -461,6 +480,19 @@ class UninstallUnbindOrder(unittest.TestCase):
     def test_dangling_device_entry_is_not_unbound(self):
         ops, _ = self.exercise(modules=[CORE], devices=('0000:01:00.0',), dangling=True)
         self.assertEqual(ops, ['unbind:0000:01:00.0', 'rmmod:nvidia_rs'])
+
+    def test_platform_gpu_is_unbound_before_rmmod_and_rebound_on_failure(self):
+        ops, _ = self.exercise(modules=[CORE], devices=(), plat_devices=('17000000.gpu',))
+        self.assertEqual(ops, ['plat-unbind:17000000.gpu', 'rmmod:nvidia_rs'])
+
+        ops, stderr = self.exercise(
+            modules=[CORE], devices=(), plat_devices=('17000000.gpu',),
+            fail_rmmod=CORE, fail_bind='1')
+        self.assertEqual(ops, ['plat-unbind:17000000.gpu', 'rmmod:nvidia_rs',
+                               'plat-bind:17000000.gpu'])
+        self.assertIn(
+            'echo 17000000.gpu | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/bind',
+            stderr)
 
 if __name__ == '__main__':
     unittest.main()

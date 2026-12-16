@@ -25,8 +25,8 @@ Evidence tags as in each report. "Gap" = needs an implementation or a behavioura
 No function was decompiled from `nv-kernel.o_binary` beyond confirming the `kgrobjConstruct` call order; the physical-RM handlers for the graphics controls (e.g. `GR_GET_ZCULL_INFO` 0x20801206, `GR_CTXSW_ZCULL_BIND`, ZBC 0x9096xxxx on AD106) were not read. That is the next REA batch.
 
 ## Added 2026-12-09
-- G-classlist: NV0080 GET_CLASSLIST_V2 (0x800292) on AD106M is forwarded to GSP-RM and returns 112 classes; stock 580 (CPU-RM class DB) returns 121 [O, eglinfo seq 49/75/94]. Stock-only: 0xf 0xe0 0xf1 0xf3 0xf8 0xf9 0xfb 0xfe 0x503c 0x90cf 0x90e8 0xa081 0xa084; rs-only: 0x90ec 0xc310 0xc58b 0xcbcc. Same class of divergence as patch_fb_caps_gsp in gsp_route.rs. Not proven to affect userspace (Vulkan/GL work); candidate fix: answer 0x800292 from the 580 CPU-RM class table via class_list_v2 (needs REA of the Ada class DB).
+- G-classlist: NV0080 GET_CLASSLIST_V2 (0x800292) on AD106M was forwarded to GSP-RM and returned 112 classes when measured; stock 580 (CPU-RM class DB) returns 121 [O, eglinfo seq 49/75/94]. Stock-only: 0xf 0xe0 0xf1 0xf3 0xf8 0xf9 0xfb 0xfe 0x503c 0x90cf 0x90e8 0xa081 0xa084; rs-only: 0x90ec 0xc310 0xc58b 0xcbcc. Same class of divergence as patch_fb_caps_gsp in gsp_route.rs. Not proven to affect userspace (Vulkan/GL work); candidate fix: answer 0x800292 from the 580 CPU-RM class table via class_list_v2 (needs REA of the Ada class DB).
 - G-modeset-node: see R10 (stale /dev/nvidia-modeset 195:254; /sys/module/nvidia_modeset absent).
 - G-classlist status: tried the existing AD10x class DBs (profiles 615/620/621, `class_list_gmc.rs`); no 580 AD10x DB exists in the tree, and the three DBs are identical (101 classes). Fix needs REA of 580 `gpuBuildClassDB` for AD106 (nv-kernel.o_binary), then a 580 profile DB and routing 0x800292 through `class_list_gmc` instead of GSP.
 
-- G-classlist update: decompiled, see R11 (tables located, stock answer reproduced exactly; implementation pending).
+- G-classlist update: decompiled, see R11 (tables located, stock answer reproduced exactly; implemented for the AD106 GeForce).

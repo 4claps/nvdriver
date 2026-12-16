@@ -142,7 +142,13 @@ impl FaultPacket {
             | ArchFamily::Blackwell2
             | ArchFamily::Rubin => 384,
             ArchFamily::Volta | ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => 64,
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => return None,
+            // Kepler, Maxwell and Pascal have no graphics subcontexts.
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Pascal => {
+                return None;
+            }
         };
         if engine_id >= base && (engine_id - base) < 64 {
             Some((engine_id - base) as u8)

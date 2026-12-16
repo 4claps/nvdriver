@@ -101,14 +101,16 @@ USER_LIBS="libcuda libnvidia-ml libnvidia-ptxjitcompiler libnvidia-nvvm libnvidi
 BLACKLIST_REQUIRED="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau"
 CONFLICTING_MODULES="nvidia nvidia_drm nvidia_modeset nvidia_uvm nouveau nvidia_rs"
 TAINT_STOP_MASK=$(( 16 | 128 | 16384 ))   # M (machine check), D (oops/die), L (soft lockup)
-INSMOD_ARGS="runtime_engines=1 enable_resizable_bar=0 ga10x_gsp=1 gsp_abi=580"
+# shellcheck source=tools/desktop_release.sh
+. "$REPO/tools/desktop_release.sh"   # nv_rs_release_args: the release's parameters, shared with the desktop
+INSMOD_ARGS="runtime_engines=1 enable_resizable_bar=0 ga10x_gsp=1"
 GSP_RM=${GSP_RM:-580}
 case "$GSP_RM" in 615.71.09) GSP_RM=615 ;; 580.178.04) GSP_RM=580 ;; esac  # the exact release names the same mode
 case "$GSP_RM" in
-    580) INSMOD_ARGS="$INSMOD_ARGS driver_version=$NV_VER" ;;
+    580) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 580 "$NV_VER")" ;;
     # the exact release, not the major: the firmware and userspace checks are for 615.71.09, and `615` would pick
     # the newest compiled-in 615 profile
-    615) INSMOD_ARGS="$INSMOD_ARGS ga10x_gsp_rm=615.71.09 driver_version=615.71.09" ;;
+    615) INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args 615 "$NV_RS_RELEASE_615")" ;;
     *) echo "ABORT: GSP_RM must be 580 (580.178.04) or 615 (615.71.09)" >&2; exit 1 ;;
 esac
 # EXTRA_INSMOD: further module parameters for a diagnostic run, e.g. EXTRA_INSMOD="gsp_route_trace=1". The ones

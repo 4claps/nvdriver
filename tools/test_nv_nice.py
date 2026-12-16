@@ -160,6 +160,21 @@ class TestNvNice(unittest.TestCase):
                     nv_nice.run(["--policy", "auto=0", *invalid, "--sync"], write_fn=write)
                 write.assert_not_called()
 
+    def test_invalid_target_does_not_apply_policy(self) -> None:
+        for invalid in (["-p", "0", "1"], ["-g", ",", "2"], ["-p", "7"],
+                        ["-p", "7", "20"], ["-p", "7", "1", "extra"],
+                        ["--auto", "command"], ["-n", "20", "command"]):
+            with self.subTest(invalid=invalid):
+                write = mock.Mock()
+                with self.assertRaises(ValueError):
+                    nv_nice.run(["--policy", "auto=0", "--sync", *invalid], write_fn=write)
+                write.assert_not_called()
+
+    def test_policy_precedes_valid_pid_update(self) -> None:
+        write = mock.Mock()
+        nv_nice.run(["--policy", "auto=0", "--sync", "--gpu-only", "-p", "7", "4"], write_fn=write)
+        self.assertEqual([call.args[1] for call in write.call_args_list], ["auto 0", "sync", "pid 7 4"])
+
     def test_policy_and_desktop_comm(self) -> None:
         writes = []
         rc = nv_nice.run(

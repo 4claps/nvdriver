@@ -22,6 +22,47 @@ a marketing name or assume that equal class IDs mean equal behavior.
   ownership and lifecycle dependencies. Record the applicable upstream source,
   original evidence and unresolved behavior. Keep unaffected implementations.
 
+### Compare reference candidates before choosing a baseline chip
+
+For an unfamiliar discrete chip, retain an extracted review-only database
+inside the checkout's ignored target directory. Use exact original-source
+identities; do not infer them from product names. Example (source tree and
+baseline commit must be supplied by the reviewer):
+
+```sh
+mkdir -p target/reference-selection
+python3 tools/gmc_class_db.py --root /path/to/open-gpu-source \
+  --review-only --chip GA102 --chip GB202 --chip GB203 --chip GB205 \
+  > target/reference-selection/class-db.json
+python3 tools/generation_integration.py rank \
+  --base EXACT_BASELINE_COMMIT --target 1b:3 \
+  --database target/reference-selection/class-db.json
+```
+
+The report compares the target with every other extracted identity present
+in the pinned baseline discrete-chip inventory. It orders references by
+the number of added plus removed class rows (multiset difference, retaining
+duplicates), then exact ordered equality, then BOOT42 identity for stable
+ties. It records baseline and database digests, source release, shared row
+counts, missing inventory coverage, and unknown engine kinds. Baseline
+inventory membership is **not** runtime admission. Missing class coverage
+is not evidence of absent hardware.
+
+Inspect the shortlist and actual firmware, register layouts, engine semantics,
+resource ownership and lifecycle evidence before choosing a reference.
+Use the existing `init`, `observe` and `check` workflow with the explicitly
+chosen reference. Ranking never fills reuse decisions, selects providers,
+renders contracts, changes allowlists or permits GPU operations.
+
+In an offline trial using original source 620.73.04 (source commit
+a4b95f6a2db0bba10ccaccef79190a3c18dcf14a), the GB203 target shared 165 of
+169 rows with GB205 (4 additions, 0 removals) and 169 with GB202
+(0 additions, 5 removals). Among the extracted reference subset, GA102 and
+GA104 tied for lowest multiset difference against GR100 (102 shared,
+67 added, 26 removed). Both targets retained unknown ENG_SEC2 metadata.
+These are observed class-list differences, not compatibility findings,
+measured real-generation engineering savings or qualification.
+
 ## 2. Describe only verified interfaces
 
 Use a `ComponentId` with a specific kind and instance, an exact

@@ -32,16 +32,20 @@ class DesktopUninstallTests(unittest.TestCase):
                     "uname() { echo test-kernel; }\nsystemctl() { :; }\ndepmod() { :; }\n"
                     "udevadm() { :; }\nupdate-grub() { :; }\n"
                 )
-                shutil.copyfile(ROOT / "tools/uninstall_desktop_boot.sh", work / "uninstall.sh")
+                (work / "tools").mkdir()
+                for script in ("uninstall_desktop_boot.sh", "desktop_release.sh"):
+                    shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
                 proc = subprocess.run(
                     ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent",
                      "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                      "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                      "--dev", "/dev", "--tmpfs", "/etc", "--tmpfs", "/usr/local",
+                     # systemd (tools/desktop_release.sh, nv_rs_init_system); /run also holds the lock
+                     "--dir", "/run/systemd/system",
                      "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
                      "--ro-bind", str(work / "grub.cfg"), "/boot/grub/grub.cfg", "--clearenv",
                      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
-                     "/bin/bash", "/work/uninstall.sh"], capture_output=True, text=True, timeout=5,
+                     "/bin/bash", "/work/tools/uninstall_desktop_boot.sh"], capture_output=True, text=True, timeout=5,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertFalse(any(module.exists() for module in owned))
@@ -50,6 +54,42 @@ class DesktopUninstallTests(unittest.TestCase):
                     self.assertEqual(other.read_bytes(), b"separately built bridge")
                 else:
                     self.assertFalse(modules.exists())
+
+
+    def test_a_failed_menu_regeneration_keeps_the_hook(self):
+        # The published entries still blacklist the stock modules: their hook must stay until they are gone.
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "modules/test-kernel/updates/nvidia-rs").mkdir(parents=True)
+            (work / "modules/test-kernel/updates/nvidia-rs/nvidia_rs.ko").touch()
+            (work / "etc/grub.d").mkdir(parents=True)
+            (work / "etc/grub.d/42_nvidia_rs").write_text("#!/bin/sh\n")
+            (work / "sbin").mkdir()
+            (work / "sbin/nvidia-rs-boot.sh").write_text("#!/bin/sh\n")
+            (work / "grub.cfg").write_text("menuentry Ubuntu {}\nmenuentry 'nvidia_rs' { linux /v nv_rs_desktop=stage1 }\n")
+            (work / "hooks.sh").write_text(
+                "uname() { echo test-kernel; }\nsystemctl() { :; }\ndepmod() { :; }\n"
+                "udevadm() { :; }\nupdate-grub() { return 1; }\n"
+            )
+            (work / "tools").mkdir()
+            for script in ("uninstall_desktop_boot.sh", "desktop_release.sh"):
+                shutil.copyfile(ROOT / "tools" / script, work / "tools" / script)
+            proc = subprocess.run(
+                ["bwrap", "--unshare-all", "--uid", "0", "--gid", "0", "--die-with-parent",
+                 "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+                 "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                 "--dev", "/dev", "--bind", str(work / "etc"), "/etc",
+                 "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 "--dir", "/run/systemd/system",
+                 "--bind", tmp, "/work", "--bind", str(work / "modules"), "/usr/lib/modules",
+                 "--ro-bind", str(work / "grub.cfg"), "/boot/grub/grub.cfg", "--clearenv",
+                 "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "BASH_ENV", "/work/hooks.sh",
+                 "/bin/bash", "/work/tools/uninstall_desktop_boot.sh"], capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("regenerating the GRUB menu failed", proc.stderr)
+            self.assertTrue((work / "sbin/nvidia-rs-boot.sh").is_file())
+            self.assertTrue((work / "modules/test-kernel/updates/nvidia-rs/nvidia_rs.ko").is_file())
 
 
 if __name__ == "__main__":

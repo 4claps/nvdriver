@@ -40,6 +40,7 @@ from typing import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_modversions import read_extended_modversions, read_section_bytes  # noqa: E402
+import stock_abi  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION_MK = ROOT / "version.mk"
@@ -411,6 +412,13 @@ def main() -> int:
         help="stock nvidia.ko that provides the RM ops (default: modinfo -n nvidia)",
     )
     parser.add_argument(
+        "--target-stock-abi",
+        help=(
+            "stock release to conform to: 580, 620 or a full release such as 620.73.04 "
+            f"(default: ${stock_abi.ENV}); makes the exact gate mandatory"
+        ),
+    )
+    parser.add_argument(
         "--report",
         help="report path (default: reports/modeset-symbol-conformance.json)",
     )
@@ -435,6 +443,7 @@ def main() -> int:
     args = parser.parse_args()
 
     report_out = Path(args.report) if args.report else REPORT_OUT
+    target = stock_abi.target_abi(args.target_stock_abi)
 
     for p in (RUST_OBJ, NVIDIA_RS_KO, NVIDIA_RS_SYMVERS, BRIDGE_KO, BRIDGE_SYMVERS):
         if not p.exists():
@@ -453,8 +462,10 @@ def main() -> int:
             return 2
     reference_version = read_reference_driver_version()
     stock_nvidia_version = run(modinfo_bin, "-F", "version", str(stock_nv_ko)).strip()
+    stock_abi.require_stock_release(target, stock_nvidia_version)
     strict_conformance = (
-        os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
+        target is not None
+        or os.environ.get("NV_RS_STRICT_CONFORMANCE") == "1"
         or bool(args.stock_modeset_ko or args.stock_drm_ko or args.stock_nvidia_ko or args.stock_symvers)
         or any(os.environ.get(key) for key in (
             "NV_RS_STOCK_MODESET_KO", "NV_RS_STOCK_DRM_KO", "NV_RS_STOCK_NVIDIA_KO",

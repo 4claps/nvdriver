@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -83,7 +84,7 @@ static uint32_t expected_digest(uint32_t count, uint32_t seed) {
     return h;
 }
 
-static const char PTX_KERNELS[] =
+static char PTX_KERNELS[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -224,6 +225,7 @@ static int run_phase3_child(void) {
         fprintf(stderr, "child cuDeviceGet failed: %d\n", rc);
         return 11;
     }
+    ptx_retarget_for_device(PTX_KERNELS, dev);
     CUcontext ctx = NULL;
     rc = api.cuCtxCreate(&ctx, 0, dev);
     if (rc != CUDA_SUCCESS) {
@@ -268,6 +270,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cuDeviceGet failed: %d\n", rc);
         return 1;
     }
+    ptx_retarget_for_device(PTX_KERNELS, dev);
 
     /* Phase 1: Healthy Baseline on Context 1 */
     CUcontext ctx1 = NULL;

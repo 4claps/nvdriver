@@ -63,52 +63,7 @@ impl<T> RegisterIo for SplitWait<'_, T> {
         self.operation.write32(offset, value)
     }
 }
-impl<T: timeout::Io> timeout::Io for SplitWait<'_, T> {
-    fn monotonic_ns(&mut self) -> Result<u64, NvStatus> {
-        self.timing.monotonic_ns()
-    }
-    fn tick_resolution_ns(&mut self) -> Result<u64, NvStatus> {
-        self.timing.tick_resolution_ns()
-    }
-    fn gpu_state(&mut self, gpu: timeout::GpuId) -> Result<timeout::GpuState, NvStatus> {
-        self.timing.gpu_state(gpu)
-    }
-    fn timer_candidates(
-        &mut self,
-        gpu: timeout::GpuId,
-    ) -> Result<timeout::TimerCandidates, NvStatus> {
-        self.timing.timer_candidates(gpu)
-    }
-    fn gpu_time_ns(&mut self, gpu: timeout::GpuId) -> Result<u64, NvStatus> {
-        self.timing.gpu_time_ns(gpu)
-    }
-    fn gpu_delay_ns(&mut self, gpu: timeout::GpuId, duration: u64) -> Result<(), NvStatus> {
-        self.timing.gpu_delay_ns(gpu, duration)
-    }
-    fn os_delay_us(&mut self, duration: u32) -> Result<(), NvStatus> {
-        self.timing.os_delay_us(duration)
-    }
-    fn yield_cpu(
-        &mut self,
-        gpu: Option<timeout::GpuId>,
-        bypass_journal: bool,
-    ) -> Result<(), NvStatus> {
-        self.timing.yield_cpu(gpu, bypass_journal)
-    }
-    fn thread_timeout(&mut self, gpu: Option<timeout::GpuId>) -> Result<NvStatus, NvStatus> {
-        self.timing.thread_timeout(gpu)
-    }
-    fn journal_timeout(
-        &mut self,
-        gpu: Option<timeout::GpuId>,
-        source_line: u32,
-    ) -> Result<(), NvStatus> {
-        self.timing.journal_timeout(gpu, source_line)
-    }
-    fn log_gpu_deadline(&mut self, current: u64, deadline: u64) -> Result<(), NvStatus> {
-        self.timing.log_gpu_deadline(current, deadline)
-    }
-}
+nv_rs_core::forward_timeout_io!(impl<T: timeout::Io> SplitWait<'_, T>, timing);
 impl<T: timeout::Io> WaitContext for SplitWait<'_, T> {
     fn bind_status(&mut self) -> Result<u32, Error> {
         self.operation.read(0x1710).map_err(Error::Gpu)

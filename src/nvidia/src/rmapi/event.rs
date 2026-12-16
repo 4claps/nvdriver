@@ -91,6 +91,7 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub os: Slab<OsEvent, 0, A>,
     pub events: Slab<Event, 0, A>,
     serial: u64,
+    pub generation: u64,
 }
 
 impl<A: RmAlloc> Default for Table<A> {
@@ -179,6 +180,7 @@ impl<A: RmAlloc> Table<A> {
             os: Slab::new(),
             events: Slab::new(),
             serial: 0,
+            generation: 0,
         }
     }
 
@@ -227,6 +229,7 @@ impl<A: RmAlloc> Table<A> {
             }
             if let Some(slot) = self.os.ensure_slot() {
                 self.serial = serial;
+                self.generation = self.generation.wrapping_add(1);
                 *slot = Some(OsEvent {
                     client,
                     fd,
@@ -263,6 +266,7 @@ impl<A: RmAlloc> Table<A> {
         let result = match idx {
             Some(i) => {
                 let _ = self.os.clear_slot(i);
+                self.generation = self.generation.wrapping_add(1);
                 status::OK
             }
             None => status::INVALID_EVENT,
@@ -281,6 +285,9 @@ impl<A: RmAlloc> Table<A> {
                 purged += 1;
             }
         }
+        if purged != 0 {
+            self.generation = self.generation.wrapping_add(1);
+        }
         purged
     }
 
@@ -294,6 +301,9 @@ impl<A: RmAlloc> Table<A> {
                 let _ = self.os.clear_slot(idx);
                 purged += 1;
             }
+        }
+        if purged != 0 {
+            self.generation = self.generation.wrapping_add(1);
         }
         purged
     }
@@ -386,6 +396,7 @@ impl<A: RmAlloc> Table<A> {
             nonstall,
             gpu_id,
         });
+        self.generation = self.generation.wrapping_add(1);
         status::OK
     }
 
@@ -399,8 +410,34 @@ impl<A: RmAlloc> Table<A> {
                     event.client == client && (event.handle == handle || event.source == handle)
                 })
             })?;
-        Some((idx, self.events.clear_slot(idx)?))
+        let removed = self.events.clear_slot(idx)?;
+        self.generation = self.generation.wrapping_add(1);
+        Some((idx, removed))
     }
+}
+
+/// Returns whether an RMAPI escape (and, for `RM_CONTROL` / `RM_VID_HEAP_CONTROL`, its command
+/// or function word at `top[8..12]`, such as `NVOS32` free functions `3`/`20`, plus
+/// `RM_ALLOC_OBJECT`, `RM_ALLOC`, `RM_FREE`, and OS event escapes) can mutate non-stall event
+/// registrations, non-stall action masks, or async SEMSURF/MemMapper waiters tracked in the C
+/// hardirq fast-post snapshot.
+pub fn fast_nonstall_may_mutate(escape: u32, top: &[u8]) -> bool {
+    matches!(
+        escape,
+        crate::rmapi::escape::RM_ALLOC_OBJECT
+            | crate::rmapi::escape::RM_FREE
+            | crate::rmapi::escape::RM_ALLOC
+            | ESC_ALLOC_OS_EVENT
+            | ESC_FREE_OS_EVENT
+    ) || matches!(
+        crate::le::get::u32(top, 8),
+        Some(word8)
+            if (escape == crate::rmapi::escape::RM_CONTROL
+                && (matches!(word8, 0x2080_0301 | 0x00da_0001..=0x00da_0006)
+                    || (word8 >> 16) == 0x00fe))
+                || (escape == crate::rmapi::escape::RM_VID_HEAP_CONTROL
+                    && matches!(word8, 3 | 20))
+    )
 }
 
 #[cfg(test)]
@@ -457,5 +494,42 @@ mod tests {
         assert_eq!(release(0), Some((0, 0xe0)));
         assert_eq!(release(1), None);
         assert_eq!(table.events.count(), 1);
+    }
+
+    #[test]
+    fn fast_nonstall_may_mutate_matches_event_action_and_async_escapes() {
+        assert!(fast_nonstall_may_mutate(0x28, &[]));
+        assert!(fast_nonstall_may_mutate(0x29, &[]));
+        assert!(fast_nonstall_may_mutate(0x2b, &[]));
+        assert!(fast_nonstall_may_mutate(ESC_ALLOC_OS_EVENT, &[]));
+        assert!(fast_nonstall_may_mutate(ESC_FREE_OS_EVENT, &[]));
+
+        let ctrl_top = |cmd: u32| {
+            let mut top = [0u8; 32];
+            top[8..12].copy_from_slice(&cmd.to_le_bytes());
+            top
+        };
+        assert!(!fast_nonstall_may_mutate(0x2a, &[0u8; 11]));
+        assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(0x2080_0301)));
+        for cmd in 0x00da_0001..=0x00da_0006 {
+            assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(cmd)), "{cmd:#x}");
+        }
+        assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00fe_0000)));
+        assert!(fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00fe_ffff)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x2080_0308)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00da_0000)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00da_0007)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00fd_0001)));
+        assert!(!fast_nonstall_may_mutate(0x2a, &ctrl_top(0x00ff_0001)));
+
+        assert!(!fast_nonstall_may_mutate(0x4a, &[0u8; 11]));
+        assert!(fast_nonstall_may_mutate(0x4a, &ctrl_top(3)));
+        assert!(fast_nonstall_may_mutate(0x4a, &ctrl_top(20)));
+        assert!(!fast_nonstall_may_mutate(0x4a, &ctrl_top(2)));
+        assert!(!fast_nonstall_may_mutate(0x4a, &ctrl_top(5)));
+
+        for esc in [0x27, 0x34, 0x35, 0x4a, 0x4e, 0x4f, 0x54, 0x57, 0x58, 0x59] {
+            assert!(!fast_nonstall_may_mutate(esc, &[0u8; 32]), "{esc:#x}");
+        }
     }
 }

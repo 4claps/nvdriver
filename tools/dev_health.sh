@@ -5,7 +5,9 @@
 #
 # pre  (default): safe to touch the GPU/module? No GPU node is opened.
 # post: the freshly loaded module answers (opens a node, so it runs under a timeout).
-# Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage.
+# Exit 0 = healthy, 1 = stop all GPU work and report to the user, 2 = usage,
+# 4 = post probe failed because /dev/nvidiactl or /dev/nvidia0 is missing (not a wedge;
+# create the nodes and rerun). 3 is skipped: tools/dev_reload.sh uses it for udev settling.
 set -u
 if [ "$#" -gt 1 ]; then
     echo "usage: $0 [pre|post]" >&2
@@ -59,7 +61,23 @@ if [ "$MODE" = post ] && [ "$BAD" -eq 0 ]; then
     # The sampled probe is the only step that opens a node; a timeout is a stop signal.
     SMI=$(mktemp) || exit 1
     trap 'rm -f "$SMI"' EXIT
-    if ! timeout -k 5 30 sudo -n nvidia-smi -L >"$SMI" 2>&1; then
+    timeout -k 5 30 sudo -n nvidia-smi -L >"$SMI" 2>&1
+    SMI_RC=$?
+    if [ "$SMI_RC" -ne 0 ]; then
+        MISSING=
+        for n in /dev/nvidiactl /dev/nvidia0; do
+            [ -c "$n" ] || MISSING="$MISSING $n"
+        done
+        # A quick failure with no node to open is a setup problem, not a wedge (124/137 = timed out).
+        if [ -n "$MISSING" ] && [ "$SMI_RC" -ne 124 ] && [ "$SMI_RC" -ne 137 ]; then
+            echo "FAIL: nvidia-smi -L failed because device nodes are missing:$MISSING"
+            echo "  This is not a GSP-RM wedge; rerunning 'sh tools/dev_health.sh post' is safe once the nodes exist."
+            echo "  Create them now: sudo bash tools/bind_dev_nodes.sh --bind"
+            echo "  Persistent setup: ./install.sh installs /etc/udev/rules.d/70-nvdriver.rules, the"
+            echo "  char-major-195 alias in /etc/modprobe.d/nvdriver.conf and nvdriver-devnodes.service."
+            cat "$SMI"
+            exit 4
+        fi
         fail "nvidia-smi -L failed or timed out (30 s); GSP-RM may be wedged. Do not retry:"
         cat "$SMI"
     else

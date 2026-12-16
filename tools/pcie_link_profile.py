@@ -10,6 +10,11 @@ from pathlib import Path
 import re
 import time
 
+if __package__:
+    from .gpu_binding import normalize_bdf
+else:
+    from gpu_binding import normalize_bdf
+
 BDF = re.compile(r"[0-9a-f]{4,8}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", re.I)
 ATTRS = ("current_link_speed", "current_link_width", "max_link_speed", "max_link_width")
 # Effective encoded bit rate, before TLP/DLLP overhead, for non-FLIT PCIe.
@@ -42,7 +47,10 @@ def pci_path(sysfs, bdf):
     if not BDF.fullmatch(bdf):
         raise ValueError("PCI address must be a full domain:bus:device.function")
     root = sysfs / "bus/pci/devices"
-    endpoint = (root / bdf.lower()).resolve(strict=True)
+    canonical = normalize_bdf(bdf)
+    endpoint = (root / canonical).resolve(strict=True)
+    if endpoint.name.lower() != canonical:
+        raise ValueError("PCI endpoint identity could not be resolved")
     # Only actual PCI ancestors, not arbitrary parent filesystem names.
     return [p for p in (endpoint, *endpoint.parents) if BDF.fullmatch(p.name)]
 
@@ -72,8 +80,6 @@ def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
     if count < 1 or not math.isfinite(interval) or interval <= 0:
         raise ValueError("samples and interval must be positive; interval must be finite")
     paths = pci_path(sysfs, bdf)
-    if not paths or paths[0].name.lower() != bdf.lower():
-        raise ValueError("PCI endpoint identity could not be resolved")
     # Ephemeral per-boot clock domain, not a persistent host identifier.
     boot_id = read_attr(boot_id_path)
     boot_hash = hashlib.sha256(boot_id.encode("ascii")).hexdigest() if boot_id else None
@@ -100,7 +106,7 @@ def profile(bdf, count, interval, sysfs=Path("/sys"), *, clock=time.monotonic,
                         "links": links})
     return {
         "schema": 2, "started_utc": started, "clock": "time.monotonic (same host only)",
-        "boot_id_sha256": boot_hash, "endpoint": bdf.lower(),
+        "boot_id_sha256": boot_hash, "endpoint": paths[0].name.lower(),
         "interval_s": interval, "samples": samples,
         "scope": "Read-only sysfs observations; link rates are encoded upper bounds, "
                  "not measured DMA bandwidth. Unknown, inaccessible, or unsupported "

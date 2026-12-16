@@ -4,6 +4,63 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
+
+- **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**
+  - Panic #4 (`7717404619948687363`, 12:31) and panic #5 (`7717418011656716291`, 13:25, **idle-only** `v100_p0_volt_uv=850000`, NO `fp16_gemm_load`!) both fired **~13 s after `vfio-pci reset done`** with Intel Xeon root port `0000:00:02.0` `aer_uncor_status: 0x00004000` (`PCI_ERR_UNC_COMP_TIME`, 65–210 ms, `UESvrt: CmpltTO+`) -> Dell BIOS firmware-first APEI GHES NMI -> host `Kernel panic - not syncing: GHES: Fatal hardware error`.
+  - Earlier panics in `/var/lib/systemd/pstore/` (`7717350421756379139` at 09:01 and `7717383162292076547` at 11:08) had the exact same root-port `0000:00:02.0` `aer_uncor_status: 0x00004000` signature; boot `-2` ended at 11:45 without an ERST pstore record.
+  - Adding live `fsync` streaming in `tools/vm/run_vfio_guest.py` captured the exact panic #5 guest serial log (`reports/vfio-guest-0000_08_00_0-rust.log`), ending right after `GV100 PMU power stage=4 a=0xc` (`t=5.185599`), proving the fatal hardware error happened **immediately on the first `VOLT_SET_VOLTAGE` RPC while the GPU was completely idle**.
+- **Exact root cause proven by GV100 PMU ucode disassembly (`gv100.fw` rec 66) `[A]`/`[D]`:**
+  1. **Primary bug (instant `0.300 V` core brownout inside `VOLT_SET_VOLTAGE`):**
+     - `voltRailBoardObjGrpSet` (`0x25cf7..0x25d58`) reads `r0 = Volt.railMetadata.voltRails.super.objSlots` **before** constructing rail 0 (`0x25d02`) and skips `voltRailsDynamicUpdate` (`0x24cb5`) on initial creation (`0x25d43: cmp.h r0, 0; je 0x25d53`).
+     - `VOLT_LOAD` (`0x241f5` -> `0x24d01`) loads boot voltage and sets `Volt.bLoaded = 1`, but **never calls `voltRailsDynamicUpdate`**. In stock 580, `VFE_LOAD` (`0x2391b` -> `0x236b1` -> `0x23830` -> `0x24aad`) calls `voltRailsDynamicUpdate` later. Because `voltRailsDynamicUpdate` never ran, **`[pRail + 0x3c]` (`pRail->voltMaxLimituV`) remained `0 uV`**.
+     - On the very first `VOLT_SET_VOLTAGE` RPC, `voltPolicySetVoltage_SINGLE_RAIL` (`0x254c6`) called `voltRailGetVoltageMax_3X` (`0x24aec` -> `0x24498`), read `[pRail + 0x3c] == 0 uV`, and clamped `targetVoltageuV = min(743_750, 0) = 0 uV` (`0x2550b..0x25512`)!
+     - `voltRailSetVoltage` (`0x2489e`) -> `voltDeviceRoundVoltage` (`0x22783`) then clamped `0 uV` up to `pDev->voltageMinuV` = **`300,000 uV` (`0.300 V`)** (from `write_volt_device_pwm_entry`), `voltDevicePwmDutyCycleCalc` (`0x24ff8`) computed **`duty = 0`**, and `pmgrPwmParamsSet` (`0x1a1ec`) wrote `duty = 0` (`0.300 V`) to `VID0_PWM_1` (`0x20344`) — instantaneously browning out the V100 core rail from `0.71875 V` to `0.300 V` -> GPU dropped off PCIe -> `0000:00:02.0` Completion Timeout -> GHES panic!
+  2. **Secondary issues fixed concurrently `[O]`/`[A]`:**
+     - Live stock `580.196.07` `0x2080b202` (`VOLT_RAILS_GET_STATUS`) & `0x2080b205` (`VOLT_DEVICES_GET_INFO`) on `0000:08:00.0` (VBIOS `88.00.13.00.02`) showed: idle `643.75 mV` (42 W), sustained 1530 MHz `fp16_gemm_load` = **`837.50 mV`** (245–249 W), `relLimit = 1,068.75 mV`, `ovLimit = 1,125 mV`, `vminLimit = 625 mV`, and `voltStepuV = 6,250` (`rawPeriod = 160`, `base = 300,000`, `scale = 1,000,000`). Earlier `pmu_volt.rs` hardcoded `voltStepuV = 5,000` and an overvolted V/F curve up to `1.015 V`, and `PowerCapGovernor` left the 300 W VBIOS default cap off until `-pl` was called.
+- **Verified fix & live VFIO hardware result (2026-12-09 21:57 UTC, `0000:08:00.0`, `reports/vfio-guest-0000_08_00_0-rust.log`):**
+  1. **Initialize `[pRail + 0x3c]` (`voltMaxLimituV`) via 2nd `CLASS_VOLT_RAIL` `SET`:** In `runtime_pmu_volt_load()`, issuing a second `CLASS_VOLT_RAIL` `SET` (`0x25cf7`) finds `r0 = objSlots == 1 != 0`, updates rail 0 in-place (`0x17ad2` + `0x17b85`), and executes `0x25d47: CALL 0x24cb5` (`voltRailsDynamicUpdate(bVfeEvaluate = 0)`), which sets `[pRail + 0x3c] = 0xffff_ffff` (`0x246e1` -> `0x2487e`, unsigned `NV_U32_MAX` under `0x2550b: cmpu.w; br.be`).
+  2. **Upload `THERM_DEVICE[0]` (GPU TSENSE, `0x22`) + `THERM_CHANNEL[0..16]` (`0x23`) before `VOLT_LOAD`:** Required because once `VOLT_SET_VOLTAGE` raises the rail while `v100_pmu_power=1` (`PWR_DEVICE_BA14HW` + `PWR_EQUATION_LEAKAGE`) is active, PMGR calls `voltRailGetLeakage` (`0x258bf`) -> `pwrEquationLeakageEvaluate` (`0x19b1a`), which halts at `PC = 0x19b82` if `Therm.thermChannels[thermChannelIdx]` (`[0x002398 + 0x3c]`) is absent.
+  3. **Hardware-enforced PMU voltage window `[650 mV, 1050 mV]`:** Set `VOLT_DEVICE_PWM` `voltageMinuV = MIN_SAFE_VOLT_UV` (`650,000 uV`, never `300,000 uV`) and `voltageMaxuV = MAX_SAFE_VOLT_UV` (`1,050,000 uV`, never `1,300,000 uV`) in `write_volt_device_pwm_entry()` while keeping `voltageBaseuV = 300,000`, `voltageOffsetScaleuV = 1,000,000`, `voltStepuV = 6,250`.
+  4. **Mandatory pre-SET `VOLT_RAIL` `GET_STATUS` (`bCopyOut = 1`) gate:** Queries `CLASS_VOLT_RAIL` `GET_STATUS` (`_nv060968rm` `0x9cafa3` / PMU `0x24d8c` -> `0x2499a`, super-surface `0x001e_6da0`, hdr `0x10`, entry `0x60`), logs `stage=9`, and aborts `VOLT_SET_VOLTAGE` if `maxLimituV < target_uv`.
+  5. **Idle-only VFIO result (`v100_pmu_power=1 v100_p0_volt_uv=850000 v100_p0_gpc_ndiv=204`): PASS (`passed: true`, `rmmod_ok: true`, `clean_unload: true`, zero host panic):**
+     - `stage=9 a=0x0 b=0xffffffff c=0xaf79e` (`max_limit_uv = 0xffffffff`, `cur_uv = 718,750 uV`).
+     - `GV100 PMU VOLT load=0x0 get=0x0 set=0x0 uv=718750->850000 vid0_pwm1=0x00000043->0x00000058`.
+     - `GV100 P0 boost active: GPC 555.0 -> 1530.0 MHz, XBAR 1380.0 MHz`.
+     - `nvidia-smi`: `1530 MHz, 1530 MHz, 877 MHz, 54.51 W, 300.00 W, 34 C, P0`; `hwmon0`: `in0_input=850`, `power1_average=54513000`, `temp1_input=34000`.
+     - Clean teardown rollback from `850,000 uV` (`c=0xcf850`) back to boot rail, clean PMU detach (`504d0072=3`), `STAGE_COMPLETED` (`504d0001=0x00090000`).
+  6. **Sustained 1530 MHz FP16 GEMM + live dynamic V/F `-pl 185`/`-pl 300` VFIO result (2026-12-09 23:31 UTC, `0000:08:00.0`, `driver_version=580.196.07 v100_pmu_power=1 v100_p0_volt_uv=862500 v100_p0_gpc_ndiv=204`): PASS (`passed: true`, `rmmod_ok: true`, `clean_unload: true`, zero host panic):**
+     - Startup: `stage=9 a=0x0 b=0xffffffff c=0xaf79e`, `GV100 PMU VOLT load=0x0 get=0x0 set=0x0 uv=718750->862500 vid0_pwm1=0x00000043->0x0000005a`, `GV100 P0 boost active: GPC 555.0 -> 1530.0 MHz, XBAR 1380.0 MHz`.
+     - Phase 1 (300 W TDP cap, sustained `fp16_gemm_load 0 22`): `1530 MHz / 862 mV / 236–240 W / 39→46 °C`.
+     - Phase 2 (live `nvidia-smi -pl 185`): `t+1s` `1357 MHz / 781 mV / 190.02 W` → `t+2s` **`1327 MHz / 768 mV / 175.63 W`** (converged `<= 185 W` within `<= 2 s`, scaling both GPC clock and core rail voltage live!), held `171.3–176.6 W` steady.
+     - Phase 3 (live `nvidia-smi -pl 300`): recovered within 1 s back to **`1530 MHz / 862 mV / 242–246 W / 50–52 °C`**.
+     - GEMM throughput: **`gemm_8192_fp16 iters=3167 dt=32.12s tflops=108.40` (`rc=0`)** across the full 32 s run including the 185 W throttled window.
+     - Clean teardown rollback from `862,500 uV` (`c=0xd2924`) back to boot rail, clean PMU detach (`504d0072=3`), `STAGE_COMPLETED` (`504d0001=0x00090000`).
+
+  7. **Default-on auto VBIOS V/F + P8 idle + 4-GPU NVLink 2.0 line-rate verification (2026-12-10 UTC, branch `gv100/v100-completion`, ZERO manual overrides — `driver_version=580.196.07` only):**
+     - **1-GPU VFIO (`0000:08:00.0`, `passed: true`, `rmmod_ok: true`, `clean_unload: true`):**
+       - Startup auto VBIOS V/F (`extract_vbios_vf_profile` from `BIT 'P'` `VPSTATE`/`PSTATE`/`VOLT_DEVICE`): `1530 MHz / 862.5 mV / 39.45 W / P0`.
+       - Auto P8 idle (after 5 s): **`300 MHz / 650 mV / 25.83 W / P8`** (down 29 W from earlier 54.5 W and 16 W below stock `580.196.07`'s `42 W` idle on this exact card!).
+       - Sustained FP16 Tensor Core GEMM (`< 1 s` wake): **`1530 MHz / 862 mV / 238–241 W / P0`**, **`110.83 TFLOPS`**.
+       - Return to P8 idle (`300 MHz / 650 mV / 28.75 W / P8`) + clean bidirectional teardown (`650 mV -> 718.75 mV` before `300 MHz -> 555 MHz`) + `rmmod_ok: true`.
+     - **4-GPU VFIO (`0000:04:00.0`, `0000:06:00.0`, `0000:07:00.0`, `0000:08:00.0`, 4× V100-SXM2-16GB NV2 mesh, zero overrides, `passed: true`, `rmmod_ok: true`, `clean_unload: true`):**
+       - **4/4 GPUs** auto-boosted to `1530 MHz / 862.5 mV` and cleanly idled to `300 MHz / 650 mV / P8`.
+       - **24/24 (100%) NVLink 2.0 links** trained `ACTIVE (3/3)` with live PCE2LCE topology programming (`#486`/`#735`): **`47.98–48.22 GB/s` unidirectional** across all 12 directed pairs and **`96.37–96.43 GB/s` bidirectional** across all 6 pairs (**100.2% of stock 580.178.04**, closing the `40.05 -> 48.22 GB/s` gap!).
+       - **`cuda-p2p-cyclic-read-stress`:** `passed: true`, `0` mismatches, `0` timeouts across all 4 GPUs.
+       - **`cuda-sigkill-alloc-stress` (`#1069`/`#994`):** `SIGKILL_ALLOC_STRESS_PASS rounds=6`.
+       - **Clean 3-phase V/F teardown from active P0 across all 4 GPUs:** 0 incomplete restore notes, `NV_RS_VFIO_RMMOD_OK` (`rmmod_ok: true`, `clean_unload: true`).
+       - **`install.sh` (`#994`):** auto-detects headless-only NVIDIA 3D controllers (`0x0302*` with zero `0x0300*` VGA controllers) and defaults `LOAD_DESKTOP_KMS=0`.
+
+## 0-Y. Incident on `dellgpu`: `GHES: Fatal hardware error` from `--driver stock` + userspace BAR0 `PRAMIN` writes in VFIO (2026-12-09 UTC)
+
+- **Root cause (`journalctl -b -1` + console panic screenshot):** Booting `--driver stock` (`580.196.07`) on a single VFIO-passed V100-SXM2 (`0000:08:00.0`) and writing `NV_PBUS_BAR0_WINDOW` (`0x1700`) / reading `PRAMIN` (`0x700000..0x800000`) via userspace BAR0 mmap while `nvidia.ko` owned the GPU triggered an uncorrectable PCIe hardware error -> Dell BIOS firmware-first ACPI GHES NMI -> host kernel panic `GHES: Fatal hardware error`.
+- **Hard rule:** NEVER run userspace BAR0 mmap writes (`0x1700` `PRAMIN` or any register) while a kernel GPU driver owns the card, and NEVER run `--driver stock` in a 1-GPU VFIO guest on an SXM2 NVLink host. Use static REA of `nv-kernel.o_binary` (`objdump` / Python) for all struct/protocol verification and only run `nvidia_rs.ko` inside VFIO VMs.
+
+## 0-X. Incident on `dellgpu` (4× V100-SXM2-16GB NV2 mesh): partial 1-GPU VFIO unbind poisons stock peers (2026-12-09 UTC)
+
+- **Root cause (`journalctl -b -1`):** Unbinding only GPU 3 (`0000:08:00.0`) from stock `nvidia` (`580.196.07`) to `vfio-pci` while GPUs 0–2 (`04:00.0`, `06:00.0`, `07:00.0`) remained bound to stock `nvidia` caused immediate NVLink fatal errors (`Xid 74` on links to `08:00.0`) followed 1 second later by `Xid 62` (PMU microcontroller halt) on all three remaining stock-bound GPUs when VFIO reset `08:00.0`. Later attempting to unbind `04:00.0` from stock `nvidia` hung `echo 0000:04:00.0 > /sys/bus/pci/drivers/nvidia/unbind` (60 s timeout) and led to host kernel panics requiring reboot.
+- **Required procedure on NVLink-meshed SXM2 hosts:** Never unbind a single GPU to `vfio-pci` while stock `nvidia` stays loaded on its NVLink peers. Always stop all GPU services (`llama-qwen4`, `nvidia-persistenced`), verify no `/dev/nvidia*` holders remain, completely unload `rmmod nvidia_drm nvidia_modeset nvidia_uvm nvidia` while all 4 GPUs are untouched and healthy, and only then bind all 4 GPUs to `vfio-pci`.
+
 ## 0-W. RUSD for 620 userspace on GSP-RM 580: power.draw, power.draw.instant, temperature.gpu (2026-12-08 UTC)
 
 - **Symptom `[O]`** (2x RTX 5080 GB203, 580 mode, 620.73.04 nvidia-smi, master `793ed464`): power.draw missing on

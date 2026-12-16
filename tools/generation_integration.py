@@ -9,6 +9,7 @@ import subprocess
 import os
 import tempfile
 from collections import Counter
+from evidence_json import loads as load_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 DOMAINS = ("memory", "scheduler", "compute", "graphics", "media", "display",
@@ -90,13 +91,14 @@ def evidence(root, ref):
     require(isinstance(sha, str) and DIGEST.fullmatch(sha), "invalid evidence digest")
     p = (root / name).resolve(strict=True)
     require(p.is_relative_to(root) and p.is_file(), "evidence outside repository")
-    require(hashlib.sha256(p.read_bytes()).hexdigest() == sha, "evidence digest mismatch")
+    raw = p.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == sha, "evidence digest mismatch")
+    return raw
 
 
-def observation(root, plan, ref):
-    """Compare ordered extracted metadata; never infer interface compatibility."""
-    evidence(root, ref)
-    data = json.loads((root / ref["path"]).read_bytes())
+def class_database(root, ref):
+    """Validate exact identity mapping and parse the same pinned bytes."""
+    data = load_evidence(evidence(root, ref))
     # Historical Ada profiles predate the explicit source-derived ID field.
     from gmc_class_db import CHIPS
     ids = data.get("chip_ids")
@@ -107,6 +109,17 @@ def observation(root, plan, ref):
             and len(set(ids.values())) == len(ids), "invalid or ambiguous chip identities")
     require(all(n not in CHIPS or CHIPS[n] == v for n, v in ids.items()),
             "historical chip identity changed")
+    require(all(isinstance(rows, list) for rows in data["chips"].values()), "invalid class database rows")
+    return data, ids
+
+
+def row_counts(rows):
+    return Counter(json.dumps(row, sort_keys=True, allow_nan=False) for row in rows)
+
+
+def observation(root, plan, ref):
+    """Compare ordered extracted metadata; never infer interface compatibility."""
+    data, ids = class_database(root, ref)
     by_id = {v: n for n, v in ids.items()}
     def rows_for(key):
         a, i = identity(plan[key])
@@ -117,9 +130,7 @@ def observation(root, plan, ref):
         return name, rows
     source, old = rows_for("reference_chip")
     target, new = rows_for("target_chip")
-    def counts(rows):
-        return Counter(json.dumps(row, sort_keys=True, allow_nan=False) for row in rows)
-    a, b = counts(old), counts(new)
+    a, b = row_counts(old), row_counts(new)
     return {"evidence": ref, "source_version": data["source_version"],
             "reference_name": source, "target_name": target,
             "reference_rows": len(old), "target_rows": len(new),
@@ -128,6 +139,56 @@ def observation(root, plan, ref):
             "same_ordered_metadata": json.dumps(old, allow_nan=False) == json.dumps(new, allow_nan=False),
             "unknown_engine_kinds": sorted(k for chip, k in data.get("unknown_engine_kinds", []) if chip == target),
             "scope": "Extracted metadata only; matching rows do not prove reusable implementations."}
+
+
+def rank_references(root, commit, target, database):
+    """Compare extracted metadata with baseline identities; never select a provider."""
+    root = root.resolve()
+    a, i = identity(target)
+    pins = baseline(root, commit)
+    path = database.resolve(strict=True)
+    require(path.is_relative_to(root), "class database must be retained inside repository")
+    ref = {"path": path.relative_to(root).as_posix(),
+           "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    data, ids = class_database(root, ref)
+    by_id = {v: n for n, v in ids.items()}
+    target_id = a << 4 | i
+    require(target_id in by_id, "target chip not in extracted class database")
+    target_name = by_id[target_id]
+    target_rows = data["chips"][target_name]
+    target_counts = row_counts(target_rows)
+    known = {c["architecture"] << 4 | c["implementation"]
+             for c in table(git(root, "show", commit + ":abi/hardware/chip-tuples.json"), "tuples")
+             if c["soc_combined"] == 0 and 0 < c["architecture"] <= 0x3f
+             and 0 <= c["implementation"] <= 0xf}
+    unknown = {}
+    for name, kind in data.get("unknown_engine_kinds", []):
+        unknown.setdefault(name, set()).add(kind)
+    candidates = []
+    for cid in sorted((known & by_id.keys()) - {target_id}):
+        name = by_id[cid]
+        rows = data["chips"][name]
+        counts = row_counts(rows)
+        added = sum((target_counts - counts).values())
+        removed = sum((counts - target_counts).values())
+        candidates.append({
+            "reference_chip": f"{cid >> 4:02x}:{cid & 15:x}",
+            "name": name, "reference_rows": len(rows),
+            "shared_rows": sum((counts & target_counts).values()),
+            "added_rows": added, "removed_rows": removed,
+            "same_ordered_metadata": json.dumps(rows, allow_nan=False) == json.dumps(target_rows, allow_nan=False),
+            "unknown_engine_kinds": sorted(unknown.get(name, ())),
+        })
+    candidates.sort(key=lambda c: (c["added_rows"] + c["removed_rows"],
+                                   not c["same_ordered_metadata"], c["reference_chip"]))
+    return {"schema": 1, "baseline_commit": commit, "baseline_sha256": pins,
+            "source_version": data["source_version"], "evidence": ref,
+            "target_chip": target, "target_name": target_name,
+            "target_rows": len(target_rows),
+            "target_unknown_engine_kinds": sorted(unknown.get(target_name, ())),
+            "references": candidates,
+            "baseline_discrete_identities_not_in_database": len(known - by_id.keys()),
+            "scope": "Ranked extracted metadata differences only; baseline inventory is not admission, no reuse decision or hardware support inferred."}
 
 
 def observe(root, plan, database):
@@ -345,6 +406,10 @@ def main():
     a.add_argument("--base", required=True)
     a.add_argument("--reference", required=True)
     a.add_argument("--target", required=True)
+    rank = sub.add_parser("rank", help="compare target class metadata with baseline identities")
+    rank.add_argument("--base", required=True)
+    rank.add_argument("--target", required=True)
+    rank.add_argument("--database", type=Path, required=True)
     for action in ("check", "render", "verify", "observe"):
         b = sub.add_parser(action)
         b.add_argument("plan", type=Path)
@@ -352,6 +417,9 @@ def main():
             b.add_argument("--database", type=Path, required=True)
     try:
         args = p.parse_args()
+        if args.action == "rank":
+            print(json.dumps(rank_references(ROOT, args.base, args.target, args.database), indent=2))
+            return 0
         if args.action in ("verify", "observe"):
             plan = json.loads(args.plan.read_text())
             result = verify(ROOT, plan) if args.action == "verify" else observe(ROOT, plan, args.database)

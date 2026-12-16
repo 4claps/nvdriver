@@ -152,6 +152,24 @@ impl HwmonSample {
         }
         s
     }
+
+    /// Adds rail voltage in millivolts from a microvolt reading when `>= 1 mV`.
+    pub fn with_volt_uv(mut self, volt_uv: u32) -> Self {
+        if volt_uv >= 1000 {
+            self.volt_mv = (volt_uv / 1000).min(i32::MAX as u32);
+            self.valid_mask |= VALID_VOLT;
+        }
+        self
+    }
+
+    /// Adds a performance state index (`0..=15`, e.g. `0` for `P0`, `8` for `P8`).
+    pub fn with_pstate(mut self, pstate: u32) -> Self {
+        if pstate <= 15 {
+            self.pstate = pstate;
+            self.valid_mask |= VALID_PSTATE;
+        }
+        self
+    }
 }
 
 use crate::le::{get::u32 as rd32, set::u32 as wr32};
@@ -321,8 +339,8 @@ pub fn decode_pwr_monitor_status(buf: &[u8]) -> Option<u64> {
 
 /// Selects the `0x2080_a61f` request index the way libnvidia-ml 580.178.04 does
 /// (`nvmlDeviceGetPowerManagementLimit`, `0xfee25`): `1` when `policyIdxs[0]` (`+0x28`) is
-/// present, else `8` when `policyIdxs[2]` (`+0x2a`) is present (`0xff` = absent). Both are the
-/// literal request bytes the stock library sends, not table indices.
+/// present, else `8` when `policyIdxs[2]` (`+0x2a`) is present, else `3` when
+/// `policyIdxMap[3]` (`+0x47`) is present (`0xff` = absent). All are literal semantic indices.
 pub fn parse_pwr_policy_info(buf: &[u8]) -> Option<u8> {
     if buf.len() < 0x30 {
         return None;
@@ -331,6 +349,8 @@ pub fn parse_pwr_policy_info(buf: &[u8]) -> Option<u8> {
         Some(0x01)
     } else if buf[0x2a] != 0xff {
         Some(0x08)
+    } else if buf.len() > 0x47 && buf[0x47] != 0xff {
+        Some(0x03)
     } else {
         None
     }
@@ -777,8 +797,10 @@ mod tests {
         wr32(&mut mon_info, 0x08, 0x83);
         assert_eq!(parse_pwr_monitor_info(&mon_info), Some(0x83));
 
-        let mut pol_info = vec![0xffu8; 0x40];
+        let mut pol_info = vec![0xffu8; 0x58];
         assert_eq!(parse_pwr_policy_info(&pol_info), None);
+        pol_info[0x47] = 2; // policyIdxMap[3] present -> semantic fallback 3
+        assert_eq!(parse_pwr_policy_info(&pol_info), Some(3));
         pol_info[0x2a] = 4; // policyIdxs[2] present -> stock sends literal 8
         assert_eq!(parse_pwr_policy_info(&pol_info), Some(8));
         pol_info[0x28] = 7; // policyIdxs[0] present -> stock sends literal 1
@@ -1060,5 +1082,47 @@ mod tests {
         assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
         wr32(&mut st, 0x24 + 0x64, 5_000_000);
         assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
+    }
+
+    #[test]
+    fn with_volt_uv_and_with_pstate_validate_and_mask_channels() {
+        let base = HwmonSample::from_optional_readings(
+            Some(54),
+            Some(120_000),
+            Some(1_835_000),
+            Some(4_104_000),
+            Some(42),
+            Some(17),
+        );
+        // Sub-millivolt readings and out-of-range pstate indices stay masked out.
+        let rejected = base.with_volt_uv(999).with_pstate(16);
+        assert_eq!(rejected.valid_mask & (VALID_VOLT | VALID_PSTATE), 0);
+        assert_eq!(rejected.volt_mv, 0);
+        assert_eq!(rejected.pstate, 0);
+
+        // Valid microvolts and P0/P8/P15 set their masks and converted values.
+        let p0 = base.with_volt_uv(1_050_000).with_pstate(0);
+        assert_eq!(
+            p0.valid_mask,
+            VALID_TEMP
+                | VALID_POWER
+                | VALID_VOLT
+                | VALID_GPC_CLK
+                | VALID_MEM_CLK
+                | VALID_GPU_UTIL
+                | VALID_MEM_UTIL
+                | VALID_PSTATE
+        );
+        assert_eq!(p0.volt_mv, 1050);
+        assert_eq!(p0.pstate, 0);
+
+        let p8 = HwmonSample::default().with_volt_uv(u32::MAX).with_pstate(8);
+        assert_eq!(p8.valid_mask, VALID_VOLT | VALID_PSTATE);
+        assert_eq!(p8.volt_mv, u32::MAX / 1000);
+        assert_eq!(p8.pstate, 8);
+
+        let p15 = HwmonSample::default().with_pstate(15);
+        assert_eq!(p15.valid_mask, VALID_PSTATE);
+        assert_eq!(p15.pstate, 15);
     }
 }

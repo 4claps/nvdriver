@@ -66,18 +66,21 @@ class TestNcclParityPayloads(unittest.TestCase):
                 "reduce_scatter_digest": digest([value] * 64),
                 "ddp_weight_digest": "ddp-weight",
                 "ddp_parameters_digest": "all-ddp-parameters",
+                "ddp_parameters_finite": True,
             }
             for rank, value in enumerate((3, 6))
         ]
 
-    def run_gate(self, expected_status, graph_matches=True):
+    def run_gate(self, expected_status, graph_matches=True, finite=True):
         output = io.StringIO()
         queue = mock.Mock()
         queue.get.side_effect = list(reversed(self.results))
         process_context = mock.Mock()
         process_context.Queue.return_value = queue
         with (
-            mock.patch.object(self.tool, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": graph_matches}),
+            mock.patch.object(self.tool, "run_single_gpu_suite", return_value={
+                "cuda_graph_matches_eager": graph_matches, "outputs_finite": finite,
+            }),
             mock.patch.object(self.tool.mp, "get_context", return_value=process_context, create=True),
             mock.patch.object(self.tool.mp, "spawn", create=True),
             contextlib.redirect_stdout(output),
@@ -86,7 +89,7 @@ class TestNcclParityPayloads(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual(report["passed"], expected_status == 0)
         self.assertEqual(report["single_gpu"]["cuda_graph_matches_eager"], graph_matches)
-        if graph_matches:
+        if graph_matches and finite:
             self.assertEqual(report["nccl"]["all_synced"], expected_status == 0)
         return report["nccl"]
 
@@ -99,7 +102,9 @@ class TestNcclParityPayloads(unittest.TestCase):
                     mock.patch.object(self.tool.dist, "is_nccl_available", return_value=False),
                     mock.patch.object(self.tool.torch.cuda.nccl, "version",
                                       side_effect=AttributeError("NCCL is not compiled in")) as version,
-                    mock.patch.object(self.tool, "run_single_gpu_suite", return_value={"cuda_graph_matches_eager": True}) as single,
+                    mock.patch.object(self.tool, "run_single_gpu_suite", return_value={
+                        "cuda_graph_matches_eager": True, "outputs_finite": True,
+                    }) as single,
                     contextlib.redirect_stdout(output),
                 ):
                     self.assertEqual(self.tool.main(), 0 if count == 1 else 1)
@@ -115,6 +120,18 @@ class TestNcclParityPayloads(unittest.TestCase):
 
     def test_graph_mismatch_fails_even_with_synced_collectives(self):
         self.assertTrue(self.run_gate(1, graph_matches=False)["all_synced"])
+
+    def test_nonfinite_single_gpu_output_fails_with_synced_collectives(self):
+        self.assertTrue(self.run_gate(1, finite=False)["all_synced"])
+
+    def test_rejects_matching_nonfinite_ddp_parameters(self):
+        for result in self.results:
+            result["ddp_parameters_finite"] = False
+        self.assertFalse(self.run_gate(1)["ddp_parameters_finite"])
+
+    def test_nonfinite_reduce_scatter_is_json_null(self):
+        self.results[1]["reduce_scatter_val"] = float("nan")
+        self.assertEqual(self.run_gate(1)["reduce_scatter_vals"], [3.0, None])
 
     def test_accepts_expected_collective_payloads(self):
         report = self.run_gate(0)

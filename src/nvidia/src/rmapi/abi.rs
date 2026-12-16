@@ -220,6 +220,14 @@ pub const PARAM_COPY_MAX_PRIVILEGED: u32 = 32 * 1024 * 1024;
 /// entry_points.c:498-504) before any export table is searched: no table entry, no size rule of its own,
 /// the block goes to GSP-RM as it is. Stock 580's proprietary RM keeps such commands in its tables, so
 /// this rule applies to the 615 interface only.
+/// True when `cmd` has both bits of `RM_GSS_LEGACY_MASK_PRIVILEGED` (`0xc000`) set.
+/// Stock RM (`RmGssLegacyRpcCmd`, 580.178.04 & 620.73.04) refuses every such command to
+/// non-admin callers with `INSUFFICIENT_PERMISSIONS` before export-table lookup.
+#[inline]
+pub const fn gss_legacy_privileged(cmd: u32) -> bool {
+    (cmd & GSS_LEGACY_MASK_PRIVILEGED) == GSS_LEGACY_MASK_PRIVILEGED
+}
+
 pub fn gss_legacy(abi: Abi, cmd: u32) -> bool {
     abi == Abi::Gmc && cmd & GSS_LEGACY_MASK != 0
 }
@@ -273,11 +281,18 @@ pub fn binary_api(abi: Abi, class: u32) -> Option<bool> {
 pub fn native_body_applies(abi: Abi, cmd: u32, size: u32) -> bool {
     match abi {
         Abi::R580 => true,
-        // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body
+        // a GSS-legacy command is GSP-RM's alone in the 615 RM; never a 580 body.
+        // `0x2080_01a3` (`GET_GPU_FABRIC_PROBE_INFO`, flags 0x118, CPU-RM local) grew from 56 to
+        // 320 bytes in 615/620/621, keeping `NvU8 state` at offset 0 where `0` is `UNSUPPORTED`
+        // (`subdevice_ctrl_gpu_kernel.c:3291-3295`), so nvdriver's zero-and-OK body matches both.
         Abi::Gmc => {
             !gss_legacy(abi, cmd)
-                && crate::rmapi::server::control_info_in(Abi::R580, cmd)
-                    .is_some_and(|m| m.param_size == size)
+                && if cmd == crate::rmapi::gpu::CMD_GPU_GET_FABRIC_PROBE_STATE {
+                    size == crate::rmapi::r620_translate::SIZE_620_GPU_FABRIC_PROBE_INFO as u32
+                } else {
+                    crate::rmapi::server::control_info_in(Abi::R580, cmd)
+                        .is_some_and(|m| m.param_size == size)
+                }
         }
     }
 }

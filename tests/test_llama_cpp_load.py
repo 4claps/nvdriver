@@ -57,13 +57,13 @@ class ModelLoadTests(unittest.TestCase):
                               capture_output=True, text=True, timeout=10, env=env)
 
     def mock_runtime(self, help_flags="--fit --fit-target --cpu-moe --n-cpu-moe --load-mode --prompt-cache --prompt-cache-ro "
-                                      "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True):
+                                      "--threads --threads-batch --batch-size --ubatch-size --flash-attn", cuda=True, needs_trace=False):
         memory = "CUDA0" if cuda else "CUDA_Host"
         self.binary.write_text(f"""#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
 if '--help' in sys.argv:
-    print('--no-warmup --perf ' + {help_flags!r})
+    print('--no-warmup --perf ' + {help_flags!r}, os.getenv('FIXTURE_EXTRA_HELP', ''))
     if 'FIXTURE_CHANGE_DURING_HELP' in os.environ:
         Path(os.environ['FIXTURE_CHANGE_DURING_HELP']).write_bytes(b'changed model')
     sys.exit(0)
@@ -104,7 +104,8 @@ if '--prompt-cache' in sys.argv:
         sys.exit(1)
 if 'FIXTURE_CHANGE_DURING_RUN' in os.environ:
     Path(os.environ['FIXTURE_CHANGE_DURING_RUN']).write_bytes(b'changed model')
-print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
+if not {needs_trace} or ('--verbosity' in sys.argv and sys.argv[sys.argv.index('--verbosity') + 1] == '4'):
+    print('load_tensors: {memory} model buffer size = 12.50 MiB', file=sys.stderr)
 print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
 """)
         self.binary.chmod(0o700)
@@ -208,6 +209,22 @@ print('llama_perf_context_print: load time = 42.50 ms', file=sys.stderr)
         self.assertEqual(data["runtime_load_ms"], 42.5)
         self.assertIn("--n-cpu-moe", data["placement"]["command"])
 
+    def test_runtime_hides_model_buffers_at_default_verbosity(self):
+        self.mock_runtime(help_flags="--fit --n-cpu-moe --verbosity N --verbose", needs_trace=True)
+        result = self.invoke("--run", "--cpu-experts", "8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["cuda_model_mib"], {"CUDA0": 12.5})
+        self.assertNotIn("--verbose", data["placement"]["command"])
+
+    def test_runtime_without_verbosity_option_keeps_original_command(self):
+        self.mock_runtime(help_flags="--fit --n-cpu-moe --verbose-prompt")
+        result = self.invoke("--run", "--cpu-experts", "8")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        command = json.loads(result.stdout)["placement"]["command"]
+        self.assertNotIn("--verbosity", command)
+        self.assertNotIn("--verbose", command)
+
     def test_runtime_must_support_requested_options_and_use_cuda(self):
         self.mock_runtime(help_flags="--cpu-moe", cuda=False)
         result = self.invoke("--run", "--cpu-experts", "8")
@@ -270,6 +287,19 @@ if os.environ.get('FIXTURE_EOS'):
         self.assertTrue(third["passed"], third)
         self.assertEqual(third["prompt_cache"], "created")
         self.assertEqual(len(list(cache.glob("*.cache"))), 2)
+
+    def test_prompt_cache_tracks_runtime_verbosity_support(self):
+        self.mock_runtime()
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("one prompt")
+        args = ("--run", "--prompt-file", str(prompt), "--prompt-cache-dir", str(self.root / "cache"))
+        # Keep the binary identity fixed while changing its advertised options.
+        for flag, expected in (("--verbosity-thold", "created"), ("--verbosity", "created"),
+                               ("--verbosity", "provided"), ("--verbosity-thold", "provided")):
+            with self.subTest(flag=flag, expected=expected):
+                result = self.invoke(*args, env=dict(os.environ, FIXTURE_EXTRA_HELP=flag))
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertEqual(json.loads(result.stdout)["prompt_cache"], expected)
 
     def test_prompt_cache_invalidates_when_a_runtime_library_changes(self):
         self.mock_runtime()

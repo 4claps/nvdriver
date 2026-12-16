@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -173,10 +174,13 @@ int main(int argc, char **argv) {
     CUcontext base_ctxs[8];
     CUmodule base_mods[8];
     CUfunction base_fns[8];
+    static char ptx[8][sizeof(PTX_SCALE_KERNEL)]; /* one image per GPU: archs may differ */
     for (int g = 0; g < gpu_count; g++) {
         CHECK_CU(cuDeviceGet(&devs[g], g), "cuDeviceGet");
+        memcpy(ptx[g], PTX_SCALE_KERNEL, sizeof(PTX_SCALE_KERNEL));
+        ptx_retarget_for_device(ptx[g], devs[g]);
         CHECK_CU(cuCtxCreate_v2(&base_ctxs[g], 0, devs[g]), "cuCtxCreate_base");
-        CHECK_CU(cuModuleLoadData(&base_mods[g], PTX_SCALE_KERNEL), "cuModuleLoadData_base");
+        CHECK_CU(cuModuleLoadData(&base_mods[g], ptx[g]), "cuModuleLoadData_base");
         CHECK_CU(cuModuleGetFunction(&base_fns[g], base_mods[g], "scale_xform"), "cuModuleGetFunction_base");
     }
 
@@ -313,7 +317,7 @@ int main(int argc, char **argv) {
             int c = wave * CONCURRENT_CTXS_PER_WAVE + i;
             int g = i % gpu_count;
             CHECK_CU(cuCtxCreate_v2(&ctxs[i], 0, devs[g]), "phase3_ctx_create");
-            CHECK_CU(cuModuleLoadData(&mods[i], PTX_SCALE_KERNEL), "phase3_mod_load");
+            CHECK_CU(cuModuleLoadData(&mods[i], ptx[g]), "phase3_mod_load");
             CHECK_CU(cuModuleGetFunction(&fns[i], mods[i], "scale_xform"), "phase3_get_fn");
             for (int s = 0; s < STREAMS_PER_CTX; s++) {
                 CHECK_CU(cuStreamCreate(&streams[i][s], 0), "phase3_stream_create");

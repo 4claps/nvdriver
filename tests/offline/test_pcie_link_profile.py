@@ -2,14 +2,17 @@
 # SPDX-License-Identifier: MIT
 import importlib.util
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SPEC = importlib.util.spec_from_file_location(
     "pcie_link_profile", Path(__file__).resolve().parents[2] / "tools/pcie_link_profile.py"
 )
 probe = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(probe)
+with mock.patch.object(sys, "path", [str(Path(SPEC.origin).parent), *sys.path]):
+    SPEC.loader.exec_module(probe)
 
 
 class LinkProfileTest(unittest.TestCase):
@@ -117,6 +120,20 @@ class LinkProfileTest(unittest.TestCase):
         boot.unlink()
         report = probe.profile(self.gpu.name, 1, .25, self.root, boot_id_path=boot)
         self.assertIsNone(report["boot_id_sha256"])
+
+    def test_zero_padded_domains_use_the_sysfs_endpoint(self):
+        report = probe.profile("00000000:01:00.0", 1, .25, self.root)
+        self.assertEqual(report["endpoint"], self.gpu.name)
+        self.assertEqual([link["bdf"] for link in report["samples"][0]["links"]],
+                         [self.gpu.name, self.bridge.name])
+        with self.assertRaises(FileNotFoundError):
+            probe.profile("00010000:01:00.0", 1, .25, self.root)
+
+    def test_padded_address_still_checks_resolved_identity(self):
+        alias = self.root / "bus/pci/devices/0000:02:00.0"
+        alias.symlink_to(self.gpu)
+        with self.assertRaisesRegex(ValueError, "identity"):
+            probe.profile("00000000:02:00.0", 1, .25, self.root)
 
     def test_invalid_input(self):
         for name in ("../01:00.0", "01:00.0", "0000:01:00.8"):

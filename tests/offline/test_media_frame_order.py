@@ -13,7 +13,9 @@ class MediaFrameOrderTests(unittest.TestCase):
             source = Path(__file__).with_name("media_frame_order.c")
             subprocess.run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra", "-Werror", str(source),
                             "-ldl", "-o", str(probe)], check=True)
-            for mode in ("original", "repeat", "swap", "flat"):
+            valid = ("original", "lossy")
+            invalid = ("repeat", "swap", "flat", "stale-u", "stale-v", "gray", "muted-u", "swap-uv")
+            for mode in valid + invalid:
                 with self.subTest(mode=mode):
                     result = subprocess.run([str(probe), mode], capture_output=True, text=True)
-                    self.assertEqual(result.returncode, int(mode != "original"), result.stderr)
+                    self.assertEqual(result.returncode, int(mode in invalid), result.stderr)

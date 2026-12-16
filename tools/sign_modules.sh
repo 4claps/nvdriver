@@ -5,7 +5,19 @@
 #   sudo sh tools/sign_modules.sh
 #   sudo sh tools/sign_modules.sh kernel-open/nvidia_rs.ko ...
 #   sudo MOK_KEY=/path/to/MOK.priv MOK_CERT=/path/to/MOK.der sh tools/sign_modules.sh
+#
+# NV_RS_SIGN_OPTIONAL=1 (set by nv_rs_sign_modules in tools/desktop_release.sh only for NV_RS_ALLOW_UNSIGNED=1 on a
+# kernel that loads unsigned modules): without sign-file or a signing key the modules stay unsigned and this exits 0.
 set -eu
+
+skip_unsigned() {
+    if [ "${NV_RS_SIGN_OPTIONAL:-0}" = 1 ]; then
+        echo "note: $1; modules left unsigned (NV_RS_ALLOW_UNSIGNED=1; loading taints the kernel: E)" >&2
+        exit 0
+    fi
+    echo "error: $1" >&2
+    exit 1
+}
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 KVER=${KVER:-$(uname -r)}
@@ -18,8 +30,7 @@ fi
 HASH_ALGO=${HASH_ALGO:-sha256}
 
 if [ ! -x "$SIGN_FILE" ]; then
-    echo "error: sign-file not found or not executable: $SIGN_FILE" >&2
-    exit 1
+    skip_unsigned "sign-file not found or not executable: $SIGN_FILE"
 fi
 
 # Auto-detect standard Ubuntu MOK locations unless explicitly overridden.
@@ -31,8 +42,7 @@ if [ -z "${MOK_KEY:-}" ] && [ -z "${MOK_CERT:-}" ]; then
         MOK_KEY=/var/lib/dkms/mok.key
         MOK_CERT=/var/lib/dkms/mok.pub
     else
-        echo "error: could not find readable MOK key/cert (set MOK_KEY and MOK_CERT, or run with sudo)" >&2
-        exit 1
+        skip_unsigned "could not find readable MOK key/cert (set MOK_KEY and MOK_CERT, or run with sudo)"
     fi
 elif [ -z "${MOK_KEY:-}" ] || [ -z "${MOK_CERT:-}" ]; then
     echo "error: set both MOK_KEY and MOK_CERT to override the signing identity" >&2

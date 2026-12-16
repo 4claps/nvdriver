@@ -1196,11 +1196,22 @@ pub(crate) fn run_runtime_hold(
     let initialized = space.instance_block_zero_checked(&mut io, plan)
         .and_then(|()| space.init_checked(&mut io, plan));
     let (started, startup) = if initialized == Ok(NvStatus::OK) {
-        // Map up to 2 GiB - 2 MiB (4 PDE0s starting at VA 0x20_0000). On 256 MiB
-        // BAR1 SKUs (Quadro GV100 / TITAN V), reserve 2 MiB at the bottom for the
-        // 512 KiB mailbox and 2 MiB at the top (`heap_limit = aperture - 4 KiB - 1`),
-        // yielding 252 MiB (`0x0fc0_0000`) of 2 MiB huge-page 1:1 VRAM identity map.
-        let map_bytes = IDENTITY_BYTES.min(aperture.saturating_sub(0x40_0000)) & !0x1f_ffff;
+        let clamped_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(
+            computed.usable,
+            crate::adapter_start::effective_vram_limit_mb(pci),
+        );
+        let (_, _, video_last) = crate::rmapi_engine::gv100_vram_window(clamped_vram);
+        let use_dynamic =
+            nv_rs_core::mmu::bar1_dynamic::should_use_dynamic_bar1(aperture, video_last);
+        // When PCI BAR1 is smaller than usable VRAM (Quadro GV100 256 MiB / 32 GiB, TITAN V
+        // 256 MiB / 12 GiB), leave `Space::init`'s sparse BAR1 page tables untouched for
+        // `LiveEngine::init_dynamic_bar1` (`kbusInitBar1_GM107` / `kbusMapFbAperture_GM107`).
+        // On full-aperture Tesla V100 boards, keep the 2 MiB huge-page 1:1 VRAM identity map.
+        let map_bytes = if use_dynamic {
+            0
+        } else {
+            IDENTITY_BYTES.min(aperture.saturating_sub(0x40_0000)) & !0x1f_ffff
+        };
         let mapped = if map_bytes != 0 {
             space
                 .map(
@@ -1219,16 +1230,20 @@ pub(crate) fn run_runtime_hold(
         } else {
             None
         };
-        io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
+        if !use_dynamic {
+            io.note(NOTE_MAP, mapped.map_or(u32::MAX, |va| (va >> 12) as u32));
+        }
         let startup = unsafe {
             crate::rmapi_node::activate_runtime(
                 pci,
                 main_ctx_size,
                 mapped.unwrap_or(0),
                 if mapped.is_some() { map_bytes } else { 0 },
+                use_dynamic,
                 computed.usable,
                 nvlink_ready,
                 golden,
+                plan,
             )
         };
         let startup = startup.and_then(|()| unsafe {
@@ -1239,6 +1254,8 @@ pub(crate) fn run_runtime_hold(
                     1 => {
                         let ok = on_gr_reset(io.registers);
                         nv_rs_runtime_gr_reset_complete(pci, if ok { 0 } else { -5 });
+                        #[cfg(not(nv_rs_edu_guest))]
+                        crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     3 => {
                         let mut cfg = [0u32; 4];

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -42,7 +43,7 @@ typedef uint64_t CUdeviceptr;
 #define EVENTS_PER_CTX 192                      /* 6 * 192 = 1,152 simultaneous events (> 1,024) */
 #define PHASE2_WORDS 1024                       /* 4 KiB per context */
 
-static const char PTX_SCALE_KERNEL[] =
+static char PTX_SCALE_KERNEL[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -177,6 +178,7 @@ int main(int argc, char **argv) {
     }
     CUdevice dev = 0;
     CHECK_CU(cuDeviceGet(&dev, 0), "cuDeviceGet");
+    ptx_retarget_for_device(PTX_SCALE_KERNEL, dev);
 
     uint64_t digest = 14695981039346656037ull;
 

@@ -1,0 +1,236 @@
+The 470's Kepler engine-context commit path
+
+module: analysis/closed-driver-470/nvidia.ko
+  sha256: 4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
+  target: _nv020303rm @ 0x3ee070, 2714 bytes
+
+=== 1. direct calls ===
+  direct relocation targets: 21
+  indirect-thunk relocation targets: 22
+  direct calls:
+    _nv000299rm          x1
+    _nv002491rm          x1
+    _nv019017rm          x1
+    _nv023551rm          x2
+    _nv023556rm          x1
+    _nv023586rm          x1
+    _nv023587rm          x2
+    _nv023605rm          x1
+    _nv023631rm          x5
+    _nv023635rm          x3
+    _nv029563rm          x1
+    _nv029564rm          x1
+    _nv029576rm          x1
+    _nv029593rm          x2
+    _nv029622rm          x5
+    _nv031507rm          x6
+    _nv031509rm          x2
+    _nv032177rm          x11
+    _nv040116rm          x2
+    _nv040118rm          x1
+    _nv040119rm          x1
+
+=== 2. indirect calls through function pointers ===
+  The target register is loaded from the listed displacement
+  immediately before the indirect-thunk call.
+    3ee118: slot +0x120 base %di, thunk rax
+    3ee152: slot +0x338 base %di, thunk rax
+    3ee16e: slot +0x7f8 base %si, thunk rax
+    3ee21f: slot +0x2b8 base %si, thunk rax
+    3ee2a5: slot +0x2c0 base %di, thunk rax
+    3ee2d3: slot +0xec0 base %si, thunk rax
+    3ee3a6: slot +0x888 base %si, thunk rax
+    3ee3cd: slot +0x890 base %si, thunk rax
+    3ee412: slot +0x888 base %si, thunk rax
+    3ee43d: slot +0x890 base %si, thunk rax
+    3ee481: slot +0xd40 base %si, thunk rax
+    3ee52d: slot +0x110 base %di, thunk rax
+    3ee544: slot +0x108 base %di, thunk rax
+    3ee55b: slot +0x440 base %di, thunk rax
+    3ee5a5: slot +0x2e8 base %di, thunk rax
+    3ee5f7: slot +0xcb8 base %si, thunk rax
+    3ee663: slot +0x040 base %di, thunk rax
+    3ee696: slot +0xcc0 base %si, thunk rax
+    3ee6b8: slot +0xd98 base %si, thunk rax
+    3ee6e9: slot +0x410 base %si, thunk rcx
+    3ee7be: slot +0x3e8 base %si, thunk rax
+    3ee948: slot +0xcc0 base %si, thunk rax
+
+  distinct function-pointer displacements called by this body:
+    0x040 0x108 0x110 0x120 0x2b8 0x2c0 0x2e8 0x338 0x3e8 0x410 0x440 0x7f8 0x888 0x890 0xcb8 0xcc0 0xd40 0xd98 0xec0
+
+=== 3. relevant constructor stores at those displacements ===
+  constructor         slot    body
+  _nv036857rm          0x108  _nv036700rm
+  _nv036857rm          0x110  _nv036356rm
+  _nv036857rm          0x120  _nv036427rm
+  _nv036857rm          0x2b8  _nv036755rm
+  _nv036857rm          0x2c0  _nv036402rm
+  _nv036857rm          0x2e8  _nv036725rm
+  _nv036857rm          0x338  _nv036698rm
+  _nv036857rm          0x3e8  _nv036457rm
+  _nv036857rm          0x410  _nv036459rm
+  _nv036857rm          0x440  _nv036392rm
+  _nv003106rm          0x2b8  _nv020438rm
+  _nv003106rm          0x2c0  _nv020167rm
+  _nv003106rm          0x2e8  _nv020717rm
+  _nv003106rm          0x338  _nv020391rm
+  _nv003106rm          0x3e8  _nv020853rm
+  _nv003106rm          0x410  _nv020286rm
+  _nv003106rm          0x440  _nv020931rm
+  _nv003107rm          0x7f8  _nv020410rm
+  _nv003107rm          0x888  _nv020226rm
+  _nv003107rm          0x888  _nv020227rm
+  _nv003107rm          0x888  _nv020228rm
+  _nv003107rm          0x890  _nv020225rm
+  _nv003085rm          0x2b8  _nv013915rm
+  _nv003085rm          0x2b8  _nv013916rm
+  _nv003085rm          0x2c0  _nv013800rm
+  _nv003085rm          0x2e8  _nv013935rm
+  _nv003085rm          0x2e8  _nv013936rm
+  _nv003085rm          0x338  _nv014036rm
+  _nv003085rm          0x338  _nv014037rm
+  _nv003085rm          0x338  _nv014038rm
+  _nv003085rm          0x3e8  _nv014093rm
+  _nv003085rm          0x3e8  _nv014094rm
+  _nv003085rm          0x410  _nv013828rm
+  _nv003085rm          0x440  _nv013868rm
+  _nv003105rm          0x110  _nv006231rm
+  _nv003105rm          0x120  _nv006233rm
+  _nv003105rm          0xcb8  _nv020239rm
+  _nv003105rm          0xcb8  _nv020240rm
+  _nv003105rm          0xcc0  _nv020275rm
+  _nv003105rm          0xcc0  _nv020276rm
+  _nv003105rm          0xcc0  _nv020277rm
+  _nv003105rm          0xd40  _nv020875rm
+  _nv003105rm          0xd40  _nv020876rm
+  _nv003105rm          0xd98  _nv020213rm
+  _nv003105rm          0xd98  _nv020214rm
+  _nv003105rm          0xd98  _nv020215rm
+  _nv003105rm          0xec0  _nv020430rm
+  _nv003116rm          0x108  _nv022780rm
+  _nv003116rm          0x110  _nv023227rm
+  _nv003116rm          0x120  _nv023225rm
+  _nv003116rm          0x2b8  _nv023191rm
+  _nv003116rm          0x2c0  _nv023178rm
+  _nv003116rm          0x2e8  _nv023395rm
+  _nv003116rm          0x338  _nv023017rm
+  _nv003116rm          0x3e8  _nv022888rm
+  _nv003116rm          0x410  _nv022847rm
+  _nv003116rm          0x440  _nv023231rm
+
+=== 4. the owning objects are resolved ===
+  device +0xa0
+    _nv002882rm stores the device pointer in the
+    device's own +0xa0 field.  The commit body's first
+    `device + 0xa0` load therefore selects the device itself.
+
+  device slot +0x338
+    _nv003116rm installs _nv023017rm at
+    device-table slot +0x338.  That body returns
+    `*(device + 0x21b0)`.  Its exceptional fallback uses the
+    canonical device's +0x21b0 field when this device is not
+    canonical and device +0xac0 is clear.
+
+  device +0x21b0
+    _nv015167rm sets device +0x21b0 to the
+    embedded device-control block at device +0x2130, and
+    stores the HAL pointer at device +0x22a0 (control +0x170).
+    The commit path therefore reaches the chip HAL as
+    `*(device + 0x21b0) + 0x170`.
+
+    _nv003584rm constructs the 0x1218-byte chip HAL and
+    stores its own pointer at HAL +0x170.  This is the HAL whose
+    slots +0x888, +0x890 and +0xd40 the binding path calls.
+
+=== 5. the exact GRAPHICS context binding ===
+  The context-pointer pair is a mapped-instance-memory write,
+  not a direct BAR2/RAMIN/RAMFC register write.
+
+  1. Select the engine-context state and obtain its CPU mapping.
+     The chip-HAL slot +0x7f8 body (_nv020410rm) selects the
+     per-device state; _nv029593rm maps its backing instance
+     memory and returns the mapped address.
+
+  2. Map the descriptor to the two instance-block offsets.
+     For Kepler, chip-HAL slot +0x888 is _nv020226rm.  The
+     SEC-capable _nv020227rm variant handles 0x28c40800 itself
+     and delegates GRAPHICS to _nv020226rm, so both variants
+     give the same GRAPHICS result.  The recovered table is:
+
+       descriptor    low     high
+       0xd334df00    0x210   0x214    GRAPHICS
+       0x28c40800    0x220   0x224    (SEC branch)
+       0x793ceb00    0x230   0x234
+       0x793ceb01    0x240   0x244
+       0x718b3d00    0x250   0x254
+       0x40446900    0x260   0x264
+       0x70661f00..02 0x270   0x274
+       0xe97b6c00    0x290   0x294
+
+  3. Encode the context virtual address.  Chip-HAL slot +0x890
+     (_nv020225rm) writes:
+
+       low  = (va & 0xfffff000) | 0x4
+       high = (va >> 32) & 0xff
+
+  4. Store low, then high, at mapped-instance + offset0 and
+     mapped-instance + offset4.  For GRAPHICS those are the
+     two 32-bit stores at instance +0x210 and instance +0x214.
+     If chip-HAL +0xf6e is nonzero, the body repeats the same
+     pair after forcing the 0xd334df00 mapping.
+
+  5. Invoke the final slot-0xd40 hook.  For Kepler's branch the
+     installed body is _nv020876rm: xor eax,eax; ret.
+     It performs no register write.
+
+  The instruction stream contains four low/high stores in this
+  body: the descriptor-selected pair and the conditional forced
+  GRAPHICS pair.  The two context-pointer words therefore have
+  no direct BAR2/RAMIN/RAMFC MMIO store, and the final +0xd40
+  hook performs no register write.  This conclusion is bounded
+  to the GRAPHICS context-pointer pair and that final hook; it
+  does not claim that the complete commit body or all binding
+  setup is free of MMIO.
+
+  Nouveau 6.18.58 corroborates the ownership, offsets and tag
+  independently: nvkm/engine/fifo/gk104.c:gk104_ectx_bind writes
+  chan->inst at 0x210/0x214 with the context address ORed with 4.
+  Nouveau writes the full upper word; the proprietary body's
+  explicit 0xff high-word mask is read from the 470 binary.
+
+=== 6. the RM-control entry into the commit handler ===
+  The generic class handlers recovered by the control-id,
+  subcommand-10 and chip-HAL slot-+0x5e8 instruction patterns are:
+    _nv009899rm
+    _nv023716rm
+    _nv023790rm
+    _nv024620rm
+    _nv024958rm
+    _nv025107rm
+    _nv025133rm
+
+  Each forms a GRAPHICS control identifier by ORing
+  0xd334df00 into an engine-specific value, passes subcommand 10,
+  and calls chip-HAL slot +0x5e8.  For Kepler
+  that slot contains _nv020303rm, the body carrying the
+  diagnostic name fifoCommitEngineContext_GK104.  This is the
+  relevant control entry and handler.  The complete exported
+  470 RM-control catalogue is recovered separately in
+  evidence/Kepler470RmControlCatalogue.txt.
+
+=== 7. what this establishes ===
+  The relocation-only call graph cannot resolve the indirect
+  calls: their relocations name an x86-64 thunk, not the HAL
+  body.  The relocation-only graph therefore does not establish that the path performs no MMIO.
+  The owner chain and the resolved helper bodies now supply
+  the information that the relocation graph lacks.
+
+  Kepler's GRAPHICS engine-context binding is now exact:
+  descriptor 0xd334df00 selects instance offsets 0x210/0x214;
+  the context address is encoded as ((va & 0xfffff000) | 4,
+  (va >> 32) & 0xff); low is stored before high; and Kepler's
+  final slot-0xd40 body is a no-op.  The port must write the
+  mapped channel-instance block and cannot substitute a
+  RAMIN/RAMFC register sequence for the context-pointer pair.
+

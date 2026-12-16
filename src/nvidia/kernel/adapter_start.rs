@@ -1247,10 +1247,13 @@ impl<'a> StageOwner<'a> {
             let pre_devinit = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED);
             let verified_cold_reset =
                 matches!(pre_devinit, Ok(w) if crate::gpu::is_verified_cold_reset_word(w));
-            if pre_devinit.unwrap_or(0)
-                & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT
-                == 0
-            {
+            let needs_cold_post = matches!(
+                pre_devinit
+                    .ok()
+                    .and_then(nv_rs_core::gpu::vbios_devinit::decode_devinit_posted_word),
+                Some(false)
+            );
+            if needs_cold_post {
                 let _ = timer_init_locked(self.lease, guard);
                 crate::devinit_bringup::cold_post_if_needed(guard, self.firmware.as_ref());
             }
@@ -1330,12 +1333,22 @@ impl<'a> StageOwner<'a> {
             }
         };
         self.saved_regs = Some((saved, saved_bus_mask));
-        if self.level >= 3
-            && unsafe { nv_rs_runtime_engines() && nv_rs_nvlink_enabled() }
-            && nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard)
-        {
-            // CEs were left disabled with another PCE2LCE map (warm handoff from stock, #134).
-            unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) };
+        if self.level >= 3 && unsafe { nv_rs_runtime_engines() } {
+            // CEs were left disabled with another PCE2LCE map (warm handoff, #134): bond the
+            // bring-up record (#500) before they run. If it does not read back, stop here,
+            // before the engine reset releases the CEs; teardown restores the saved
+            // NV_PMC_ENABLE, which has every CE bit clear, so they stay held.
+            // With nvlink=0 it still repairs a half-written map left by an earlier failed step.
+            match nv_rs_core::gpu::nvlink_gv100::prebond_gv100_ce_pce2lce(guard, unsafe {
+                nv_rs_nvlink_enabled()
+            }) {
+                Ok(false) => {}
+                Ok(true) => unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 1) },
+                Err(status) => {
+                    unsafe { nv_rs_bringup_note(self.pci_token, NOTE_CE_PREBOND, 2) };
+                    return Err(status);
+                }
+            }
         }
         if self.level >= 3 {
             let mut state = mc_reset::State {
@@ -1447,7 +1460,7 @@ impl<'a> StageOwner<'a> {
         );
         let nvdec = match &self.firmware {
             _ if ran => upper_nvdec,
-            Some(firmware) if outcome == Ok(NvStatus::OK) => {
+            Some(firmware) if self.level >= 5 && outcome == Ok(NvStatus::OK) => {
                 Some(nvdec_bringup::run(self.lease, guard, firmware).map(|_| ()))
             }
             _ => None,
@@ -1510,6 +1523,15 @@ impl<'a> StageOwner<'a> {
             .or_else(|_| unsafe { self.lease.lock_register_io() })
         {
             Ok(mut guard) => {
+                // A failed CE map step leaves CE0..CE8 held on a map that may be half written
+                // (#500). Do not release them here unless the map reads back as the default or
+                // a stock record. Another chip, and a GV100 with no CE held, write `saved` as
+                // before.
+                let saved = if self.level >= 3 {
+                    nv_rs_core::gpu::nvlink_gv100::gv100_ce_teardown_pmc_enable(&mut guard, saved)
+                } else {
+                    saved
+                };
                 let pmc = guard.write(mc_load::PMC_ENABLE, saved);
                 unsafe { nv_rs_os_busy_us(2) };
                 let bus = if self.mc_reset_status.is_some() {
@@ -1784,9 +1806,10 @@ fn run_first_open_stages(
             );
         }
     }
-    // Level 5+ needs the firmware container. Request it while the register lock
-    // is not held (`request_firmware` may sleep).
-    let firmware = if level >= 5 {
+    // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
+    // on an un-posted GV100 before BAR2 placement; level 5+ loads ACR/PMU).
+    // Request it while the register lock is not held (`request_firmware` may sleep).
+    let firmware = if level >= 4 {
         let pci = unsafe { lease.lock_register_io() }?.pci_token();
         Some(unsafe { LoadedPack::request_gv100(pci) })
     } else {
@@ -1816,6 +1839,7 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2363,6 +2387,100 @@ impl PascalFlushPage {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+enum LegacyIna3221Poll {
+    /// Monitor responded with valid TI INA3221 Mfg/Die IDs; sample is `Some(mw)` when in range.
+    Identified(Option<u32>),
+    /// Bus error, NACK, or unexpected Mfg/Die IDs, with a compact diagnostic reason and
+    /// `NV_PMGR_I2C_OVERRIDE` readback byte after attempting bit-bang enable (`0x07`).
+    Unavailable {
+        code: u8,
+        override_rb: u8,
+        retryable: bool,
+    },
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_legacy_ina3221(
+    lease: &GpuLease,
+    cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
+    probe_override: bool,
+) -> LegacyIna3221Poll {
+    use nv_rs_core::gpu::pmgr_i2c::{
+        ina3221_read_board_power_fxp8_8, port_reg, I2cError, INA3221_DIE_ID_3221,
+        INA3221_MFG_ID_TI, OFF_OVERRIDE, OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT,
+        OVERRIDE_SIGNALS_ENABLE,
+    };
+    use nv_rs_core::gpu::registers::RegisterIo;
+
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        return LegacyIna3221Poll::Unavailable {
+            code: 1,
+            override_rb: 0,
+            retryable: true,
+        };
+    };
+    match ina3221_read_board_power_fxp8_8(
+        &mut regs,
+        u32::from(cfg.port),
+        cfg.addr_7bit,
+        [
+            u32::from(cfg.shunts_fxp8_8[0]),
+            u32::from(cfg.shunts_fxp8_8[1]),
+            u32::from(cfg.shunts_fxp8_8[2]),
+        ],
+        |us| unsafe { nv_rs_os_busy_us(us) },
+    ) {
+        Ok(reading) => {
+            if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+                return LegacyIna3221Poll::Unavailable {
+                    code: 7,
+                    override_rb: 0,
+                    retryable: false,
+                };
+            }
+            let mw = (100..=450_000)
+                .contains(&reading.total_mw)
+                .then_some(reading.total_mw);
+            LegacyIna3221Poll::Identified(mw)
+        }
+        Err(err) => {
+            let (code, retryable) = match err {
+                I2cError::InvalidPort => (2, false),
+                I2cError::BusError => (3, false),
+                I2cError::NoAck => (4, true),
+                I2cError::Timeout => (5, true),
+                I2cError::BusBusy => (6, true),
+            };
+            let override_rb = if probe_override {
+                if let Some(ov_reg) = port_reg(u32::from(cfg.port), OFF_OVERRIDE) {
+                    if let Ok(prev) = regs.read32(ov_reg) {
+                        let _ = regs.write32(
+                            ov_reg,
+                            OVERRIDE_SIGNALS_ENABLE | OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT,
+                        );
+                        let rb = regs.read32(ov_reg).unwrap_or(0) as u8;
+                        let _ = regs.write32(ov_reg, prev & !OVERRIDE_SIGNALS_ENABLE);
+                        rb
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            LegacyIna3221Poll::Unavailable {
+                code,
+                override_rb,
+                retryable,
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2429,7 +2547,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(nv_rs_edu_guest)]
     let posted_vram = None;
     #[cfg(not(nv_rs_edu_guest))]
-    let posted_vram = if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 {
+    let posted_vram = if runtime
+        && matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        )
+    {
         crate::devinit_bringup::gp104_runtime_vram(&mut guard, lease.device()?, &legacy_fw)?
     } else {
         None
@@ -2554,13 +2678,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
-        // K1200 and the Tesla M10.
+        // K1200, the Tesla M10, the GTX 850M and the Quadro M2000M.
         if runtime
             && profile.id == ChipId::Gm107
-            && matches!(pci_device, 0x1380 | 0x13bc | 0x13bd)
+            && matches!(pci_device, 0x1380 | 0x1391 | 0x13b0 | 0x13bc | 0x13bd)
         {
             mc_load::enable_gm107_copy_engines(&mut McRegisters(&mut guard))
                 .map_err(status_errno)?;
+        }
+        // GM10x (GM107/GM108) lacks GM20x's per-VAS big-page bit (0x100c80 bit 11) and
+        // selects 128 KiB big pages globally at init (`_nv045759rm`, #1337): clear `0x100c80`
+        // bit 0 and set broadcast LTC `0x17e264` bit 1 before any page directory is bound.
+        if runtime && profile.id.is_maxwell_gen1() {
+            nv_rs_core::gpu::legacy_hal::mmu_v1::init_gm10x_big_page_128k(
+                profile.id,
+                &mut McRegisters(&mut guard),
+            )
+            .map_err(status_errno)?;
         }
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
@@ -2667,14 +2801,56 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
             )?;
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
+            let init_power_mw = match legacy_ina3221 {
+                None => {
+                    nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
+                    None
+                }
+                Some(cfg) => {
+                    let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+                    match poll_legacy_ina3221(lease, cfg, true) {
+                        LegacyIna3221Poll::Identified(mw) => {
+                            nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, hdr);
+                            mw
+                        }
+                        LegacyIna3221Poll::Unavailable {
+                            code,
+                            override_rb,
+                            retryable,
+                        } => {
+                            nv_rs_bringup_note(
+                                pci,
+                                NOTE_LEGACY_INA3221,
+                                hdr | (u32::from(code) << 8) | u32::from(override_rb),
+                            );
+                            if !retryable {
+                                legacy_ina3221 = None;
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
-                    1 => nv_rs_runtime_gr_reset_complete(pci, -95),
-                    2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None),
+                    1 => {
+                        nv_rs_runtime_gr_reset_complete(pci, -95);
+                        crate::rmapi_engine::notify_gr_reset_complete(pci);
+                    }
+                    2 => {
+                        let hw_power_mw = legacy_ina3221.and_then(|cfg| {
+                            match poll_legacy_ina3221(lease, cfg, false) {
+                                LegacyIna3221Poll::Identified(mw) => mw,
+                                LegacyIna3221Poll::Unavailable { .. } => None,
+                            }
+                        });
+                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                    }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
                         if rc < 0 {
@@ -2684,6 +2860,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
+            // Invalidate live power telemetry on legacy runtime retirement so a stopped
+            // producer never leaves a stale reading in RMAPI GPU facts.
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
@@ -3094,6 +3273,16 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
                     open_trace_note(lease.pci_token(), 0x05);
+                    // The legacy pre-GSP path never reaches `run_first_open_stages`,
+                    // so this is its only cold-open caller of the inventory. Without it
+                    // `hardware_inventory=1` logs nothing on Maxwell or Pascal and
+                    // `tools/run_hardware_first_open.py` can never satisfy its
+                    // `inventory > 0` pass criterion. No write is made and no chip
+                    // state is touched; the GV100 firmware container probe stays in
+                    // `log_inventory`, where that container is the one consumed.
+                    if nv_rs_hardware_inventory() {
+                        log_register_inventory(&lease)?;
+                    }
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }

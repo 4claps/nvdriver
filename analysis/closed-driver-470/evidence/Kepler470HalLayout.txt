@@ -1,0 +1,118 @@
+The 470's chip HAL layout
+
+module: /tmp/opencode/kepler-470/nvidia.ko
+  size:   42732736
+
+=== 1. the common map ===
+  _nv036857rm fills 142 slots, 0x080..0x520
+  These are the slots whose implementation is the same function
+  for every chip.
+
+=== 2. the installers that install named per-chip bodies ===
+  base       the register the structure pointer is in; families
+             the chip families the installer serves; slots the
+             number of slots it writes
+  _nv003054rm  modrm0x83 (322)  families=TU102                slots=200 (0x1360..0x19a0)
+      TU102  grSetupBug4208224ShaderMemory              slot 0x1960  _nv025273rm          common=(no common implementation)
+  _nv003106rm  modrm0x87 (191)  families=GK104                slots=166 (0x178..0x6a0)
+      GK104  fifoChannelAllocMem                        slot 0x538  _nv020206rm          common=(no common implementation)
+      GK104  fifoChannelDestroyMem                      slot 0x540  _nv020216rm          common=(no common implementation)
+      GK104  fifoCommitEngineContext                    slot 0x5e8  _nv020303rm          common=(no common implementation)
+      GK104  fifoReleaseChannel                         slot 0x548  _nv020715rm          common=(no common implementation)
+      GK104  fifoSetEngineContextMemDesc                slot 0x618  _nv020866rm          common=(no common implementation)
+  _nv003108rm  modrm0x87 (173)  families=GA102,GK104          slots=151 (0x080..0x538)
+      GA102  flcnWaitForResetToFinish                   slot 0x4b8  _nv021365rm          common=_nv036570rm
+      GK104  flcnBootstrapOS                            slot 0x358  _nv020978rm          common=_nv036519rm
+      GK104  flcnBootstrapWithNoLoader                  slot 0x378  _nv020988rm          common=_nv036477rm
+      GK104  flcnEnable                                 slot 0x3d8  _nv021062rm          common=_nv036336rm
+      GK104  flcnHaltEngine                             slot 0x510  _nv021110rm          common=_nv036733rm
+      GK104  flcnLoadUcode                              slot 0x3b0  _nv021170rm          common=_nv036682rm
+  _nv003141rm  modrm0x87 (133)  families=GK110                slots=124 (0x1c0..0x598)
+      GK110  lpwrInitializeDoublePrecisionState         slot 0x518  _nv029143rm          common=_nv036702rm
+  _nv003084rm  modrm0x83 (145)  families=GK104                slots=108 (0x498..0x840)
+      GK104  busIFBInit                                 slot 0x4a0  _nv013913rm          common=_nv036509rm
+  _nv003074rm  modrm0x87 (158)  families=GP100                slots=102 (0x1c0..0x4e8)
+      GP100  memsysEccConfigureAmap                     slot 0x3a0  _nv030133rm          common=_nv036438rm
+  _nv003079rm  modrm0x87 (147)  families=GM200                slots=100 (0x178..0x490)
+      GM200  acrHandlePsdl                              slot 0x2b0  _nv012696rm          common=_nv036584rm
+      GM200  acrUnlockRegions                           slot 0x270  _nv012730rm          common=_nv036436rm
+  _nv003061rm  modrm0x87 (142)  families=GP100                slots= 99 (0x1040..0x1358)
+      GP100  grCtxswPreemptionBind                      slot 0x1130  _nv023954rm          common=(no common implementation)
+  _nv003085rm  modrm0x87 (129)  families=GK104,GM200,GP100    slots= 98 (0x178..0x490)
+      GK104  busCreateFbSegment                         slot 0x438  _nv013792rm          common=_nv036505rm
+      GK104  busCreatePerfBuffer                        slot 0x450  _nv013797rm          common=_nv036417rm
+      GK104  busDestroyFbSegment                        slot 0x448  _nv013804rm          common=_nv036352rm
+      GK104  busDestroyPerfBuffer                       slot 0x458  _nv013815rm          common=(no common implementation)
+      GK104  busFlush                                   slot 0x410  _nv013828rm          common=_nv036459rm
+      GK104  busInitBar1                                slot 0x2b8  _nv013915rm          common=_nv036755rm
+      GK104  busInitInstBlk                             slot 0x2f0  _nv013928rm          common=_nv036501rm
+      GK104  busMapFbAperture                           slot 0x2a0  _nv013959rm          common=_nv036373rm
+      GK104  busPerfBufferInstBlkUpdate                 slot 0x460  _nv013971rm          common=_nv036379rm
+      GK104  busUnmapFbAperture                         slot 0x2a8  _nv014100rm          common=_nv036358rm
+      GK104  busUpdateRmAperture                        slot 0x320  _nv014113rm          common=_nv036673rm
+      GM200  busInitInstBlk                             slot 0x2f0  _nv013929rm          common=_nv036501rm
+      GP100  busInitInstBlk                             slot 0x2f0  _nv013930rm          common=_nv036501rm
+  _nv003107rm  modrm0x87 (145)  families=GK104,GK110          slots= 94 (0x6a8..0x9a0)
+      GK104  fifoChannelHwStateAlloc                    slot 0x8c0  _nv020256rm          common=(no common implementation)
+      GK104  fifoSetChannelInUse                        slot 0x958  _nv020862rm          common=(no common implementation)
+      GK104  fifoUnparkChannelFromEngine                slot 0x758  _nv020918rm          common=(no common implementation)
+      GK110  fifoSetChannelGroupInUse                   slot 0x960  _nv020861rm          common=(no common implementation)
+  _nv003060rm  modrm0x87 (145)  families=GK104                slots= 93 (0xd38..0x1038)
+      GK104  grWaitIdle                                 slot 0xde0  _nv025373rm          common=(no common implementation)
+      GK104  grWaitIdleForSwMethod                      slot 0xde8  _nv025371rm          common=(no common implementation)
+  _nv003109rm  modrm0x87 (69)   families=GA10X                slots= 56 (0x540..0x6f8)
+      GA10X  flcnCreateHsOvlSigBlob                     slot 0x6f0  _nv021003rm          common=(no common implementation)
+      GA10X  flcnLoadAndExecuteHsBinaryViaDma           slot 0x598  _nv021166rm          common=(no common implementation)
+  _nv003088rm  modrm0x87 (84)   families=GK104                slots= 39 (0x310..0x440)
+      GK104  secCanStartDHKeyExchange                   slot 0x408  _nv037459rm          common=(no common implementation)
+      GK104  secDHKeyExchangeSetup                      slot 0x380  _nv037474rm          common=_nv036388rm
+      GK104  secPokeDHKeyExchange                       slot 0x400  _nv037514rm          common=_nv036660rm
+
+=== 3. the operations more than one family installs ===
+  busInitInstBlk                             GK104=0x2f0 GM200=0x2f0 GP100=0x2f0  (same slot)
+  operations installed by more than one family at the same slot: 1
+  That is the test of whether the layout is shared: it is, and the
+  same operation lands on the same slot in every family that
+  installs it.
+
+=== 4. the slots with no common implementation ===
+  named per-chip slots: 40
+  of which the common map does not cover: 17
+    0x408  a named body exists only for GK104
+    0x458  a named body exists only for GK104
+    0x538  a named body exists only for GK104
+    0x540  a named body exists only for GK104
+    0x548  a named body exists only for GK104
+    0x598  a named body exists only for GA10X
+    0x5e8  a named body exists only for GK104
+    0x618  a named body exists only for GK104
+    0x6f0  a named body exists only for GA10X
+    0x758  a named body exists only for GK104
+    0x8c0  a named body exists only for GK104
+    0x958  a named body exists only for GK104
+    0x960  a named body exists only for GK110
+    0xde0  a named body exists only for GK104
+    0xde8  a named body exists only for GK104
+    0x1130  a named body exists only for GP100
+    0x1960  a named body exists only for TU102
+
+  A slot the common map does not cover has no implementation
+  shared by the generations, so each generation installs its own
+  body there.  The channel scheduler's slots are all in this
+  group, which is why the scheduler is per-chip in the 470.
+
+=== 5. the 580's HAL slot numbering does not carry over ===
+  The repository's 580-derived legacy HAL names two slots:
+    0x160  _nv040639rm  waits for PRI_FIFO_SPACE (0x100c80) nonzero
+    0x168  _nv040663rm  triggers, then waits for PRI_FIFO_EMPTY
+  slot 0x160: 580 _nv040639rm -- 470 _nv036622rm
+    sends an RM control message: True
+  slot 0x168: 580 _nv040663rm -- 470 _nv036377rm
+    sends an RM control message: True
+  The 470's slots at those offsets are RM-control-message
+  senders, not the PRI-FIFO wait and trigger.  The two drivers
+  have the same *kind* of structure -- a chip HAL object of
+  function-pointer slots -- but the slot-to-operation mapping
+  differs between the vintages, so a Kepler port cannot carry
+  the 580's slot numbering over.
+

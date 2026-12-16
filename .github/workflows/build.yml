@@ -1,0 +1,219 @@
+name: Build gate
+
+# Portable build/test gate for PRs and master. The repository ships no build or
+# test CI today; everything here runs on stock GitHub-hosted Ubuntu runners,
+# without a GPU and without the proprietary analysis artefacts.
+# The gate runs `make check`, `make modules` and the offline python tests, not tools/validate_all.sh.
+#
+# The gate runs on every pull request (opened, synchronize, reopened), on pushes
+# to master and on manual dispatch; there is no label or other condition on any
+# job. The check meant to be marked "required" in branch protection is
+# `build-gate`: an aggregate job that always runs and fails unless every other
+# job succeeded (a skipped or cancelled job counts as a failure). Require only
+# that name, not the individual jobs, so the matrix and job names can change.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same PR supersedes its run. Every other run gets its own
+  # group (keyed by the commit), so no master run can ever replace another.
+  group: build-gate-${{ (github.event_name == 'workflow_dispatch' && github.run_id) || (github.event_name == 'pull_request' && github.ref || github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-fixtures:
+    name: cargo fmt/clippy/lib tests + fixture gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install host tools used by the gates
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils \
+            bc bison flex libelf-dev dwarves zstd kmod
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          cargo --version
+          rustfmt --version
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: make check
+        run: make check
+
+  offline-python:
+    name: offline python tests (py${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # The offline suite imports tools/ modules that use PEP 604 unions
+      # (Path | None) at runtime, so it needs Python >= 3.10; 3.12 is what
+      # ubuntu-24.04 ships. Add 3.10 when the floor has to be proven again.
+      matrix:
+        python: ['3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      # Some offline checks compile Rust fixtures, so the matrix needs the
+      # pinned toolchain even though the gate itself is python-only.
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+      - name: Install python dependencies of the offline checks
+        run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
+      - name: unittest discover tests/offline
+        run: python3 -m unittest discover -s tests/offline -v
+
+  kernel-modules:
+    name: kernel module build (nvidia_rs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build deps and kernel headers
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils bc bison flex libelf-dev dwarves \
+            zstd kmod linux-headers-generic
+          hdr=$(ls -d /usr/src/linux-headers-*-generic 2>/dev/null | sort -V | tail -1)
+          test -n "$hdr" || { echo "no generic headers found"; ls -d /usr/src/linux-headers-* || true; exit 2; }
+          kv=${hdr##*/linux-headers-}
+          echo "headers: $hdr (kernel $kv)"
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=$kv" >> "$GITHUB_ENV"
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+      - name: make modules
+        run: make modules
+      - name: IBT rule status of this module
+        # make modules runs tools/check_kernel_module.py, which writes this
+        # report. A green job is not IBT coverage when the flag is false.
+        run: |
+          set -euo pipefail
+          ibt=$(python3 -c "import json; print(str(json.load(open('reports/kernel-module-codegen-validation.json'))['ibt_gate_enforced']).lower())")
+          echo "ibt_gate_enforced: $ibt"
+          if [ "$ibt" = true ]; then
+            echo "::notice title=IBT rule::ibt_gate_enforced=true: the IBT data-relocation rule was checked for this module."
+          else
+            echo "::notice title=IBT rule not enforced::ibt_gate_enforced=$ibt: this module check ran WITHOUT the IBT data-relocation rule. make check covers IBT only through checker fixtures, not through this module."
+          fi
+      - name: module metadata
+        run: |
+          set -euo pipefail
+          ko=kernel-open/nvidia_rs.ko
+          modinfo -F name "$ko"
+          vermagic=$(modinfo -F vermagic "$ko")
+          echo "vermagic: $vermagic"
+          built=${vermagic%% *}
+          test "$built" = "$KERNEL_UNAME" || { echo "module built for $built, headers are $KERNEL_UNAME"; exit 2; }
+
+  lint:
+    name: actionlint + ruff error subset
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install the pinned linters
+        run: python3 -m pip install --disable-pip-version-check -r requirements-ci.txt
+      # actionlint also runs the runner shellcheck on run: blocks. The
+      # kernel-modules job has an existing ls call on a glob (SC2012,
+      # info) that is deliberate and fine there, so that one rule is disabled
+      # here instead of touching the line.
+      - name: actionlint
+        env:
+          SHELLCHECK_OPTS: -e SC2012
+        run: actionlint
+      # Only syntax errors and undefined names (E9, F63, F7, F82); no style
+      # rules and no ruff format. reports/ and analysis/ hold recorded evidence.
+      # The 14 tools/ files below already fail F821 on master (1946 findings;
+      # per-file counts are in the commit message that added this list). They are
+      # a baseline, not an endorsement: fix a file, then delete its line here.
+      - name: ruff check (error subset)
+        run: |
+          set -euo pipefail
+          ruff check --select E9,F63,F7,F82 \
+            --extend-exclude reports --extend-exclude analysis \
+            --extend-exclude tools/check_gpu_acr_construct_binary.py \
+            --extend-exclude tools/check_gpu_acr_load_binary.py \
+            --extend-exclude tools/check_gpu_acr_unload_binary.py \
+            --extend-exclude tools/check_gpu_bar1_setup_binary.py \
+            --extend-exclude tools/check_gpu_falcon_ls_start_binary.py \
+            --extend-exclude tools/check_gpu_falcon_vaspace_binary.py \
+            --extend-exclude tools/check_gpu_pmu_fbq_binary.py \
+            --extend-exclude tools/check_gpu_pmu_level_binary.py \
+            --extend-exclude tools/check_gpu_pmu_ls_start_binary.py \
+            --extend-exclude tools/check_gpu_pmu_service_binary.py \
+            --extend-exclude tools/check_gpu_pmu_unbind_binary.py \
+            --extend-exclude tools/hbm_gate.py \
+            --extend-exclude tools/perf_bench.py \
+            --extend-exclude tools/pmu_original_environment.py
+
+  build-gate:
+    name: build-gate
+    runs-on: ubuntu-24.04
+    needs: [rust-and-fixtures, offline-python, kernel-modules, lint]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Fail unless every needed job succeeded
+        env:
+          NEEDS_RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "needed job results: $NEEDS_RESULTS"
+          test -n "$NEEDS_RESULTS" || exit 1
+          for r in $NEEDS_RESULTS; do
+            if [ "$r" != success ]; then
+              echo "build-gate: a needed job finished as '$r', not 'success'"
+              exit 1
+            fi
+          done

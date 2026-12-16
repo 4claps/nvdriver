@@ -2,11 +2,15 @@
 /* Opt-in Tegra194 internal GV11B (0x15b, nvidia,gv11b) platform driver shim. */
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 #include <limits.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 typedef int32_t s32;
+typedef int64_t s64;
 typedef uint32_t u32;
 typedef uint64_t u64;
 typedef uint64_t resource_size_t;
@@ -25,6 +29,12 @@ typedef uint64_t resource_size_t;
 #ifndef ENOMEM
 #define ENOMEM 12
 #endif
+#ifndef EAGAIN
+#define EAGAIN 11
+#endif
+#ifndef EBUSY
+#define EBUSY 16
+#endif
 #ifndef ENODEV
 #define ENODEV 19
 #endif
@@ -39,6 +49,9 @@ typedef uint64_t resource_size_t;
 #endif
 #ifndef ERANGE
 #define ERANGE 34
+#endif
+#ifndef EOPNOTSUPP
+#define EOPNOTSUPP 95
 #endif
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
@@ -69,6 +82,7 @@ typedef uint64_t resource_size_t;
 #define dev_info(dev, fmt, ...) ((void)(dev))
 #define dev_warn(dev, fmt, ...) ((void)(dev))
 #define dev_err(dev, fmt, ...) ((void)(dev))
+#define dev_crit(dev, fmt, ...) ((void)(dev))
 #define pr_info(fmt, ...) ((void)0)
 #define pr_err(fmt, ...) ((void)0)
 #define LINUX_VERSION_CODE 0x070306
@@ -84,7 +98,81 @@ typedef int irqreturn_t;
 typedef irqreturn_t (*irq_handler_t)(int, void *);
 typedef struct { int counter; } atomic_t;
 static inline int atomic_read(const atomic_t *v) { return v->counter; }
+static inline void atomic_set(atomic_t *v, int i) { v->counter = i; }
 static inline void atomic_inc(atomic_t *v) { v->counter++; }
+static inline int atomic_inc_return(atomic_t *v) { return ++v->counter; }
+typedef struct { s64 counter; } atomic64_t;
+static inline s64 atomic64_read(const atomic64_t *v) { return v->counter; }
+static inline void atomic64_inc(atomic64_t *v) { v->counter++; }
+#ifndef smp_mb
+#define smp_mb() ((void)0)
+#endif
+struct work_struct;
+typedef void (*work_func_t)(struct work_struct *work);
+struct work_struct {
+    work_func_t func;
+    bool pending;
+    unsigned long delay;
+};
+struct delayed_work {
+    struct work_struct work;
+};
+#define INIT_DELAYED_WORK(dw, f) \
+    do { (dw)->work.func = (f); (dw)->work.pending = false; (dw)->work.delay = 0UL; } while (0)
+static inline struct delayed_work *to_delayed_work(struct work_struct *w)
+{
+    return (struct delayed_work *)((char *)w - offsetof(struct delayed_work, work));
+}
+static inline unsigned long msecs_to_jiffies(unsigned int m) { return (unsigned long)m; }
+#define NV_RS_MOCK_WORK_SLOTS 8U
+static struct work_struct *nv_rs_mock_pending_works[NV_RS_MOCK_WORK_SLOTS];
+static inline bool schedule_delayed_work(struct delayed_work *dw, unsigned long delay)
+{
+    unsigned int i;
+
+    if (!dw || dw->work.pending)
+        return false;
+    dw->work.delay = delay;
+    for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
+        if (!nv_rs_mock_pending_works[i]) {
+            dw->work.pending = true;
+            nv_rs_mock_pending_works[i] = &dw->work;
+            return true;
+        }
+    }
+    return false;
+}
+static inline bool cancel_delayed_work_sync(struct delayed_work *dw)
+{
+    unsigned int i;
+    bool was_pending = false;
+
+    if (!dw)
+        return false;
+    for (i = 0; i < NV_RS_MOCK_WORK_SLOTS; i++) {
+        if (nv_rs_mock_pending_works[i] == &dw->work) {
+            nv_rs_mock_pending_works[i] = NULL;
+            was_pending = true;
+        }
+    }
+    dw->work.pending = false;
+    dw->work.delay = 0UL;
+    return was_pending;
+}
+#define NOTIFY_OK 0x0001
+enum gpd_on_off_notify {
+    GENPD_NOTIFY_PRE_OFF = 0,
+    GENPD_NOTIFY_OFF,
+    GENPD_NOTIFY_PRE_ON,
+    GENPD_NOTIFY_ON,
+};
+struct notifier_block;
+typedef int (*notifier_fn_t)(struct notifier_block *nb, unsigned long action, void *data);
+struct notifier_block {
+    notifier_fn_t notifier_call;
+    struct notifier_block *next;
+    int priority;
+};
 #include "platform_driver.h"
 #include "rmapi_node.h"
 
@@ -132,44 +220,149 @@ static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
     do { (flags) = 0; (lock)->locked = 1; } while (0)
 #define spin_unlock_irqrestore(lock, flags) \
     do { (void)(flags); (lock)->locked = 0; } while (0)
-static inline void usleep_range(unsigned long min, unsigned long max)
-{
-    (void)min;
-    (void)max;
-}
-
 struct of_device_id { const char *compatible; };
 struct resource { resource_size_t start; resource_size_t end; unsigned long flags; };
 static inline resource_size_t resource_size(const struct resource *r)
 {
     return (r && r->end >= r->start) ? (r->end - r->start + 1) : 0;
 }
+/* Coherent DMA pool: each alloc takes the first idle slot with enough capacity. */
+#define NV_RS_MOCK_DMA_SLOTS 6
+struct nv_rs_mock_dma_slot {
+    void *cpu;
+    dma_addr_t dma;
+    size_t cap;
+    size_t alloc_size;
+    bool live;
+};
 struct device {
     u64 dma_mask;
     bool pm_enabled;
     int pm_usage;
     bool mock_pm_stay_active;
+    bool mock_genpd_poweroff_fail;
+    int mock_resume_fail;
+    int mock_genpd_add_fail;
+    struct notifier_block *mock_genpd_nb;
+    void (*release)(struct device *dev);
+    bool mock_registered;
+    bool mock_pm_suspended;
+    int mock_refcount;
+    char mock_name[32];
     int mock_dev_refs;
     void *pm_domain;
     void *mock_inst_cpu;
     dma_addr_t mock_inst_dma;
+    size_t mock_inst_alloc_size;
     int mock_inst_allocs;
     int mock_inst_frees;
     bool mock_free_saw_bar2_unbound;
     bool mock_free_saw_pm_off;
+    bool mock_dma_coherent;
+    struct nv_rs_mock_dma_slot mock_dma[NV_RS_MOCK_DMA_SLOTS];
+    int mock_dma_allocs;
+    int mock_dma_frees;
 };
+struct generic_pm_domain {
+    struct notifier_block *power_notifiers;
+    bool mock_poweroff_fail;
+    int mock_add_fail;
+    int mock_remove_fail;
+    int mock_add_device_fail;
+    int mock_dev_remove_fail;
+    unsigned int attached_devs;
+};
+static int nv_rs_mock_pd_devs_live;
+struct completion { bool done; };
+#define DECLARE_COMPLETION_ONSTACK(name) struct completion name = { false }
+static inline void complete(struct completion *c) { if (c) c->done = true; }
+static bool nv_rs_mock_defer_pd_dev_release;
+static struct device *nv_rs_mock_deferred_release_dev;
+static int nv_rs_mock_deferred_release_runs;
+static int nv_rs_mock_release_mod_refs_seen;
+static inline struct generic_pm_domain *pd_to_genpd(void *pd)
+{
+    return (struct generic_pm_domain *)pd;
+}
+static inline void device_initialize(struct device *dev)
+{
+    if (dev) {
+        dev->mock_refcount = 1;
+        dev->mock_registered = false;
+    }
+}
+static inline int dev_set_name(struct device *dev, const char *fmt, ...)
+{
+    va_list ap;
+
+    if (!dev || !fmt)
+        return -EINVAL;
+    va_start(ap, fmt);
+    vsnprintf(dev->mock_name, sizeof(dev->mock_name), fmt, ap);
+    va_end(ap);
+    return 0;
+}
+static inline int device_add(struct device *dev)
+{
+    if (!dev)
+        return -EINVAL;
+    dev->mock_registered = true;
+    nv_rs_mock_pd_devs_live++;
+    return 0;
+}
 static inline struct device *get_device(struct device *dev)
 {
-    if (dev)
+    if (dev) {
         dev->mock_dev_refs++;
+        dev->mock_refcount++;
+    }
     return dev;
 }
 static inline void put_device(struct device *dev)
 {
-    if (dev && dev->mock_dev_refs > 0)
+    if (!dev)
+        return;
+    if (dev->mock_dev_refs > 0)
         dev->mock_dev_refs--;
+    if (dev->release && dev->mock_refcount > 0 && --dev->mock_refcount == 0) {
+        if (nv_rs_mock_defer_pd_dev_release && !nv_rs_mock_deferred_release_dev)
+            nv_rs_mock_deferred_release_dev = dev;
+        else
+            dev->release(dev);
+    }
+}
+static inline void wait_for_completion(struct completion *c)
+{
+    if (!c)
+        return;
+    while (!c->done && nv_rs_mock_deferred_release_dev) {
+        struct device *d = nv_rs_mock_deferred_release_dev;
+
+        nv_rs_mock_deferred_release_dev = NULL;
+        nv_rs_mock_release_mod_refs_seen = nv_rs_mock_module_refs;
+        nv_rs_mock_deferred_release_runs++;
+        d->release(d);
+    }
+    if (!c->done)
+        abort();
+}
+static inline void device_unregister(struct device *dev)
+{
+    if (!dev)
+        return;
+    if (dev->mock_registered) {
+        dev->mock_registered = false;
+        if (nv_rs_mock_pd_devs_live > 0)
+            nv_rs_mock_pd_devs_live--;
+        put_device(dev);
+    }
 }
 static void nv_rs_mock_record_dma_free(struct device *dev);
+enum dev_dma_attr { DEV_DMA_NOT_SUPPORTED, DEV_DMA_NON_COHERENT, DEV_DMA_COHERENT };
+static enum dev_dma_attr device_get_dma_attr(struct device *dev)
+{
+    return dev->mock_dma_coherent ? DEV_DMA_COHERENT : DEV_DMA_NON_COHERENT;
+}
 struct firmware {
     size_t size;
     const u8 *data;
@@ -203,21 +396,85 @@ static void release_firmware(const struct firmware *fw)
 }
 static void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, int gfp)
 {
+    unsigned int i;
+
     (void)gfp;
-    if (!dev || !dma_handle || !dev->mock_inst_cpu || size > NV_RS_GV11B_INST_BLOCK_BYTES)
+    if (!dev || !dma_handle)
+        return NULL;
+    for (i = 0; i < NV_RS_MOCK_DMA_SLOTS; i++) {
+        struct nv_rs_mock_dma_slot *slot = &dev->mock_dma[i];
+
+        if (slot->cpu && !slot->live && slot->cap >= size) {
+            slot->live = true;
+            slot->alloc_size = size;
+            *dma_handle = slot->dma;
+            dev->mock_dma_allocs++;
+            return slot->cpu;
+        }
+    }
+    /* No pool configured: hand out the single BAR2 instance-block page. */
+    if (!dev->mock_inst_cpu || size > NV_RS_GV11B_INST_BLOCK_BYTES)
         return NULL;
     *dma_handle = dev->mock_inst_dma;
+    dev->mock_inst_alloc_size = size;
     dev->mock_inst_allocs++;
     return dev->mock_inst_cpu;
 }
+/* Frees issued while the device is still runtime-active (GPU not yet powered down). */
+static int nv_rs_mock_dma_frees_powered;
 static void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr_t dma_handle)
 {
-    (void)size;
-    (void)dma_handle;
-    if (dev && cpu_addr && dev->mock_inst_frees < dev->mock_inst_allocs) {
+    unsigned int i;
+
+    if (!dev || !cpu_addr)
+        return;
+    if (dev->pm_usage > 0)
+        nv_rs_mock_dma_frees_powered++;
+    for (i = 0; i < NV_RS_MOCK_DMA_SLOTS; i++) {
+        struct nv_rs_mock_dma_slot *slot = &dev->mock_dma[i];
+
+        if (slot->live && slot->cpu == cpu_addr && slot->dma == dma_handle &&
+            slot->alloc_size == size) {
+            nv_rs_mock_record_dma_free(dev);
+            slot->live = false;
+            slot->alloc_size = 0;
+            dev->mock_dma_frees++;
+            return;
+        }
+    }
+    if (dev->mock_inst_frees < dev->mock_inst_allocs &&
+        dev->mock_inst_cpu &&
+        cpu_addr == dev->mock_inst_cpu &&
+        dma_handle == dev->mock_inst_dma &&
+        size == dev->mock_inst_alloc_size) {
         nv_rs_mock_record_dma_free(dev);
         dev->mock_inst_frees++;
     }
+}
+static int nv_rs_mock_kv_live;
+static void *kvmalloc(size_t size, int gfp)
+{
+    void *p;
+
+    (void)gfp;
+    p = malloc(size);
+    if (p)
+        nv_rs_mock_kv_live++;
+    return p;
+}
+static void kvfree(void *p)
+{
+    if (p) {
+        nv_rs_mock_kv_live--;
+        free(p);
+    }
+}
+static unsigned long nv_rs_mock_delay_us;
+static void udelay(unsigned long us) { nv_rs_mock_delay_us += us; }
+static void usleep_range(unsigned long min, unsigned long max)
+{
+    (void)max;
+    nv_rs_mock_delay_us += min;
 }
 struct nv_rs_mock_irq_slot {
     bool active;
@@ -347,8 +604,123 @@ static int nv_rs_gv11b_encode_bar2_bind(u64 dma_addr, u32 *out_reg)
                (u32)(dma_addr >> NV_RS_MOCK_BAR2_PTR_SHIFT);
     return 0;
 }
+static int nv_rs_mock_rmapi_registered;
+static int nv_rs_mock_hwmon_registered;
+/*
+ * Recording stand-ins for the Rust bring-up entry points. Register sequences are
+ * covered by the Rust tests in gv11b_platform.rs; these check the C side: the
+ * arguments it passes, that the regio callbacks reach BAR0, and rollback.
+ */
+#define NV_RS_MOCK_PROBE_REG 0x1000U
+struct nv_rs_mock_bringup {
+    int fb_calls, compose_calls, acr_calls, gr_calls;
+    int fb_rc, compose_rc, acr_rc, gr_rc;
+    bool fb_publish, acr_publish;
+    bool fb_regio_ok, acr_regio_ok, gr_regio_ok;
+    bool fb_saw_rmapi_unregistered, acr_saw_rmapi_unregistered, gr_saw_rmapi_unregistered;
+    struct nv_rs_gv11b_fb_cfg fb_cfg;
+    struct nv_rs_gv11b_sec_state sec;
+    struct nv_rs_gv11b_ls_fw ls;
+    u64 wpr_start, wpr_end;
+    size_t blob_cap;
+    u32 blob_size;
+    u64 acr_inst_dma, acr_blob_dma;
+    u32 acr_blob_size;
+    u8 acr_coherent;
+    bool acr_copy_ok;
+    struct nv_rs_gv11b_acr_status acr_status;
+    struct nv_rs_gv11b_gr_state gr_state;
+};
+static struct nv_rs_mock_bringup nv_rs_mock_bringup;
+static bool nv_rs_mock_regio_roundtrip(const struct nv_rs_gv11b_regio *io, u32 pattern)
+{
+    u32 v = 0;
+
+    if (!io || !io->read32 || !io->write32 || !io->delay_us)
+        return false;
+    io->delay_us(20U);
+    return io->write32(io->ctx, NV_RS_MOCK_PROBE_REG, pattern) == 0 &&
+           io->read32(io->ctx, NV_RS_MOCK_PROBE_REG, &v) == 0 && v == pattern;
+}
+static int nv_rs_gv11b_fb_bringup(const struct nv_rs_gv11b_regio *io,
+                                  const struct nv_rs_gv11b_fb_cfg *cfg,
+                                  struct nv_rs_gv11b_sec_state *out,
+                                  u8 *out_published)
+{
+    nv_rs_mock_bringup.fb_calls++;
+    if (!out_published)
+        return -EINVAL;
+    *out_published = 0U;
+    if (!cfg || !out)
+        return -EINVAL;
+    nv_rs_mock_bringup.fb_saw_rmapi_unregistered =
+        (nv_rs_mock_rmapi_registered == 0 && nv_rs_mock_hwmon_registered == 0);
+    nv_rs_mock_bringup.fb_regio_ok = nv_rs_mock_regio_roundtrip(io, 0x5a5a0001U);
+    nv_rs_mock_bringup.fb_cfg = *cfg;
+    if (nv_rs_mock_bringup.fb_publish)
+        *out_published = 1U;
+    if (nv_rs_mock_bringup.fb_rc < 0)
+        return nv_rs_mock_bringup.fb_rc;
+    *out = nv_rs_mock_bringup.sec;
+    return 0;
+}
+static int nv_rs_gv11b_compose_ls_blob(const struct nv_rs_gv11b_ls_fw *fw,
+                                       u64 wpr_start, u64 wpr_end,
+                                       u8 *out_blob, size_t out_cap, u32 *out_size)
+{
+    nv_rs_mock_bringup.compose_calls++;
+    if (!fw || !out_blob || !out_size)
+        return -EINVAL;
+    nv_rs_mock_bringup.ls = *fw;
+    nv_rs_mock_bringup.wpr_start = wpr_start;
+    nv_rs_mock_bringup.wpr_end = wpr_end;
+    nv_rs_mock_bringup.blob_cap = out_cap;
+    if (nv_rs_mock_bringup.compose_rc < 0)
+        return nv_rs_mock_bringup.compose_rc;
+    *out_size = nv_rs_mock_bringup.blob_size;
+    return 0;
+}
+static int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, size_t acr_len,
+                                   u64 inst_dma, u64 blob_dma, u32 blob_size, u8 coherent,
+                                   struct nv_rs_gv11b_acr_status *out, u8 *out_published)
+{
+    const struct firmware *fw = nv_rs_mock_fw_table[NV_RS_GV11B_FW_ACR];
+
+    nv_rs_mock_bringup.acr_calls++;
+    if (!out_published)
+        return -EINVAL;
+    *out_published = 0U;
+    if (!out || !acr)
+        return -EINVAL;
+    nv_rs_mock_bringup.acr_saw_rmapi_unregistered =
+        (nv_rs_mock_rmapi_registered == 0 && nv_rs_mock_hwmon_registered == 0);
+    nv_rs_mock_bringup.acr_regio_ok = nv_rs_mock_regio_roundtrip(io, 0x5a5a0002U);
+    nv_rs_mock_bringup.acr_copy_ok = fw && acr != fw->data && acr_len == fw->size &&
+                                   memcmp(acr, fw->data, acr_len) == 0;
+    nv_rs_mock_bringup.acr_inst_dma = inst_dma;
+    nv_rs_mock_bringup.acr_blob_dma = blob_dma;
+    nv_rs_mock_bringup.acr_blob_size = blob_size;
+    nv_rs_mock_bringup.acr_coherent = coherent;
+    if (nv_rs_mock_bringup.acr_publish)
+        *out_published = 1U;
+    if (nv_rs_mock_bringup.acr_rc == 0 || nv_rs_mock_bringup.acr_rc == -EIO)
+        *out = nv_rs_mock_bringup.acr_status;
+    return nv_rs_mock_bringup.acr_rc;
+}
+static int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io, struct nv_rs_gv11b_gr_state *out)
+{
+    nv_rs_mock_bringup.gr_calls++;
+    if (!out)
+        return -EINVAL;
+    nv_rs_mock_bringup.gr_saw_rmapi_unregistered =
+        (nv_rs_mock_rmapi_registered == 0 && nv_rs_mock_hwmon_registered == 0);
+    nv_rs_mock_bringup.gr_regio_ok = nv_rs_mock_regio_roundtrip(io, 0x5a5a0003U);
+    if (nv_rs_mock_bringup.gr_rc == 0 || nv_rs_mock_bringup.gr_rc == -EOPNOTSUPP)
+        *out = nv_rs_mock_bringup.gr_state;
+    return nv_rs_mock_bringup.gr_rc;
+}
 struct clk { int enabled; unsigned long rate_hz; };
-struct reset_control { int deasserted; };
+struct reset_control { int deasserted; int assert_rc; };
 struct platform_device {
     const char *name;
     struct device dev;
@@ -429,14 +801,129 @@ static inline struct reset_control *devm_reset_control_get_optional(struct devic
     return pdev->rst_gpu;
 }
 static inline int reset_control_deassert(struct reset_control *r) { if (r) r->deasserted = 1; return 0; }
-static inline int reset_control_assert(struct reset_control *r) { if (r) r->deasserted = 0; return 0; }
+static inline int reset_control_assert(struct reset_control *r)
+{
+    if (r && r->assert_rc < 0)
+        return r->assert_rc;
+    if (r)
+        r->deasserted = 0;
+    return 0;
+}
+static inline void pm_runtime_set_suspended(struct device *dev)
+{
+    if (dev) {
+        dev->mock_pm_suspended = true;
+        dev->pm_usage = 0;
+    }
+}
 static inline void pm_runtime_enable(struct device *dev) { dev->pm_enabled = true; }
 static inline void pm_runtime_disable(struct device *dev) { dev->pm_enabled = false; }
-static inline int pm_runtime_resume_and_get(struct device *dev) { dev->pm_usage++; return 0; }
-static inline void pm_runtime_put_sync(struct device *dev) { if (dev->pm_usage > 0) dev->pm_usage--; }
+static inline void nv_rs_mock_genpd_notify_all(struct generic_pm_domain *genpd, unsigned long action)
+{
+    struct notifier_block *nb;
+
+    if (!genpd)
+        return;
+    for (nb = genpd->power_notifiers; nb != NULL; nb = nb->next) {
+        if (nb->notifier_call)
+            nb->notifier_call(nb, action, NULL);
+    }
+}
+static void (*nv_rs_mock_before_resume_hook)(struct device *dev);
+static inline int pm_runtime_resume_and_get(struct device *dev)
+{
+    if (nv_rs_mock_before_resume_hook)
+        nv_rs_mock_before_resume_hook(dev);
+    if (dev->mock_resume_fail < 0)
+        return dev->mock_resume_fail;
+    if (dev->pm_usage == 0 && dev->pm_domain) {
+        struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
+
+        nv_rs_mock_genpd_notify_all(genpd, GENPD_NOTIFY_PRE_ON);
+        nv_rs_mock_genpd_notify_all(genpd, GENPD_NOTIFY_ON);
+    }
+    dev->pm_usage++;
+    return 0;
+}
+static inline void pm_runtime_put_sync(struct device *dev)
+{
+    if (dev->pm_usage > 0) {
+        dev->pm_usage--;
+        if (dev->pm_usage == 0 && !dev->mock_pm_stay_active && dev->pm_domain) {
+            struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
+
+            if (!dev->mock_genpd_poweroff_fail && !genpd->mock_poweroff_fail)
+                nv_rs_mock_genpd_notify_all(genpd, GENPD_NOTIFY_OFF);
+        }
+    }
+}
 static inline bool pm_runtime_status_suspended(struct device *dev)
 {
     return dev && dev->pm_usage == 0 && !dev->mock_pm_stay_active;
+}
+static inline int pm_genpd_add_device(struct generic_pm_domain *genpd, struct device *dev)
+{
+    if (!genpd || !dev || dev->pm_domain)
+        return -EINVAL;
+    if (genpd->mock_add_device_fail < 0)
+        return genpd->mock_add_device_fail;
+    dev->pm_domain = genpd;
+    genpd->attached_devs++;
+    return 0;
+}
+static inline int pm_genpd_remove_device(struct device *dev)
+{
+    struct generic_pm_domain *genpd;
+
+    if (!dev || !dev->pm_domain)
+        return -EINVAL;
+    genpd = pd_to_genpd(dev->pm_domain);
+    if (genpd->mock_dev_remove_fail < 0)
+        return genpd->mock_dev_remove_fail;
+    if (genpd->attached_devs > 0)
+        genpd->attached_devs--;
+    dev->pm_domain = NULL;
+    return 0;
+}
+static inline int dev_pm_genpd_add_notifier(struct device *dev, struct notifier_block *nb)
+{
+    struct generic_pm_domain *genpd;
+
+    if (!dev || !dev->pm_domain || !nb)
+        return -EINVAL;
+    if (dev->mock_genpd_add_fail < 0)
+        return dev->mock_genpd_add_fail;
+    genpd = pd_to_genpd(dev->pm_domain);
+    if (genpd->mock_add_fail < 0)
+        return genpd->mock_add_fail;
+    if (dev->mock_genpd_nb)
+        return -EBUSY;
+    nb->next = genpd->power_notifiers;
+    genpd->power_notifiers = nb;
+    dev->mock_genpd_nb = nb;
+    return 0;
+}
+static inline int dev_pm_genpd_remove_notifier(struct device *dev)
+{
+    struct generic_pm_domain *genpd;
+    struct notifier_block **link;
+
+    if (!dev || !dev->pm_domain || !dev->mock_genpd_nb)
+        return -EINVAL;
+    genpd = pd_to_genpd(dev->pm_domain);
+    if (genpd->mock_remove_fail < 0)
+        return genpd->mock_remove_fail;
+    link = &genpd->power_notifiers;
+    while (*link) {
+        if (*link == dev->mock_genpd_nb) {
+            *link = (*link)->next;
+            dev->mock_genpd_nb->next = NULL;
+            dev->mock_genpd_nb = NULL;
+            return 0;
+        }
+        link = &(*link)->next;
+    }
+    return -ENOENT;
 }
 static inline int platform_get_irq(struct platform_device *pdev, unsigned int num)
 {
@@ -483,7 +970,6 @@ static inline void platform_driver_unregister(struct platform_driver *drv)
     if (nv_rs_mock_plat_registered > 0)
         nv_rs_mock_plat_registered--;
 }
-static int nv_rs_mock_rmapi_registered;
 static int nv_rs_mock_rmapi_add_fail;
 static int nv_rs_mock_rmapi_early_read_rc;
 static u32 nv_rs_mock_rmapi_early_boot42;
@@ -624,6 +1110,7 @@ static int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
 #else
 #include <linux/atomic.h>
 #include <linux/clk.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -631,18 +1118,24 @@ static int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kref.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/version.h>
+#include <linux/workqueue.h>
 #include "hwmon_adapter.h"
 #include "platform_driver.h"
 #include "rmapi_node.h"
@@ -652,6 +1145,18 @@ extern int nv_rs_gv11b_validate_falcon_desc(const u8 *bytes, size_t len, u32 *ou
 extern int nv_rs_gv11b_validate_pmu_desc(const u8 *bytes, size_t len, size_t image_len, u32 *out_image_size);
 extern int nv_rs_gv11b_validate_netlist(const u8 *bytes, size_t len, u32 *out_regions);
 extern int nv_rs_gv11b_encode_bar2_bind(u64 inst_dma, u32 *out_reg);
+extern int nv_rs_gv11b_fb_bringup(const struct nv_rs_gv11b_regio *io,
+                                  const struct nv_rs_gv11b_fb_cfg *cfg,
+                                  struct nv_rs_gv11b_sec_state *out,
+                                  u8 *out_published);
+extern int nv_rs_gv11b_compose_ls_blob(const struct nv_rs_gv11b_ls_fw *fw,
+                                       u64 wpr_start, u64 wpr_end,
+                                       u8 *out_blob, size_t out_cap, u32 *out_size);
+extern int nv_rs_gv11b_acr_run_pmu(const struct nv_rs_gv11b_regio *io, u8 *acr, size_t acr_len,
+                                   u64 inst_dma, u64 blob_dma, u32 blob_size, u8 coherent,
+                                   struct nv_rs_gv11b_acr_status *out, u8 *out_published);
+extern int nv_rs_gv11b_gr_bringup(const struct nv_rs_gv11b_regio *io,
+                                  struct nv_rs_gv11b_gr_state *out);
 extern int nv_rs_gv11b_dvfs_hwmon_sample(u32 gpc_khz, u32 power_cap_mw,
                                          u32 *out_gpc_mhz, u64 *out_cap_uw,
                                          s32 *out_tmax_mc, s32 *out_tcrit_mc,
@@ -669,6 +1174,8 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
 #undef NV_RS_GV11B_FW_PATH_ENTRY
     _Static_assert(sizeof(paths) / sizeof(paths[0]) == NV_RS_GV11B_FW_COUNT,
                    "NV_RS_GV11B_FW_FILES must list NV_RS_GV11B_FW_COUNT entries");
+    _Static_assert(NV_RS_GV11B_FW_NETLIST + 1 == NV_RS_GV11B_FW_COUNT,
+                   "enum nv_rs_gv11b_fw_idx must cover NV_RS_GV11B_FW_FILES");
 
     return (idx < NV_RS_GV11B_FW_COUNT) ? paths[idx] : NULL;
 }
@@ -679,10 +1186,12 @@ static const char *nv_rs_gv11b_fw_path(unsigned int idx)
 #define NV_RS_GV11B_SIG_BYTES  108U
 #define NV_RS_GV11B_PMU_BL_MAX (64U * 1024U)
 #define NV_RS_PBUS_BIND_POLL_LIMIT 1000U
-#define NV_RS_GV11B_BRINGUP_MAX    2U
+#define NV_RS_GV11B_BRINGUP_MAX    5U
 #define NV_RS_GV11B_HWMON_POWER_CAP_MW 15000U
 #define NV_RS_GV11B_HWMON_TEMP_MAX_C   95U
 #define NV_RS_GV11B_HWMON_TEMP_CRIT_C  105U
+/* Documentation/timers/timers-howto: busy-wait below 10 us, sleep above. */
+#define NV_RS_PLAT_SLEEP_MIN_US 10U
 
 static bool tegra_gv11b = false;
 module_param(tegra_gv11b, bool, 0400);
@@ -692,15 +1201,36 @@ MODULE_PARM_DESC(tegra_gv11b,
 static unsigned int tegra_gv11b_bringup = 0;
 module_param(tegra_gv11b_bringup, uint, 0400);
 MODULE_PARM_DESC(tegra_gv11b_bringup,
-                 "Tegra194 GV11B bring-up level (0=probe+rmapi+hwmon, 1=+fw+bar2_inst+irq, 2=+bar2_bind; default: 0)");
+                 "Tegra194 GV11B bring-up level (0=probe+rmapi+hwmon, 1=+fw+bar2_inst+irq, 2=+bar2_bind, "
+                 "3=+privring/fb/mmu/wpr1_probe, 4=+pmu_hs_acr(fecs/gpccs), 5=+gr_deltas/ctxsw/ecc; default: 0)");
 
-/* Bookkeeping for a BAR2 instance block kept pinned until a GPU stop is confirmed. */
+/* Bookkeeping for DMA buffers kept pinned until a GPU stop/reset is confirmed. */
 struct nv_rs_retained_inst {
     struct nv_rs_retained_inst *next;
     struct device *dev;
     void *cpu;
     dma_addr_t dma;
+    size_t size;
+    bool require_reset;
     bool module_ref;
+};
+
+/* Per-device genpd OFF watch; owns a virtual pd_dev so detach of pdev->dev cannot drop it. */
+struct nv_rs_genpd_watch {
+    struct nv_rs_genpd_watch *next;
+    struct device *dev_key;       /* lookup key (non-owning when !active) */
+    struct device *dev;           /* get_device() ref held ONLY while active */
+    struct device *pd_dev;        /* virtual device attached to genpd while active */
+    struct notifier_block nb;
+    struct delayed_work reclaim_work;
+    atomic_t bound;               /* 1 while owned by a probed nv_rs_platform_gpu */
+    atomic_t domain_off;          /* 1 while latest genpd notice is OFF; cleared on PRE_ON/ON */
+    atomic64_t off_seq;           /* monotonic count of GENPD_NOTIFY_OFF deliveries */
+    s64 retained_off_seq;         /* off_seq when retained DMA was kept or last reclaimed */
+    bool nb_registered;           /* true while nb is linked on genpd power_notifiers */
+    bool pd_attached;             /* true while pd_dev is attached to genpd & registered */
+    bool module_ref;              /* true while holding THIS_MODULE ref for nb or pd_dev */
+    bool exiting;                 /* true while module exit is draining watches */
 };
 
 struct nv_rs_platform_gpu {
@@ -733,6 +1263,39 @@ struct nv_rs_platform_gpu {
     bool bar2_bound;
     bool irq_hw_owned;
     bool irq_stopping;
+    bool dma_coherent;
+    bool bringup_strict_stop;
+    bool retained_reset_in_quiesce;
+    /* Sysmem pages referenced by FB/MMU registers once programmed. */
+    void *fb_flush_cpu;
+    dma_addr_t fb_flush_dma;
+    struct nv_rs_retained_inst *fb_flush_rec;
+    void *fb_dbg_wr_cpu;
+    dma_addr_t fb_dbg_wr_dma;
+    struct nv_rs_retained_inst *fb_dbg_wr_rec;
+    void *fb_dbg_rd_cpu;
+    dma_addr_t fb_dbg_rd_dma;
+    struct nv_rs_retained_inst *fb_dbg_rd_rec;
+    struct nv_rs_gv11b_sec_state sec;
+    bool fb_dma_published;
+    bool fb_ready;
+    /* PMU instance block and non-WPR LS blob DMA'd by the HS ACR. */
+    void *pmu_inst_cpu;
+    dma_addr_t pmu_inst_dma;
+    struct nv_rs_retained_inst *pmu_inst_rec;
+    void *acr_blob_cpu;
+    dma_addr_t acr_blob_dma;
+    struct nv_rs_retained_inst *acr_blob_rec;
+    size_t acr_blob_cap;
+    u32 acr_blob_size;
+    struct nv_rs_gv11b_acr_status acr_status;
+    bool acr_dma_published;
+    bool acr_done;
+    /* PMU reset never confirmed: PMU DMA buffers must outlive this device. */
+    bool acr_dma_pinned;
+    /* GR bring-up state. */
+    struct nv_rs_gv11b_gr_state gr;
+    bool gr_ready;
     bool irq_stall_registered;
     bool irq_nonstall_registered;
     spinlock_t irq_lock;
@@ -742,6 +1305,8 @@ struct nv_rs_platform_gpu {
     u32 irq_stuck_nonstall;
     atomic_t irq_events;
     bool pm_active;
+    struct nv_rs_genpd_watch *genpd_watch;
+    bool genpd_nb_registered;
     bool clk_gpu_on;
     bool clk_pwr_on;
     bool clk_fuse_on;
@@ -751,13 +1316,34 @@ struct nv_rs_platform_gpu {
     bool removed;
 };
 
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+struct nv_rs_genpd_pd_dev {
+    struct device dev;
+    struct completion *released;
+};
+#endif
+
 #ifdef NV_RS_PLATFORM_HOST_FIXTURE
 static struct nv_rs_platform_gpu nv_rs_mock_gpu_slot;
 static bool nv_rs_mock_gpu_in_use;
-#define NV_RS_MOCK_REC_POOL 16U
+#define NV_RS_MOCK_REC_POOL 32U
 static struct nv_rs_retained_inst nv_rs_mock_rec_pool[NV_RS_MOCK_REC_POOL];
 static bool nv_rs_mock_rec_used[NV_RS_MOCK_REC_POOL];
 static int nv_rs_mock_recs_live;
+#define NV_RS_MOCK_WATCH_POOL 8U
+static struct nv_rs_genpd_watch nv_rs_mock_watch_pool[NV_RS_MOCK_WATCH_POOL];
+static bool nv_rs_mock_watch_used[NV_RS_MOCK_WATCH_POOL];
+static int nv_rs_mock_watches_live;
+#define NV_RS_MOCK_PD_DEV_POOL 8U
+static struct nv_rs_genpd_pd_dev nv_rs_mock_pd_dev_pool[NV_RS_MOCK_PD_DEV_POOL];
+static bool nv_rs_mock_pd_dev_used[NV_RS_MOCK_PD_DEV_POOL];
+_Static_assert(sizeof(struct nv_rs_genpd_watch) != sizeof(struct nv_rs_retained_inst) &&
+               sizeof(struct nv_rs_genpd_pd_dev) != sizeof(struct nv_rs_retained_inst) &&
+               sizeof(struct nv_rs_genpd_pd_dev) != sizeof(struct nv_rs_genpd_watch) &&
+               sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_genpd_pd_dev) &&
+               sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_genpd_watch) &&
+               sizeof(struct nv_rs_platform_gpu) != sizeof(struct nv_rs_retained_inst),
+               "host fixture pool allocator distinguishes structs by size");
 static void *nv_rs_mock_alloc(size_t sz)
 {
     unsigned char *p = (unsigned char *)&nv_rs_mock_gpu_slot;
@@ -770,6 +1356,27 @@ static void *nv_rs_mock_alloc(size_t sz)
                 nv_rs_mock_rec_used[i] = true;
                 nv_rs_mock_recs_live++;
                 return &nv_rs_mock_rec_pool[i];
+            }
+        }
+        return NULL;
+    }
+    if (sz == sizeof(struct nv_rs_genpd_watch)) {
+        for (i = 0; i < NV_RS_MOCK_WATCH_POOL; i++) {
+            if (!nv_rs_mock_watch_used[i]) {
+                memset(&nv_rs_mock_watch_pool[i], 0, sizeof(nv_rs_mock_watch_pool[i]));
+                nv_rs_mock_watch_used[i] = true;
+                nv_rs_mock_watches_live++;
+                return &nv_rs_mock_watch_pool[i];
+            }
+        }
+        return NULL;
+    }
+    if (sz == sizeof(struct nv_rs_genpd_pd_dev)) {
+        for (i = 0; i < NV_RS_MOCK_PD_DEV_POOL; i++) {
+            if (!nv_rs_mock_pd_dev_used[i]) {
+                memset(&nv_rs_mock_pd_dev_pool[i], 0, sizeof(nv_rs_mock_pd_dev_pool[i]));
+                nv_rs_mock_pd_dev_used[i] = true;
+                return &nv_rs_mock_pd_dev_pool[i];
             }
         }
         return NULL;
@@ -792,6 +1399,16 @@ static void nv_rs_mock_free(void *p)
             nv_rs_mock_rec_used[i] = false;
             nv_rs_mock_recs_live--;
         }
+    }
+    for (i = 0; i < NV_RS_MOCK_WATCH_POOL; i++) {
+        if (p == &nv_rs_mock_watch_pool[i] && nv_rs_mock_watch_used[i]) {
+            nv_rs_mock_watch_used[i] = false;
+            nv_rs_mock_watches_live--;
+        }
+    }
+    for (i = 0; i < NV_RS_MOCK_PD_DEV_POOL; i++) {
+        if (p == &nv_rs_mock_pd_dev_pool[i] && nv_rs_mock_pd_dev_used[i])
+            nv_rs_mock_pd_dev_used[i] = false;
     }
 }
 #endif
@@ -860,27 +1477,77 @@ static int nv_rs_platform_unbind_bar2(struct nv_rs_platform_gpu *g)
 
 static DEFINE_MUTEX(nv_rs_retained_lock);
 static struct nv_rs_retained_inst *nv_rs_retained_head;
+static DEFINE_MUTEX(nv_rs_genpd_watch_lock);
+static struct nv_rs_genpd_watch *nv_rs_genpd_watches;
 
-/* Moves g's instance block into the retained list; g->inst_rec is always allocated with the block. */
-static void nv_rs_platform_retain_inst(struct nv_rs_platform_gpu *g)
+static bool nv_rs_platform_has_retained_reset_locked(const struct device *dev)
 {
-    struct nv_rs_retained_inst *e = g->inst_rec;
+    const struct nv_rs_retained_inst *e;
 
+    for (e = nv_rs_retained_head; e != NULL; e = e->next) {
+        if ((!dev || e->dev == dev) && e->require_reset)
+            return true;
+    }
+    return false;
+}
+
+static bool nv_rs_platform_has_retained_reset(const struct device *dev)
+{
+    bool found;
+
+    mutex_lock(&nv_rs_retained_lock);
+    found = nv_rs_platform_has_retained_reset_locked(dev);
+    mutex_unlock(&nv_rs_retained_lock);
+    return found;
+}
+
+static bool nv_rs_platform_has_stop_provider(const struct nv_rs_platform_gpu *g)
+{
+    return g && (g->rst_gpu != NULL || g->genpd_nb_registered);
+}
+
+/* Moves a DMA buffer into the retained list; *rec is always pre-allocated with the buffer. */
+static void nv_rs_platform_retain_dma(struct nv_rs_platform_gpu *g,
+                                      struct nv_rs_retained_inst **rec,
+                                      void **cpu, dma_addr_t *dma,
+                                      size_t size, bool require_reset)
+{
+    struct nv_rs_retained_inst *e = *rec;
+
+    if (!*cpu) {
+        kfree(e);
+        *rec = NULL;
+        *dma = 0;
+        return;
+    }
     e->dev = get_device(&g->pdev->dev);
-    e->cpu = g->inst_cpu;
-    e->dma = g->inst_dma;
+    e->cpu = *cpu;
+    e->dma = *dma;
+    e->size = size;
+    e->require_reset = require_reset;
     /*
      * Pin the module so unload cannot drop the record before a confirmed stop releases it. This only
      * fails once module exit has begun; nv_rs_platform_driver_unregister() then makes the final call.
      */
     e->module_ref = try_module_get(THIS_MODULE);
+    if (require_reset)
+        g->retained_reset_in_quiesce = true;
     mutex_lock(&nv_rs_retained_lock);
     e->next = nv_rs_retained_head;
     nv_rs_retained_head = e;
     mutex_unlock(&nv_rs_retained_lock);
-    g->inst_rec = NULL;
-    g->inst_cpu = NULL;
-    g->inst_dma = 0;
+    *rec = NULL;
+    *cpu = NULL;
+    *dma = 0;
+}
+
+/* Moves g's BAR2 instance block into the retained list; g->inst_rec is always allocated with it. */
+static void nv_rs_platform_retain_inst(struct nv_rs_platform_gpu *g)
+{
+    bool require_reset = g->bringup_strict_stop || g->fb_dma_published || g->acr_dma_published;
+
+    nv_rs_platform_retain_dma(g, &g->inst_rec, &g->inst_cpu, &g->inst_dma,
+                              NV_RS_GV11B_INST_BLOCK_BYTES, require_reset);
     g->bar2_block_reg = 0;
     g->bar2_bound = false;
 }
@@ -893,14 +1560,15 @@ static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_s
     link = &nv_rs_retained_head;
     while (*link) {
         struct nv_rs_retained_inst *e = *link;
+        bool skip = e->require_reset ? !force_stopped :
+                    (!force_stopped && !pm_runtime_status_suspended(e->dev));
 
-        if ((dev && e->dev != dev) ||
-            (!force_stopped && !pm_runtime_status_suspended(e->dev))) {
+        if ((dev && e->dev != dev) || skip) {
             link = &e->next;
             continue;
         }
         *link = e->next;
-        dma_free_coherent(e->dev, NV_RS_GV11B_INST_BLOCK_BYTES, e->cpu, e->dma);
+        dma_free_coherent(e->dev, e->size, e->cpu, e->dma);
         put_device(e->dev);
         if (e->module_ref)
             module_put(THIS_MODULE);
@@ -909,21 +1577,324 @@ static void nv_rs_platform_reclaim_retained_for(struct device *dev, bool force_s
     mutex_unlock(&nv_rs_retained_lock);
 }
 
+static void nv_rs_platform_free_bringup_dma(struct nv_rs_platform_gpu *g, bool stop_confirmed);
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+static void nv_rs_genpd_pd_dev_destroy(struct device *pd_dev, bool added);
+#endif
+
+static bool nv_rs_platform_genpd_watch_teardown_locked(struct nv_rs_genpd_watch *w)
+{
+    if (!w || (!w->nb_registered && !w->pd_attached))
+        return true;
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+    {
+        int ret;
+
+        if (w->nb_registered) {
+            ret = dev_pm_genpd_remove_notifier(w->pd_dev);
+            if (ret != 0) {
+                dev_warn(w->dev ? w->dev : w->pd_dev,
+                         "nvidia_rs: GV11B dev_pm_genpd_remove_notifier failed (%d); keeping genpd watch pinned\n",
+                         ret);
+                return false;
+            }
+            w->nb_registered = false;
+        }
+        if (w->pd_attached) {
+            ret = pm_genpd_remove_device(w->pd_dev);
+            if (ret != 0) {
+                dev_warn(w->dev ? w->dev : w->pd_dev,
+                         "nvidia_rs: GV11B pm_genpd_remove_device failed (%d); keeping virtual pd_dev alive for retry\n",
+                         ret);
+                return false;
+            }
+            pm_runtime_disable(w->pd_dev);
+            nv_rs_genpd_pd_dev_destroy(w->pd_dev, true);
+            w->pd_dev = NULL;
+            w->pd_attached = false;
+        }
+        return true;
+    }
+#else
+    return true;
+#endif
+}
+
+#if defined(CONFIG_PM_GENERIC_DOMAINS) || defined(NV_RS_PLATFORM_HOST_FIXTURE)
+static atomic_t nv_rs_genpd_watch_seq;
+
+static void nv_rs_genpd_pd_dev_release(struct device *dev)
+{
+    struct nv_rs_genpd_pd_dev *pd = container_of(dev, struct nv_rs_genpd_pd_dev, dev);
+    struct completion *done = pd->released;
+
+    kfree(pd);
+    if (done)
+        complete(done);
+}
+
+static void nv_rs_genpd_pd_dev_destroy(struct device *pd_dev, bool added)
+{
+    struct nv_rs_genpd_pd_dev *pd = container_of(pd_dev, struct nv_rs_genpd_pd_dev, dev);
+    DECLARE_COMPLETION_ONSTACK(released);
+
+    pd->released = &released;
+    if (added)
+        device_unregister(pd_dev);
+    else
+        put_device(pd_dev);
+    wait_for_completion(&released);
+}
+
+static int nv_rs_platform_genpd_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+    struct nv_rs_genpd_watch *w = container_of(nb, struct nv_rs_genpd_watch, nb);
+
+    (void)data;
+    if (action == GENPD_NOTIFY_OFF) {
+        atomic_set(&w->domain_off, 1);
+        atomic64_inc(&w->off_seq);
+        smp_mb();
+        if (atomic_read(&w->bound) == 0)
+            schedule_delayed_work(&w->reclaim_work, 0);
+    } else if (action == GENPD_NOTIFY_ON || action == GENPD_NOTIFY_PRE_ON) {
+        atomic_set(&w->domain_off, 0);
+    }
+    return NOTIFY_OK;
+}
+
+static void nv_rs_platform_genpd_reclaim_work(struct work_struct *work)
+{
+    struct nv_rs_genpd_watch *w =
+        container_of(to_delayed_work(work), struct nv_rs_genpd_watch, reclaim_work);
+    struct device *drop_dev = NULL;
+    bool drop_mod = false;
+    s64 seq;
+
+    mutex_lock(&nv_rs_genpd_watch_lock);
+    if (atomic_read(&w->bound) != 0 || (!w->nb_registered && !w->pd_attached)) {
+        mutex_unlock(&nv_rs_genpd_watch_lock);
+        return;
+    }
+    if (w->nb_registered) {
+        seq = atomic64_read(&w->off_seq);
+        if (seq != w->retained_off_seq) {
+            nv_rs_platform_reclaim_retained_for(w->dev, true);
+            w->retained_off_seq = seq;
+        } else if (nv_rs_platform_has_retained_reset(w->dev)) {
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return;
+        }
+    }
+    if (nv_rs_platform_genpd_watch_teardown_locked(w)) {
+        drop_dev = w->dev;
+        w->dev = NULL;
+        drop_mod = w->module_ref;
+        w->module_ref = false;
+    } else if (!w->exiting) {
+        /* pm_genpd_remove_device() can fail transiently (e.g. -EAGAIN during system sleep
+         * prepare) after notifier removal: keep retrying detach without requiring rebind. */
+        schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
+    }
+    mutex_unlock(&nv_rs_genpd_watch_lock);
+    if (drop_dev)
+        put_device(drop_dev);
+    if (drop_mod)
+        module_put(THIS_MODULE);
+}
+
+static void nv_rs_platform_genpd_reclaim_if_off(struct nv_rs_platform_gpu *g)
+{
+    struct nv_rs_genpd_watch *w;
+    s64 seq;
+
+    if (!g || !g->pdev || !g->genpd_watch)
+        return;
+    w = g->genpd_watch;
+    mutex_lock(&nv_rs_genpd_watch_lock);
+    if (w->nb_registered) {
+        seq = atomic64_read(&w->off_seq);
+        if (seq != w->retained_off_seq) {
+            nv_rs_platform_reclaim_retained_for(&g->pdev->dev, true);
+            w->retained_off_seq = seq;
+        }
+    }
+    mutex_unlock(&nv_rs_genpd_watch_lock);
+}
+
+static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
+{
+    struct device *dev = &g->pdev->dev;
+    struct nv_rs_genpd_watch *w;
+    struct device *pd_dev;
+    struct device *drop_dev = NULL;
+    bool drop_mod = false;
+    int err;
+    s64 seq;
+
+    mutex_lock(&nv_rs_genpd_watch_lock);
+    for (w = nv_rs_genpd_watches; w != NULL; w = w->next) {
+        if (w->dev_key == dev)
+            break;
+    }
+    if (!w) {
+        w = kzalloc(sizeof(*w), GFP_KERNEL);
+        if (!w) {
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return -ENOMEM;
+        }
+        w->dev_key = dev;
+        w->nb.notifier_call = nv_rs_platform_genpd_notify;
+        INIT_DELAYED_WORK(&w->reclaim_work, nv_rs_platform_genpd_reclaim_work);
+        w->next = nv_rs_genpd_watches;
+        nv_rs_genpd_watches = w;
+    }
+    w->exiting = false;
+    atomic_set(&w->bound, 1);
+    mutex_unlock(&nv_rs_genpd_watch_lock);
+
+    cancel_delayed_work_sync(&w->reclaim_work);
+
+    mutex_lock(&nv_rs_genpd_watch_lock);
+    if (w->nb_registered) {
+        seq = atomic64_read(&w->off_seq);
+        if (seq != w->retained_off_seq) {
+            nv_rs_platform_reclaim_retained_for(dev, true);
+            w->retained_off_seq = seq;
+        }
+    } else if (w->pd_attached) {
+        atomic_set(&w->domain_off, 0);
+        w->retained_off_seq = atomic64_read(&w->off_seq);
+        err = dev_pm_genpd_add_notifier(w->pd_dev, &w->nb);
+        if (err != 0) {
+            if (nv_rs_platform_genpd_watch_teardown_locked(w)) {
+                drop_dev = w->dev;
+                w->dev = NULL;
+                drop_mod = w->module_ref;
+                w->module_ref = false;
+                atomic_set(&w->bound, 0);
+            } else {
+                atomic_set(&w->bound, 0);
+                if (!w->exiting)
+                    schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
+            }
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            if (drop_dev)
+                put_device(drop_dev);
+            if (drop_mod)
+                module_put(THIS_MODULE);
+            return err;
+        }
+        w->nb_registered = true;
+    } else {
+        struct nv_rs_genpd_pd_dev *pd;
+
+        atomic_set(&w->domain_off, 0);
+        w->retained_off_seq = atomic64_read(&w->off_seq);
+        pd = kzalloc(sizeof(*pd), GFP_KERNEL);
+        if (!pd) {
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return -ENOMEM;
+        }
+        pd_dev = &pd->dev;
+        device_initialize(pd_dev);
+        pd_dev->release = nv_rs_genpd_pd_dev_release;
+        err = dev_set_name(pd_dev, "nv_rs_genpd_%u",
+                           (unsigned int)atomic_inc_return(&nv_rs_genpd_watch_seq));
+        if (err < 0) {
+            nv_rs_genpd_pd_dev_destroy(pd_dev, false);
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return err;
+        }
+        err = device_add(pd_dev);
+        if (err < 0) {
+            nv_rs_genpd_pd_dev_destroy(pd_dev, false);
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return err;
+        }
+        pm_runtime_set_suspended(pd_dev);
+        pm_runtime_enable(pd_dev);
+        if (!try_module_get(THIS_MODULE)) {
+            pm_runtime_disable(pd_dev);
+            nv_rs_genpd_pd_dev_destroy(pd_dev, true);
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return -ENODEV;
+        }
+        err = pm_genpd_add_device(pd_to_genpd(dev->pm_domain), pd_dev);
+        if (err != 0) {
+            pm_runtime_disable(pd_dev);
+            nv_rs_genpd_pd_dev_destroy(pd_dev, true);
+            module_put(THIS_MODULE);
+            atomic_set(&w->bound, 0);
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            return err;
+        }
+        w->pd_dev = pd_dev;
+        w->dev = get_device(dev);
+        w->pd_attached = true;
+        w->module_ref = true;
+        err = dev_pm_genpd_add_notifier(pd_dev, &w->nb);
+        if (err != 0) {
+            if (nv_rs_platform_genpd_watch_teardown_locked(w)) {
+                drop_dev = w->dev;
+                w->dev = NULL;
+                drop_mod = w->module_ref;
+                w->module_ref = false;
+                atomic_set(&w->bound, 0);
+            } else {
+                atomic_set(&w->bound, 0);
+                if (!w->exiting)
+                    schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
+            }
+            mutex_unlock(&nv_rs_genpd_watch_lock);
+            if (drop_dev)
+                put_device(drop_dev);
+            if (drop_mod)
+                module_put(THIS_MODULE);
+            return err;
+        }
+        w->nb_registered = true;
+    }
+    g->genpd_watch = w;
+    g->genpd_nb_registered = true;
+    mutex_unlock(&nv_rs_genpd_watch_lock);
+    return 0;
+}
+#else
+static void nv_rs_platform_genpd_reclaim_if_off(struct nv_rs_platform_gpu *g)
+{
+    (void)g;
+}
+static int nv_rs_platform_genpd_watch_attach(struct nv_rs_platform_gpu *g)
+{
+    (void)g;
+    return -EOPNOTSUPP;
+}
+#endif
+
 static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
 {
     struct device *dev;
     bool reset_asserted_ok = false;
+    bool genpd_off_ok = false;
+    bool stop_confirmed = false;
     bool pm_suspended = false;
-    bool device_stopped;
+    s64 off_seq_before = 0;
 
     if (!g || !g->pdev)
         return;
     dev = &g->pdev->dev;
+    g->retained_reset_in_quiesce = false;
 
     nv_rs_platform_irq_unregister(g);
     nv_rs_platform_unbind_bar2(g);
     nv_rs_platform_release_gv11b_fw(g);
 
+    /* Stop the GPU before freeing sysmem that FB/MMU/PMU/BAR2 may still reference. */
     if (g->reset_deasserted && g->rst_gpu) {
         reset_asserted_ok = reset_control_assert(g->rst_gpu) == 0;
         g->reset_deasserted = false;
@@ -940,24 +1911,64 @@ static void nv_rs_platform_quiesce(struct nv_rs_platform_gpu *g)
         clk_disable_unprepare(g->clk_gpu);
         g->clk_gpu_on = false;
     }
+    off_seq_before = g->genpd_watch ? atomic64_read(&g->genpd_watch->off_seq) : 0;
     if (g->pm_active) {
         pm_runtime_put_sync(dev);
         pm_suspended = pm_runtime_status_suspended(dev);
     }
+    genpd_off_ok = g->genpd_nb_registered && g->genpd_watch &&
+                   atomic64_read(&g->genpd_watch->off_seq) != off_seq_before;
+    stop_confirmed = reset_asserted_ok || genpd_off_ok;
     /*
-     * Retained instance blocks from earlier unbinds may still be the GPU's BAR2 target even when this
-     * binding never wrote BAR2, so free them only once reset or runtime suspend confirms the GPU stopped.
+     * Legacy (bringup <= 2, unpublished DMA) BAR2 instance blocks may be reclaimed on runtime
+     * suspend; bringup >= 3 or published FB/ACR paths must wait for confirmed reset or genpd OFF.
      */
-    device_stopped = reset_asserted_ok || pm_suspended;
-    if (device_stopped) {
+    if (stop_confirmed || (pm_suspended && !g->bringup_strict_stop &&
+                           !g->fb_dma_published && !g->acr_dma_published))
         g->bar2_hw_written = false;
-        nv_rs_platform_reclaim_retained_for(dev, true);
-    }
+    if (stop_confirmed || pm_suspended)
+        nv_rs_platform_reclaim_retained_for(dev, stop_confirmed);
     if (g->pm_active) {
         pm_runtime_disable(dev);
         g->pm_active = false;
     }
+    nv_rs_platform_free_bringup_dma(g, stop_confirmed);
     nv_rs_platform_free_inst_block(g);
+
+    if (g->genpd_watch) {
+        struct nv_rs_genpd_watch *w = g->genpd_watch;
+        struct device *drop_dev = NULL;
+        bool drop_mod = false;
+
+        mutex_lock(&nv_rs_genpd_watch_lock);
+        if (nv_rs_platform_has_retained_reset(dev)) {
+            if (g->retained_reset_in_quiesce)
+                w->retained_off_seq = off_seq_before;
+            atomic_set(&w->bound, 0);
+            smp_mb();
+            if (atomic64_read(&w->off_seq) != w->retained_off_seq && !w->exiting)
+                schedule_delayed_work(&w->reclaim_work, 0);
+        } else {
+            if (nv_rs_platform_genpd_watch_teardown_locked(w)) {
+                drop_dev = w->dev;
+                w->dev = NULL;
+                drop_mod = w->module_ref;
+                w->module_ref = false;
+                atomic_set(&w->bound, 0);
+            } else {
+                atomic_set(&w->bound, 0);
+                if (!w->exiting)
+                    schedule_delayed_work(&w->reclaim_work, msecs_to_jiffies(250));
+            }
+        }
+        mutex_unlock(&nv_rs_genpd_watch_lock);
+        if (drop_dev)
+            put_device(drop_dev);
+        if (drop_mod)
+            module_put(THIS_MODULE);
+        g->genpd_watch = NULL;
+    }
+    g->genpd_nb_registered = false;
 }
 
 void nv_rs_platform_release_gv11b_fw(struct nv_rs_platform_gpu *g)
@@ -1465,6 +2476,307 @@ static void nv_rs_platform_hwmon_init(struct nv_rs_platform_gpu *g)
                            NV_RS_GV11B_HWMON_TEMP_MAX_C, NV_RS_GV11B_HWMON_TEMP_CRIT_C);
 }
 
+static int nv_rs_platform_cb_read32(void *ctx, u32 offset, u32 *value)
+{
+    return nv_rs_platform_read32((struct nv_rs_platform_gpu *)ctx, (u64)offset, value);
+}
+
+static int nv_rs_platform_cb_write32(void *ctx, u32 offset, u32 value)
+{
+    return nv_rs_platform_write32((struct nv_rs_platform_gpu *)ctx, (u64)offset, value);
+}
+
+static void nv_rs_platform_cb_delay_us(u32 us)
+{
+    if (us < NV_RS_PLAT_SLEEP_MIN_US)
+        udelay(us);
+    else
+        usleep_range(us, 2UL * us);
+}
+
+static void nv_rs_platform_regio(struct nv_rs_platform_gpu *g, struct nv_rs_gv11b_regio *io)
+{
+    io->ctx = g;
+    io->read32 = nv_rs_platform_cb_read32;
+    io->write32 = nv_rs_platform_cb_write32;
+    io->delay_us = nv_rs_platform_cb_delay_us;
+}
+
+static int nv_rs_platform_dma_alloc(struct nv_rs_platform_gpu *g, size_t size,
+                                    struct nv_rs_retained_inst **rec,
+                                    void **cpu, dma_addr_t *dma)
+{
+    if (*cpu)
+        return 0;
+    if (!*rec) {
+        *rec = kzalloc(sizeof(**rec), GFP_KERNEL);
+        if (!*rec)
+            return -ENOMEM;
+    }
+    *cpu = dma_alloc_coherent(&g->pdev->dev, size, dma, GFP_KERNEL);
+    if (!*cpu) {
+        kfree(*rec);
+        *rec = NULL;
+        *dma = 0;
+        return -ENOMEM;
+    }
+    memset(*cpu, 0, size);
+    return 0;
+}
+
+static void nv_rs_platform_dma_free(struct nv_rs_platform_gpu *g, size_t size,
+                                    struct nv_rs_retained_inst **rec,
+                                    void **cpu, dma_addr_t *dma)
+{
+    if (*cpu)
+        dma_free_coherent(&g->pdev->dev, size, *cpu, *dma);
+    kfree(*rec);
+    *rec = NULL;
+    *cpu = NULL;
+    *dma = 0;
+}
+
+/*
+ * Frees or retains the FB/MMU pages, PMU instance block and LS blob. Called from
+ * quiesce after the GPU stop attempt: published buffers may still be referenced
+ * by FB/MMU or the PMU until reset or genpd power-off confirms the GPU stopped.
+ */
+static void nv_rs_platform_free_bringup_dma(struct nv_rs_platform_gpu *g, bool stop_confirmed)
+{
+    bool have_acr = g->acr_blob_cpu || g->pmu_inst_cpu;
+    bool have_fb = g->fb_flush_cpu || g->fb_dbg_wr_cpu || g->fb_dbg_rd_cpu;
+
+    if (!stop_confirmed && (g->acr_dma_pinned || g->acr_dma_published)) {
+        if (have_acr)
+            dev_warn(&g->pdev->dev,
+                     "nvidia_rs: retaining GV11B ACR blob/PMU instance block until GPU stop is confirmed\n");
+        nv_rs_platform_retain_dma(g, &g->acr_blob_rec, &g->acr_blob_cpu, &g->acr_blob_dma,
+                                  g->acr_blob_cap, true);
+        nv_rs_platform_retain_dma(g, &g->pmu_inst_rec, &g->pmu_inst_cpu, &g->pmu_inst_dma,
+                                  NV_RS_GV11B_INST_BLOCK_BYTES, true);
+    } else {
+        nv_rs_platform_dma_free(g, g->acr_blob_cap, &g->acr_blob_rec,
+                                &g->acr_blob_cpu, &g->acr_blob_dma);
+        nv_rs_platform_dma_free(g, NV_RS_GV11B_INST_BLOCK_BYTES, &g->pmu_inst_rec,
+                                &g->pmu_inst_cpu, &g->pmu_inst_dma);
+    }
+    g->acr_blob_cap = 0;
+    g->acr_blob_size = 0;
+    if (!stop_confirmed && g->fb_dma_published) {
+        if (have_fb)
+            dev_warn(&g->pdev->dev,
+                     "nvidia_rs: retaining GV11B FB/MMU sysmem pages until GPU stop is confirmed\n");
+        nv_rs_platform_retain_dma(g, &g->fb_flush_rec, &g->fb_flush_cpu, &g->fb_flush_dma,
+                                  NV_RS_GV11B_FB_PAGE_BYTES, true);
+        nv_rs_platform_retain_dma(g, &g->fb_dbg_wr_rec, &g->fb_dbg_wr_cpu, &g->fb_dbg_wr_dma,
+                                  NV_RS_GV11B_FB_PAGE_BYTES, true);
+        nv_rs_platform_retain_dma(g, &g->fb_dbg_rd_rec, &g->fb_dbg_rd_cpu, &g->fb_dbg_rd_dma,
+                                  NV_RS_GV11B_FB_PAGE_BYTES, true);
+    } else {
+        nv_rs_platform_dma_free(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_flush_rec,
+                                &g->fb_flush_cpu, &g->fb_flush_dma);
+        nv_rs_platform_dma_free(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_dbg_wr_rec,
+                                &g->fb_dbg_wr_cpu, &g->fb_dbg_wr_dma);
+        nv_rs_platform_dma_free(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_dbg_rd_rec,
+                                &g->fb_dbg_rd_cpu, &g->fb_dbg_rd_dma);
+    }
+    g->fb_dma_published = false;
+    g->acr_dma_published = false;
+    g->acr_dma_pinned = false;
+    g->fb_ready = false;
+    g->acr_done = false;
+    g->gr_ready = false;
+}
+
+/* Privring, security fuses, sysmem FB/MMU init and WPR1 probe. */
+int nv_rs_platform_fb_bringup(struct nv_rs_platform_gpu *g)
+{
+    struct nv_rs_gv11b_regio io;
+    struct nv_rs_gv11b_fb_cfg cfg;
+    u8 published = 0;
+    int err;
+
+    if (!g || !g->pdev)
+        return -EINVAL;
+    if (nv_rs_platform_is_removed(g))
+        return -ENODEV;
+    if (g->fb_ready)
+        return 0;
+    if (!nv_rs_platform_has_stop_provider(g))
+        return -EOPNOTSUPP;
+    if (nv_rs_platform_has_retained_reset(&g->pdev->dev))
+        return -EBUSY;
+    err = nv_rs_platform_dma_alloc(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_flush_rec,
+                                   &g->fb_flush_cpu, &g->fb_flush_dma);
+    if (!err)
+        err = nv_rs_platform_dma_alloc(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_dbg_wr_rec,
+                                       &g->fb_dbg_wr_cpu, &g->fb_dbg_wr_dma);
+    if (!err)
+        err = nv_rs_platform_dma_alloc(g, NV_RS_GV11B_FB_PAGE_BYTES, &g->fb_dbg_rd_rec,
+                                       &g->fb_dbg_rd_cpu, &g->fb_dbg_rd_dma);
+    if (err < 0)
+        return err;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.flush_dma = (u64)g->fb_flush_dma;
+    cfg.debug_wr_dma = (u64)g->fb_dbg_wr_dma;
+    cfg.debug_rd_dma = (u64)g->fb_dbg_rd_dma;
+    cfg.coherent = g->dma_coherent ? 1U : 0U;
+    nv_rs_platform_regio(g, &io);
+    memset(&g->sec, 0, sizeof(g->sec));
+    /* Set only once Rust actually programs FB/MMU registers with these DMA addresses. */
+    err = nv_rs_gv11b_fb_bringup(&io, &cfg, &g->sec, &published);
+    if (published)
+        g->fb_dma_published = true;
+    if (err < 0) {
+        dev_err(&g->pdev->dev, "nvidia_rs: GV11B privring/FB/MMU init failed (%d)\n", err);
+        return err;
+    }
+    g->fb_ready = true;
+    dev_info(&g->pdev->dev,
+             "nvidia_rs: GV11B FB/MMU up coherent=%u priv_sec=%u sec_debug=%u debug_mode=%u wpr1=%u 0x%llx..0x%llx\n",
+             cfg.coherent, g->sec.priv_sec_en, g->sec.sec_debug_en, g->sec.debug_mode,
+             g->sec.wpr1_valid, (unsigned long long)g->sec.wpr1_start,
+             (unsigned long long)g->sec.wpr1_end);
+    return 0;
+}
+
+/* Compose the non-WPR LS blob and boot the PMU HS ACR, which loads FECS/GPCCS. */
+int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g)
+{
+    const struct firmware *const *fw;
+    struct nv_rs_gv11b_regio io;
+    struct nv_rs_gv11b_ls_fw ls;
+    u64 wpr_bytes;
+    u8 *acr_copy;
+    u8 published = 0;
+    int err;
+
+    if (!g || !g->pdev)
+        return -EINVAL;
+    if (nv_rs_platform_is_removed(g))
+        return -ENODEV;
+    if (g->acr_done)
+        return 0;
+    if (!g->fb_ready || !g->fw_loaded || g->acr_dma_pinned)
+        return -EINVAL;
+    if (!g->sec.priv_sec_en) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B priv_sec_en not fused; non-secure FECS/GPCCS load is not supported\n");
+        return -EOPNOTSUPP;
+    }
+    if (!g->sec.wpr1_valid) {
+        dev_err(&g->pdev->dev, "nvidia_rs: GV11B WPR1 not carved by firmware; cannot run the HS ACR\n");
+        return -ENODEV;
+    }
+
+    wpr_bytes = g->sec.wpr1_end - g->sec.wpr1_start;
+    if (!g->acr_blob_cpu)
+        g->acr_blob_cap = wpr_bytes < NV_RS_GV11B_LS_BLOB_MAX_BYTES ?
+                          (size_t)wpr_bytes : NV_RS_GV11B_LS_BLOB_MAX_BYTES;
+    err = nv_rs_platform_dma_alloc(g, g->acr_blob_cap, &g->acr_blob_rec,
+                                   &g->acr_blob_cpu, &g->acr_blob_dma);
+    if (!err)
+        err = nv_rs_platform_dma_alloc(g, NV_RS_GV11B_INST_BLOCK_BYTES, &g->pmu_inst_rec,
+                                       &g->pmu_inst_cpu, &g->pmu_inst_dma);
+    if (err < 0)
+        return err;
+
+    fw = g->fw_blobs;
+    memset(&ls, 0, sizeof(ls));
+    ls.fecs = fw[NV_RS_GV11B_FW_FECS]->data;
+    ls.fecs_len = fw[NV_RS_GV11B_FW_FECS]->size;
+    ls.fecs_sig = fw[NV_RS_GV11B_FW_FECS_SIG]->data;
+    ls.fecs_sig_len = fw[NV_RS_GV11B_FW_FECS_SIG]->size;
+    ls.gpccs = fw[NV_RS_GV11B_FW_GPCCS]->data;
+    ls.gpccs_len = fw[NV_RS_GV11B_FW_GPCCS]->size;
+    ls.gpccs_sig = fw[NV_RS_GV11B_FW_GPCCS_SIG]->data;
+    ls.gpccs_sig_len = fw[NV_RS_GV11B_FW_GPCCS_SIG]->size;
+    ls.netlist = fw[NV_RS_GV11B_FW_NETLIST]->data;
+    ls.netlist_len = fw[NV_RS_GV11B_FW_NETLIST]->size;
+    err = nv_rs_gv11b_compose_ls_blob(&ls, g->sec.wpr1_start, g->sec.wpr1_end,
+                                      (u8 *)g->acr_blob_cpu, g->acr_blob_cap, &g->acr_blob_size);
+    if (err < 0) {
+        dev_err(&g->pdev->dev, "nvidia_rs: GV11B LS blob compose failed (%d) cap=%zu\n",
+                err, g->acr_blob_cap);
+        return err;
+    }
+
+    /* The HS ACR descriptor is patched in place, so run from a private copy. */
+    acr_copy = kvmalloc(fw[NV_RS_GV11B_FW_ACR]->size, GFP_KERNEL);
+    if (!acr_copy)
+        return -ENOMEM;
+    memcpy(acr_copy, fw[NV_RS_GV11B_FW_ACR]->data, fw[NV_RS_GV11B_FW_ACR]->size);
+    nv_rs_platform_regio(g, &io);
+    memset(&g->acr_status, 0, sizeof(g->acr_status));
+    /* writel() orders the coherent blob/instance-block stores before the PMU starts. */
+    err = nv_rs_gv11b_acr_run_pmu(&io, acr_copy, fw[NV_RS_GV11B_FW_ACR]->size,
+                                  (u64)g->pmu_inst_dma, (u64)g->acr_blob_dma, g->acr_blob_size,
+                                  g->dma_coherent ? 1U : 0U, &g->acr_status, &published);
+    kvfree(acr_copy);
+    if (published)
+        g->acr_dma_published = true;
+    if (err == -EBUSY) {
+        g->acr_dma_pinned = true;
+        dev_crit(&g->pdev->dev,
+                 "nvidia_rs: GV11B PMU HS ACR stuck and PMU reset not confirmed; keeping its DMA pinned\n");
+        return err;
+    }
+    if (err == -EIO &&
+        (g->acr_status.mailbox0 || g->acr_status.bar0_error || g->acr_status.ecc_status)) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B PMU HS ACR failed (%d) blob=%u mb0=0x%08x mb1=0x%08x bar0_err=0x%08x ecc=0x%08x\n",
+                err, g->acr_blob_size, g->acr_status.mailbox0, g->acr_status.mailbox1,
+                g->acr_status.bar0_error, g->acr_status.ecc_status);
+        return err;
+    }
+    if (err < 0) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B PMU HS ACR failed (%d) blob=%u\n",
+                err, g->acr_blob_size);
+        return err;
+    }
+    g->acr_done = true;
+    dev_info(&g->pdev->dev,
+             "nvidia_rs: GV11B PMU HS ACR done blob=%u mb1=0x%08x ecc=0x%08x\n",
+             g->acr_blob_size, g->acr_status.mailbox1, g->acr_status.ecc_status);
+    return 0;
+}
+
+/* GR deltas, FECS/GPCCS start + ctxsw handshake, ECC readback. */
+int nv_rs_platform_gr_bringup(struct nv_rs_platform_gpu *g)
+{
+    struct nv_rs_gv11b_regio io;
+    int err;
+
+    if (!g || !g->pdev)
+        return -EINVAL;
+    if (nv_rs_platform_is_removed(g))
+        return -ENODEV;
+    if (g->gr_ready)
+        return 0;
+    if (!g->acr_done)
+        return -EINVAL;
+    nv_rs_platform_regio(g, &io);
+    memset(&g->gr, 0, sizeof(g->gr));
+    err = nv_rs_gv11b_gr_bringup(&io, &g->gr);
+    if (err == -EOPNOTSUPP && g->gr.ecc_enabled) {
+        dev_err(&g->pdev->dev,
+                "nvidia_rs: GV11B ECC fused on; SM ECC scrub is not implemented, refusing GR bring-up\n");
+        return err;
+    }
+    if (err < 0) {
+        dev_err(&g->pdev->dev, "nvidia_rs: GV11B GR bring-up failed (%d)\n", err);
+        return err;
+    }
+    g->gr_ready = true;
+    dev_info(&g->pdev->dev,
+             "nvidia_rs: GV11B GR up ctx image=%u zcull=%u preempt=%u pm=%u fecs_ecc=%u/%u\n",
+             g->gr.image_size, g->gr.zcull_size, g->gr.preempt_size, g->gr.pm_size,
+             g->gr.fecs_ecc_corrected, g->gr.fecs_ecc_uncorrected);
+    return 0;
+}
+
 static void nv_rs_platform_teardown_interfaces(struct nv_rs_platform_gpu *g)
 {
     if (g->hwmon_registered) {
@@ -1504,6 +2816,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
 
     kref_init(&g->refcount);
     g->pdev = pdev;
+    g->bringup_strict_stop = (tegra_gv11b_bringup >= 3U);
     mutex_init(&g->access);
     spin_lock_init(&g->irq_lock);
     g->bar0_phys = res0->start;
@@ -1538,6 +2851,7 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         dev_err(dev, "nvidia_rs: GV11B dma_set_mask failed (%d)\n", err);
         goto fail_alloc;
     }
+    g->dma_coherent = device_get_dma_attr(dev) == DEV_DMA_COHERENT;
 
     g->clk_gpu = devm_clk_get_optional(dev, "gpu");
     if (IS_ERR(g->clk_gpu)) {
@@ -1567,14 +2881,37 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         }
     }
 
+    /* Register genpd watch before pm_runtime_resume_and_get so a post-detach OFF reclaims first. */
+    if (dev->pm_domain) {
+        err = nv_rs_platform_genpd_watch_attach(g);
+        if (err != 0) {
+            if (tegra_gv11b_bringup >= 3U) {
+                dev_err(dev,
+                        "nvidia_rs: GV11B genpd notifier registration failed (%d); refusing bringup=%u without stop confirmation\n",
+                        err, tegra_gv11b_bringup);
+                goto fail_alloc;
+            }
+            dev_warn(dev, "nvidia_rs: GV11B genpd notifier registration failed (%d)\n", err);
+            g->genpd_nb_registered = false;
+        }
+    }
+
     pm_runtime_enable(dev);
     err = pm_runtime_resume_and_get(dev);
     if (err < 0) {
         dev_err(dev, "nvidia_rs: GV11B pm_runtime_resume_and_get failed (%d)\n", err);
         pm_runtime_disable(dev);
-        goto fail_alloc;
+        goto fail_power;
     }
     g->pm_active = true;
+    nv_rs_platform_genpd_reclaim_if_off(g);
+    if (tegra_gv11b_bringup >= 3U && !nv_rs_platform_has_stop_provider(g)) {
+        dev_err(dev,
+                "nvidia_rs: GV11B has no GPU stop confirmation provider; refusing bringup=%u\n",
+                tegra_gv11b_bringup);
+        err = -EOPNOTSUPP;
+        goto fail_power;
+    }
 
     if (g->clk_gpu) {
         err = clk_prepare_enable(g->clk_gpu);
@@ -1601,6 +2938,18 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         g->clk_fuse_on = true;
     }
     if (g->rst_gpu) {
+        if (nv_rs_platform_has_retained_reset(dev)) {
+            err = reset_control_assert(g->rst_gpu);
+            if (err == 0) {
+                nv_rs_platform_reclaim_retained_for(dev, true);
+            } else if (tegra_gv11b_bringup >= 3U) {
+                dev_err(dev,
+                        "nvidia_rs: GV11B reset_assert failed (%d) with retained bring-up DMA; refusing bringup=%u\n",
+                        err, tegra_gv11b_bringup);
+                err = -EBUSY;
+                goto fail_power;
+            }
+        }
         err = reset_control_deassert(g->rst_gpu);
         if (err) {
             dev_err(dev, "nvidia_rs: GV11B reset_deassert gpu failed (%d)\n", err);
@@ -1632,6 +2981,46 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
     }
 
     platform_set_drvdata(pdev, g);
+    if (tegra_gv11b_bringup >= 1U) {
+        err = nv_rs_platform_load_gv11b_fw(g);
+        if (err < 0)
+            goto fail_bringup;
+        err = nv_rs_platform_alloc_inst_block(g, NULL, NULL);
+        if (err < 0)
+            goto fail_bringup;
+        err = nv_rs_platform_irq_register(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
+    if (tegra_gv11b_bringup >= 3U) {
+        if (nv_rs_platform_has_retained_reset(dev)) {
+            dev_err(dev,
+                    "nvidia_rs: GV11B still has retained bring-up DMA awaiting confirmed GPU stop; refusing bringup=%u\n",
+                    tegra_gv11b_bringup);
+            err = -EBUSY;
+            goto fail_bringup;
+        }
+    }
+    if (tegra_gv11b_bringup >= 2U) {
+        err = nv_rs_platform_bind_bar2(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
+    if (tegra_gv11b_bringup >= 3U) {
+        err = nv_rs_platform_fb_bringup(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
+    if (tegra_gv11b_bringup >= 4U) {
+        err = nv_rs_platform_acr_bringup(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
+    if (tegra_gv11b_bringup >= 5U) {
+        err = nv_rs_platform_gr_bringup(g);
+        if (err < 0)
+            goto fail_bringup;
+    }
     {
         u16 chip_dev = (u16)((g->boot42 >> 20) & NV_RS_GV11B_BOOT42_CHIP_MASK);
         struct nv_rs_rmapi_gpu_desc rmapi_desc = {
@@ -1669,26 +3058,11 @@ static int nv_rs_platform_probe(struct platform_device *pdev)
         }
     }
     nv_rs_platform_hwmon_init(g);
-    if (tegra_gv11b_bringup >= 1U) {
-        err = nv_rs_platform_load_gv11b_fw(g);
-        if (err < 0)
-            goto fail_bringup;
-        err = nv_rs_platform_alloc_inst_block(g, NULL, NULL);
-        if (err < 0)
-            goto fail_bringup;
-        err = nv_rs_platform_irq_register(g);
-        if (err < 0)
-            goto fail_bringup;
-    }
-    if (tegra_gv11b_bringup >= 2U) {
-        err = nv_rs_platform_bind_bar2(g);
-        if (err < 0)
-            goto fail_bringup;
-    }
     dev_info(dev,
-             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d bringup=%u fw=%u bar2=0x%08x hwmon=%u\n",
+             "nvidia_rs: GV11B platform probe boot0=0x%08x boot42=0x%08x dma=%u-bit irq=%d bringup=%u fw=%u bar2=0x%08x hwmon=%u fb=%u acr=%u gr=%u\n",
              g->boot0, g->boot42, g->dma_bits, g->irq_stall, tegra_gv11b_bringup,
-             g->fw_loaded ? 1U : 0U, g->bar2_block_reg, g->hwmon_registered ? 1U : 0U);
+             g->fw_loaded ? 1U : 0U, g->bar2_block_reg, g->hwmon_registered ? 1U : 0U,
+             g->fb_ready ? 1U : 0U, g->acr_done ? 1U : 0U, g->gr_ready ? 1U : 0U);
     return 0;
 
 fail_bringup:
@@ -1759,11 +3133,46 @@ int nv_rs_platform_driver_register(void)
 void nv_rs_platform_driver_unregister(void)
 {
     struct nv_rs_retained_inst *e;
+    struct nv_rs_genpd_watch *w;
+    struct nv_rs_genpd_watch *pinned_head = NULL;
 
     if (platform_driver_registered) {
         platform_driver_unregister(&nv_rs_platform_driver);
         platform_driver_registered = false;
     }
+    mutex_lock(&nv_rs_genpd_watch_lock);
+    while ((w = nv_rs_genpd_watches) != NULL) {
+        struct device *drop_dev = NULL;
+        bool drop_mod = false;
+        bool detached;
+
+        nv_rs_genpd_watches = w->next;
+        w->next = NULL;
+        w->exiting = true;
+        detached = nv_rs_platform_genpd_watch_teardown_locked(w);
+        if (detached) {
+            drop_dev = w->dev;
+            w->dev = NULL;
+            drop_mod = w->module_ref;
+            w->module_ref = false;
+        }
+        mutex_unlock(&nv_rs_genpd_watch_lock);
+        if (drop_dev)
+            put_device(drop_dev);
+        cancel_delayed_work_sync(&w->reclaim_work);
+        if (drop_mod)
+            module_put(THIS_MODULE);
+        if (detached) {
+            kfree(w);
+        } else {
+            w->next = pinned_head;
+            pinned_head = w;
+        }
+        mutex_lock(&nv_rs_genpd_watch_lock);
+    }
+    nv_rs_genpd_watches = pinned_head;
+    mutex_unlock(&nv_rs_genpd_watch_lock);
+
     nv_rs_platform_reclaim_retained_for(NULL, false);
     /*
      * Module exit cannot be refused, and blocks retained earlier hold a module reference, so what is
@@ -1773,7 +3182,8 @@ void nv_rs_platform_driver_unregister(void)
     mutex_lock(&nv_rs_retained_lock);
     while ((e = nv_rs_retained_head) != NULL) {
         nv_rs_retained_head = e->next;
-        dev_warn(e->dev, "nvidia_rs: leaving GV11B BAR2 instance block pinned at unload (DMA stop unconfirmed)\n");
+        dev_warn(e->dev, "nvidia_rs: leaving GV11B %s pinned at unload (DMA stop unconfirmed)\n",
+                 e->require_reset ? "bring-up DMA buffer" : "BAR2 instance block");
         kfree(e);
     }
     mutex_unlock(&nv_rs_retained_lock);

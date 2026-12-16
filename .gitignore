@@ -36,3 +36,4 @@ __pycache__/
 /captures/*.jsonl
 /captures/*.stdout
 /captures/*.stderr
+reports/ac-unplug-stock/

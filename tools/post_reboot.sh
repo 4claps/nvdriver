@@ -33,7 +33,7 @@ UP=$(cut -d. -f1 /proc/uptime)
 TAINT=$(cat /proc/sys/kernel/tainted)
 say "uptime ${UP}s, taint $TAINT"
 [ $((TAINT & 128)) -eq 0 ] || fail "kernel taint $TAINT has oops bit (128) set"
-STUCK=$(ps -eo stat,comm | grep -E '^D.*(nv_open_q|nvidia)' || true)
+STUCK=$(ps -eLo stat,comm | grep -E '^D.*(nv_open_q|nvidia)' || true)
 [ -z "$STUCK" ] || fail "stuck driver tasks in D state: $STUCK"
 pgrep -x native-hello >/dev/null && fail "a native-hello process exists"
 [ -e /sys/module/nvidia_rs ] && fail "nvidia_rs is loaded"

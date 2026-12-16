@@ -528,3 +528,62 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
 }
+
+#[test]
+fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
+    let build_rom = |boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32| {
+        let mut rom = vec![0u8; 0x1000];
+        rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+        rom[12..18].copy_from_slice(&[0x50, 2, 0x74, 0, 0x40, 0]);
+        // Slot 0x00 (PSTATE) -> 0x100, Slot 0x38 (VPSTATE) -> 0x300, Slot 0x6c (VOLT_DEVICE) -> 0x500
+        rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x40 + 0x38..0x40 + 0x3c].copy_from_slice(&0x300u32.to_le_bytes());
+        rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x500u32.to_le_bytes());
+
+        // PSTATE table at 0x100: 1 entry (P0), hs=6, bs=4, n=1, ss=6, sn=1
+        rom[0x100..0x106].copy_from_slice(&[0x50, 6, 4, 1, 6, 1]);
+        rom[0x106] = 0x0f; // P0
+        rom[0x10a..0x10c].copy_from_slice(&(base_mhz as u16).to_le_bytes());
+        let mm = 135u32 | (boost_mhz << 14);
+        rom[0x10c..0x110].copy_from_slice(&mm.to_le_bytes());
+
+        // VPSTATE table at 0x300: 2 entries (0=base, 1=boost), hs=10, es=4, n=2, ss=4, sn=1
+        rom[0x300..0x30a].copy_from_slice(&[0x10, 10, 4, 2, 4, 1, 1, 1, 0, 1]);
+        let r0 = 0x30a;
+        rom[r0 + 4..r0 + 8].copy_from_slice(&base_mhz.to_le_bytes());
+        let r1 = r0 + 8;
+        rom[r1 + 4..r1 + 8].copy_from_slice(&boost_mhz.to_le_bytes());
+
+        // VOLT_DEVICE table at 0x500: 1 entry, hs=4, es=28, n=1
+        rom[0x500..0x504].copy_from_slice(&[0x10, 4, 28, 1]);
+        rom[0x504] = 0x03; // PWM
+        rom[0x504 + 8..0x504 + 12].copy_from_slice(&vmin_uv.to_le_bytes());
+        rom[0x504 + 12..0x504 + 16].copy_from_slice(&vmax_uv.to_le_bytes());
+        rom
+    };
+
+    // V100-SXM2: 1530 MHz -> NDIV 204; raw VBIOS [300 mV, 1300 mV] clamps to [650 mV, 1050 mV].
+    let sxm2 = build_rom(1530, 1290, 300_000, 1_300_000);
+    let vb_sxm2 = Vbios::new(&sxm2, 0, sxm2.len() as u32, 0).unwrap();
+    let prof_sxm2 = extract_vbios_vf_profile(&vb_sxm2).expect("sxm2 vf profile");
+    assert_eq!(prof_sxm2.boost_gpc_mhz, 1530);
+    assert_eq!(prof_sxm2.base_gpc_mhz, 1290);
+    assert_eq!(prof_sxm2.min_gpc_mhz, 135);
+    assert_eq!(prof_sxm2.boost_gpc_ndiv, 204);
+    assert_eq!(
+        prof_sxm2.volt_min_uv,
+        crate::gpu::pmu_volt::MIN_SAFE_VOLT_UV
+    );
+    assert_eq!(
+        prof_sxm2.volt_max_uv,
+        crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV
+    );
+
+    // V100-PCIe: 1380 MHz -> NDIV 184; custom max ceiling 950 mV respected.
+    let pcie = build_rom(1380, 1245, 650_000, 950_000);
+    let vb_pcie = Vbios::new(&pcie, 0, pcie.len() as u32, 0).unwrap();
+    let prof_pcie = extract_vbios_vf_profile(&vb_pcie).expect("pcie vf profile");
+    assert_eq!(prof_pcie.boost_gpc_mhz, 1380);
+    assert_eq!(prof_pcie.boost_gpc_ndiv, 184);
+    assert_eq!(prof_pcie.volt_max_uv, 950_000);
+}

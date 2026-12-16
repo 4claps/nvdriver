@@ -248,6 +248,10 @@ fn native_bodies_only_on_unchanged_blocks() {
     // BUS_GET_PCI_INFO_V2: not in the 580.178.04 table, but nvdriver's synthetic 28-byte body is the 615 layout
     // and, as the v1 form (both flags 0x10518, no ROUTE_TO_PHYSICAL), the kernel side's own control
     assert!(abi::native_body_applies(Abi::Gmc, 0x2080_183c, 28));
+    // GET_GPU_FABRIC_PROBE_INFO (0x2080_01a3, flags 0x118, CPU-RM local): grew 56 -> 320 bytes in 615/620/621,
+    // with `NvU8 state` at offset 0 (`0 = UNSUPPORTED`), so nvdriver's zero-and-OK body matches both layouts
+    assert!(abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 320));
+    assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_01a3, 56));
     // the 580 interface is not affected
     assert!(abi::native_body_applies(Abi::R580, 0x2080_0110, 132));
 }
@@ -488,4 +492,134 @@ fn gpu_id_info_mobile_flag_of_a_gsp_gpu() {
     // the static config arriving after the GPU was attached
     desktop.set_mobile(0x100, true);
     assert_eq!(ask(&desktop), 0x5);
+}
+
+#[test]
+fn profile_620_and_621_control_diffs_and_guards() {
+    use crate::profile::{self, v620_85_02, v621_73_03};
+    use crate::rmapi::cache::ControlCache;
+
+    for prof in [&v620_85_02::PROFILE, &v621_73_03::PROFILE] {
+        assert_eq!(prof.open_items, 0, "{}", prof.version);
+        assert!(prof.major() >= 620, "{}", prof.version);
+        profile::set_thread_override(Some(Some(prof)));
+
+        // GPU_GET_INFO_V2 grew 580 -> 588 (72 -> 73 entries, adding GPU_CXL_DEVICE 0x48).
+        assert_eq!(abi::gpu_info_max_list_size(), 73);
+        let gpu_info = control_info_in(Abi::Gmc, 0x2080_0102).unwrap();
+        assert_eq!(
+            (gpu_info.flags, gpu_info.access_right, gpu_info.param_size),
+            (0x30118, 0, 588)
+        );
+        assert!(!abi::native_body_applies(Abi::Gmc, 0x2080_0102, 588));
+
+        // Interleave level controls dropped RS_ACCESS_NICE (acc=2) and 0x20 in 620+.
+        for cmd in [0xa06c_0107, 0xa06f_0109] {
+            let m = control_info_in(Abi::Gmc, cmd).unwrap();
+            assert_eq!(
+                (m.flags, m.access_right, m.param_size),
+                (0x10008, 0, 4),
+                "{cmd:#x}"
+            );
+        }
+
+        // Resized GSP-forwarded controls never fall back to smaller 580 native bodies.
+        for (cmd, flags, size) in [
+            (0x2080_012f, 0x50158, 1824),
+            (0x2080_1112, 0x5c040, 3468),
+            (0x2080_3001, 0x10118, 64),
+            (0x2080_3002, 0x10108, 27704),
+            (0x2080_3083, 0x100_0048, 40),
+        ] {
+            let m = control_info_in(Abi::Gmc, cmd).unwrap();
+            assert_eq!(
+                (m.flags, m.access_right, m.param_size),
+                (flags, 0, size),
+                "{cmd:#x}"
+            );
+            assert!(!abi::native_body_applies(Abi::Gmc, cmd, size), "{cmd:#x}");
+        }
+        assert_eq!(prof.layout.rm.device_info_table_bytes, 3468);
+        assert_eq!(prof.layout.rm.device_info_entry_bytes, 108);
+
+        // NVLINK category-flag-only diffs (0x1000000): sizes and access rights unchanged.
+        for (cmd, flags, size) in [
+            (0x2080_300c, 0x100_0040, 8),
+            (0x2080_300e, 0x100_0048, 8),
+            (0x2080_3023, 0x100_0040, 8),
+            (0x2080_303a, 0x100_0040, 0),
+        ] {
+            let m = control_info_in(Abi::Gmc, cmd).unwrap();
+            assert_eq!(
+                (m.flags, m.access_right, m.param_size),
+                (flags, 0, size),
+                "{cmd:#x}"
+            );
+        }
+
+        // FB_GET_INFO_V2 gained CACHEABLE_BY_INPUT (0x20000), size unchanged at 1028 B:
+        // ControlCache must NOT store or serve whole-block hits for 0x2080_1303 (so dynamic
+        // HEAP_FREE queries never go stale).
+        let fb_info = control_info_in(Abi::Gmc, 0x2080_1303).unwrap();
+        assert_eq!(
+            (fb_info.flags, fb_info.access_right, fb_info.param_size),
+            (0x30118, 0, 1028)
+        );
+        assert!(abi::native_body_applies(Abi::Gmc, 0x2080_1303, 1028));
+        let mut cache = ControlCache::new();
+        let mut fb_block = [0u8; 1028];
+        fb_block[0..4].copy_from_slice(&1u32.to_le_bytes());
+        fb_block[4..8].copy_from_slice(&0x16u32.to_le_bytes());
+        fb_block[8..12].copy_from_slice(&0x1234u32.to_le_bytes());
+        assert!(cache.set(0, fb_info, &fb_block));
+        assert!(cache.is_empty());
+        assert!(!cache.may_hit(0, fb_info, false));
+        assert!(!cache.get(0, fb_info, false, &mut fb_block));
+    }
+    profile::set_thread_override(None);
+
+    // GPU_GET_INFO_V2 index 0x48 (GPU_CXL_DEVICE): rejected on 564 B (580) and 580 B (615)
+    // layouts, accepted (0) on 588 B (620+) layouts including R620-on-R580.
+    for (len, want) in [
+        (564usize, crate::rmapi::status::INVALID_ARGUMENT),
+        (580, crate::rmapi::status::INVALID_ARGUMENT),
+        (588, crate::rmapi::status::OK),
+    ] {
+        let mut storage = [0u8; 588];
+        let buf = &mut storage[..len];
+        buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x48u32.to_le_bytes());
+        buf[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(crate::rmapi::gpu::gpu_info_v2(buf), want, "len={len}");
+        if want == crate::rmapi::status::OK {
+            assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 0);
+        }
+    }
+}
+
+#[test]
+fn gss_legacy_privileged_gates_all_five_unflagged_controls() {
+    for cmd in [
+        0x2080_c601u32,
+        0x2080_c602,
+        0x2080_c603,
+        0x2080_e0d0,
+        0x2080_e805,
+    ] {
+        assert!(
+            abi::gss_legacy_privileged(cmd),
+            "cmd {cmd:#x} must be gated as RM_GSS_LEGACY_MASK_PRIVILEGED"
+        );
+        assert_eq!(
+            abi::gss_legacy_check(cmd, 8, true, false),
+            Err(crate::rmapi::status::INSUFFICIENT_PERMISSIONS.0)
+        );
+        assert_eq!(abi::gss_legacy_check(cmd, 8, true, true), Ok(()));
+    }
+    assert!(!abi::gss_legacy_privileged(0x2080_8001));
+    assert!(!abi::gss_legacy_privileged(0x2080_4001));
+    assert!(!abi::gss_legacy_privileged(0x2080_0101));
+
+    let route = include_str!("../../kernel/gsp_route.rs");
+    assert!(route.contains("nv_rs_core::rmapi::abi::gss_legacy_privileged(cmd) && !admin"));
 }

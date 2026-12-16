@@ -1,0 +1,37 @@
+=== per-architecture HAL entry points === (GhidraScript)  
+  arch 0x100  entry 0x851f10  _nv036406rm       hal object size 0x78 (GhidraScript)  
+  arch 0x110  entry 0x84b480  _nv036356rm       hal object size 0x28 (GhidraScript)  
+  arch 0x120  entry 0x84f740  _nv036427rm       hal object size 0x510 (GhidraScript)  
+  arch 0x130  entry 0x851d60  _nv036383rm       hal object size 0x10 (GhidraScript)  
+  arch 0x140  entry 0x85d380  _nv036593rm       hal object size 0x56 (GhidraScript)  
+  arch 0x150  entry 0x84b520  _nv036574rm       hal object size 0x1c (GhidraScript)  
+  arch 0x160  entry 0x85d630  _nv036622rm       hal object size 0x52 (GhidraScript)  
+  arch 0x170  entry 0x84e1d0  _nv036481rm       hal object size 0x3e8 (GhidraScript)  
+  arch 0x180  entry 0x84f570  _nv036522rm       hal object size 0xf0 (GhidraScript)  
+ (GhidraScript)  
+=== 0x851f10 : _nv036406rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x84b480 : _nv036356rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x84f740 : _nv036427rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x851d60 : _nv036383rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x85d380 : _nv036593rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x84b520 : _nv036574rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x85d630 : _nv036622rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x84e1d0 : _nv036481rm === (GhidraScript)  
+
+ (GhidraScript)  
+=== 0x84f570 : _nv036522rm === (GhidraScript)  
+

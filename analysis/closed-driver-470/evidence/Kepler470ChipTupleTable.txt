@@ -1,0 +1,7 @@
+=== .data candidate chip tuple table @ 020a5370 (4 rows) === (GhidraScript)  
+  +0x30230  arch=0x150 impl=0x0 (GhidraScript)  
+  +0x30234  arch=0x160 impl=0x0 (GhidraScript)  
+  +0x30238  arch=0x170 impl=0x0 (GhidraScript)  
+  +0x3023c  arch=0x180 impl=0x0 (GhidraScript)  
+  architectures: [336, 352, 368, 384] (GhidraScript)  
+ (GhidraScript)  

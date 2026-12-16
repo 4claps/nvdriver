@@ -5,6 +5,7 @@
 #include <linux/types.h>
 #else
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #endif
 
@@ -35,6 +36,15 @@
 #define NV_RS_PBUS_BAR2_BLOCK_MODE_BIT  0x80000000U
 #define NV_RS_GV11B_INST_BLOCK_BYTES    4096U
 #define NV_RS_GV11B_FW_COUNT            10U
+/* FB bring-up sysmem pages: FB flush page and MMU debug write/read buffers (4 KiB each). */
+#define NV_RS_GV11B_FB_PAGE_BYTES       4096U
+/*
+ * Ceiling for the non-WPR LS blob allocation (also clamped to the WPR1 size, which
+ * the blob must fit). FECS/GPCCS BL + inst + data are bounded by the 64 KiB falcon
+ * IMEM/DMEM windows, so two falcons plus headers stay well below this.
+ */
+#define NV_RS_GV11B_LS_BLOB_MAX_BYTES (1024U * 1024U)
+#define NV_RS_GV11B_ECC_STATUS_WORDS    8U
 
 /*
  * GV11B firmware bundle in load order; must match nv_rs_core::gpu::gv11b_fw::Gv11bFwFile.
@@ -68,6 +78,69 @@ enum nv_rs_gv11b_fw_idx {
 _Static_assert(NV_RS_GV11B_FW_NETLIST + 1 == NV_RS_GV11B_FW_COUNT,
                "nv_rs_gv11b_fw_idx must cover NV_RS_GV11B_FW_FILES");
 
+/*
+ * Rust FFI structs (src/nvidia/kernel/gv11b_platform.rs); sizes are asserted on
+ * both sides.
+ */
+struct nv_rs_gv11b_regio {
+    void *ctx;
+    int (*read32)(void *ctx, u32 offset, u32 *value);
+    int (*write32)(void *ctx, u32 offset, u32 value);
+    void (*delay_us)(u32 us);
+};
+
+struct nv_rs_gv11b_fb_cfg {
+    u64 flush_dma;
+    u64 debug_wr_dma;
+    u64 debug_rd_dma;
+    u8 coherent;
+};
+
+struct nv_rs_gv11b_sec_state {
+    u64 wpr1_start;
+    u64 wpr1_end;
+    u8 priv_sec_en;
+    u8 sec_debug_en;
+    u8 debug_mode;
+    u8 wpr1_valid;
+};
+
+struct nv_rs_gv11b_ls_fw {
+    const u8 *fecs;
+    size_t fecs_len;
+    const u8 *fecs_sig;
+    size_t fecs_sig_len;
+    const u8 *gpccs;
+    size_t gpccs_len;
+    const u8 *gpccs_sig;
+    size_t gpccs_sig_len;
+    const u8 *netlist;
+    size_t netlist_len;
+};
+
+struct nv_rs_gv11b_acr_status {
+    u32 mailbox0;
+    u32 mailbox1;
+    u32 bar0_error;
+    u32 ecc_status;
+};
+
+struct nv_rs_gv11b_gr_state {
+    u32 image_size;
+    u32 zcull_size;
+    u32 preempt_size;
+    u32 pm_size;
+    u32 ecc_status[NV_RS_GV11B_ECC_STATUS_WORDS];
+    u32 fecs_ecc_corrected;
+    u32 fecs_ecc_uncorrected;
+    u8 ecc_enabled;
+};
+
+_Static_assert(sizeof(struct nv_rs_gv11b_fb_cfg) == 32, "nv_rs_gv11b_fb_cfg ABI");
+_Static_assert(sizeof(struct nv_rs_gv11b_sec_state) == 24, "nv_rs_gv11b_sec_state ABI");
+_Static_assert(sizeof(struct nv_rs_gv11b_acr_status) == 16, "nv_rs_gv11b_acr_status ABI");
+_Static_assert(sizeof(struct nv_rs_gv11b_gr_state) == 60, "nv_rs_gv11b_gr_state ABI");
+
 struct nv_rs_platform_gpu;
 
 int nv_rs_platform_driver_register(void);
@@ -95,4 +168,7 @@ int nv_rs_platform_bind_bar2(struct nv_rs_platform_gpu *g);
 int nv_rs_platform_irq_register(struct nv_rs_platform_gpu *g);
 void nv_rs_platform_irq_unregister(struct nv_rs_platform_gpu *g);
 unsigned long nv_rs_platform_irq_count(const struct nv_rs_platform_gpu *g);
+int nv_rs_platform_fb_bringup(struct nv_rs_platform_gpu *g);
+int nv_rs_platform_acr_bringup(struct nv_rs_platform_gpu *g);
+int nv_rs_platform_gr_bringup(struct nv_rs_platform_gpu *g);
 #endif

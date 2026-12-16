@@ -296,6 +296,19 @@ impl LinuxDma {
     pub fn flush_backing(&self, b: &Backing) -> Result<(), BackendError> {
         status(unsafe { nv_rs_dma_flush_sysmem(self.context()?, &backing(b)) })
     }
+    /// Outer `dma_rmb` after a device store. An Acquire fence is an inner barrier
+    /// and does not order this read on aarch64.
+    pub fn sync_cpu_shared(
+        &self,
+        b: &Backing,
+        m: &DeviceMapping,
+        offset: u64,
+        bytes: u64,
+    ) -> Result<(), BackendError> {
+        status(unsafe {
+            nv_rs_dma_sync_cpu(self.context()?, &backing(b), &mapping(m), offset, bytes)
+        })
+    }
     fn context(&self) -> Result<*mut c_void, BackendError> {
         self.context
             .map(NonNull::as_ptr)

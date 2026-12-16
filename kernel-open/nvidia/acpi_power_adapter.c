@@ -12,6 +12,7 @@
 #include <linux/uuid.h>
 #include <linux/workqueue.h>
 #include "acpi_power_adapter.h"
+#include "nv_rs_wq.h"
 #include "pci_adapter.h"
 
 #if defined(CONFIG_ACPI) && defined(CONFIG_X86)
@@ -288,7 +289,7 @@ static void nv_rs_acpi_dnot_work_fn(struct work_struct *work)
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
 
         if (requeue && !READ_ONCE(slot->removing) && !atomic_read(&psr_exiting)) {
-            queue_delayed_work(system_wq, &slot->dnot_work,
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work,
                                msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
             return;
         }
@@ -310,7 +311,7 @@ static void nv_rs_acpi_dev_notify(acpi_handle handle, u32 event_type, void *data
         slot->pending_aux = (int)(event_type - NV_RS_ACPI_NOTIFY_POWER_LEVEL_D1);
         slot->dnot_retries = 0;
         spin_unlock_irqrestore(&slot->dnot_lock, flags);
-        mod_delayed_work(system_wq, &slot->dnot_work, 0);
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &slot->dnot_work, 0);
     }
 }
 
@@ -405,7 +406,7 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
             }
             mutex_unlock(&psr_state_lock);
             if (need_retry && !atomic_read(&psr_exiting))
-                queue_delayed_work(system_wq, &psr_retry_work,
+                queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
                                    msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
             return;
         }
@@ -464,7 +465,7 @@ static void nv_rs_acpi_psr_sync_all(bool is_retry)
     }
 
     if (need_retry && !atomic_read(&psr_exiting))
-        queue_delayed_work(system_wq, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
 }
 
 static void nv_rs_acpi_psr_work_fn(struct work_struct *work)
@@ -475,7 +476,7 @@ static void nv_rs_acpi_psr_work_fn(struct work_struct *work)
     /* Some firmware notifies before _PSR reflects the new source. Recheck even
      * when the first read succeeded and matched the last delivered value. */
     if (!atomic_read(&psr_exiting))
-        mod_delayed_work(system_wq, &psr_retry_work,
+        mod_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work,
                          msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
 }
 
@@ -494,7 +495,7 @@ static void nv_rs_acpi_psr_notify(acpi_handle handle, u32 event_type, void *data
         return;
     if (event_type == NV_RS_ACPI_POWER_SOURCE_CHANGE ||
         event_type == NV_RS_ACPI_POWER_SOURCE_BUS_CHANGE) {
-        queue_work(system_wq, &psr_work);
+        queue_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_work);
     }
 }
 
@@ -738,7 +739,7 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
         }
         mutex_unlock(&psr_state_lock);
         if (need_retry && !atomic_read(&psr_exiting))
-            queue_delayed_work(system_wq, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+            queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
         pci_dev_put(pdev_ref);
         return;
     }
@@ -751,7 +752,7 @@ void nv_rs_acpi_sync_initial(struct nv_rs_pci *pci)
     if (rc == 0 && has_aux)
         nv_rs_acpi_post_cb_for_pdev(pdev_ref, post_aux);
     if (need_retry && !atomic_read(&psr_exiting))
-        queue_delayed_work(system_wq, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &psr_retry_work, msecs_to_jiffies(NV_RS_PSR_RETRY_MS));
     pci_dev_put(pdev_ref);
 }
 

@@ -85,7 +85,10 @@ impl NvlinkProfile {
     /// Returns the NVLink hardware profile for `family`, verified against `_nv047202rm`.
     pub const fn for_family(family: ArchFamily) -> Self {
         let (version, max_links, enabled) = match family {
-            ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
+            // Kepler has no NVLink: the link was introduced with the Pascal
+            // Tesla P100, and the 470.256.02 Kepler classes carry no link
+            // capability.
+            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
                 (NvlinkVersion::None, 0, false)
             }
             ArchFamily::Pascal => (NvlinkVersion::V1_0, 4, true),

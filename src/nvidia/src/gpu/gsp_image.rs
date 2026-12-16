@@ -970,4 +970,62 @@ mod tests {
         }
         assert!(gsp_chips > 0, "the chip table must contain GSP chips");
     }
+
+    /// Every non-Null chip family has a firmware path for every release, the
+    /// C string is the same path plus one NUL, and the ABI form agrees with the
+    /// release it names.
+    #[test]
+    fn firmware_paths_cover_every_family_and_release() {
+        use GspFirmwareChipFamily::*;
+        const FAMILIES: [GspFirmwareChipFamily; 11] = [
+            Tu10x, Tu11x, Ga100, Ga10x, Ad10x, Gh100, Gb10x, Gb20x, Gb10y, Gb20y, Null,
+        ];
+        const RELEASES: [GspFwRelease; 5] = [
+            GspFwRelease::V580_178_04,
+            GspFwRelease::V580_196_07,
+            GspFwRelease::V620_70_06,
+            GspFwRelease::V620_73_04,
+            GspFwRelease::V620_85_02,
+        ];
+        for family in FAMILIES {
+            for release in RELEASES {
+                let path = firmware_filename_for_release(family, release);
+                if matches!(family, Null) {
+                    assert!(path.is_none(), "{family:?} {release:?}");
+                    assert!(firmware_filename_cstr_for_release(family, release).is_none());
+                    continue;
+                }
+                let path = path.expect("every non-Null family has a path");
+                assert!(path.starts_with("nvidia/"), "{path}");
+                assert!(path.ends_with(".bin"), "{path}");
+                let in_dir = path
+                    .strip_prefix("nvidia/")
+                    .and_then(|rest| rest.strip_prefix(release.dir()))
+                    .is_some_and(|rest| rest.starts_with('/'));
+                assert!(in_dir, "{path} for {release:?}");
+                assert!(!path.as_bytes().contains(&0));
+                let cstr = firmware_filename_cstr_for_release(family, release)
+                    .expect("the C string matches the path");
+                assert_eq!(&cstr[..cstr.len() - 1], path.as_bytes());
+                assert_eq!(cstr[cstr.len() - 1], 0);
+            }
+        }
+        for (abi, release) in [
+            (GspAbiVersion::R580, GspFwRelease::V580_178_04),
+            (GspAbiVersion::R620, GspFwRelease::V620_70_06),
+        ] {
+            for family in FAMILIES {
+                assert_eq!(
+                    firmware_filename_for_abi(family, abi),
+                    firmware_filename_for_release(family, release),
+                    "{family:?} {abi:?}"
+                );
+                assert_eq!(
+                    firmware_filename_cstr_for_abi(family, abi),
+                    firmware_filename_cstr_for_release(family, release),
+                    "{family:?} {abi:?}"
+                );
+            }
+        }
+    }
 }

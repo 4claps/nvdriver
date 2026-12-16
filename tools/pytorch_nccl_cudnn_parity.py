@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import os
 import struct
 import sys
@@ -40,11 +41,25 @@ def tensor_digest(t: torch.Tensor) -> str:
     return _payload_digest(raw)
 
 
+def _parameters(model) -> torch.Tensor:
+    return torch.nn.utils.parameters_to_vector(p.detach() for p in model.parameters())
+
+
+def _all_finite(*tensors: torch.Tensor) -> bool:
+    # Read one flag per suite, even for results on different model layers.
+    return bool(torch.stack([torch.isfinite(t.detach()).all() for t in tensors]).all().item())
+
+
+def _finite_or_none(value: float) -> float | None:
+    return value if math.isfinite(value) else None
+
+
 def ddp_parameter_digests(model) -> dict:
-    parameters = torch.nn.utils.parameters_to_vector(p.detach() for p in model.parameters())
+    parameters = _parameters(model)
     return {
         "ddp_weight_digest": tensor_digest(model[0].weight),
         "ddp_parameters_digest": tensor_digest(parameters),
+        "ddp_parameters_finite": _all_finite(parameters),
     }
 
 
@@ -120,7 +135,7 @@ def run_single_gpu_suite(device_idx: int = 0) -> dict:
         loss = F.mse_loss(out, target)
         loss.backward()
         opt.step()
-        losses.append(round(float(loss.item()), 6))
+        losses.append(_finite_or_none(round(float(loss.item()), 6)))
     transformer_weight_digest = tensor_digest(model.proj.weight)
 
     # 4. CUDA Graph capture & replay
@@ -143,6 +158,9 @@ def run_single_gpu_suite(device_idx: int = 0) -> dict:
     graph_matches_eager = torch.allclose(g_out, torch.relu(g_in @ g_w), rtol=1e-4, atol=1e-5)
 
     return {
+        "outputs_finite": None not in losses and _all_finite(
+            c32, c16, y_img, x_img.grad, _parameters(model), g_out,
+        ),
         "fp32_gemm_digest": tensor_digest(c32),
         "fp16_gemm_digest": tensor_digest(c16),
         "cudnn_out_digest": cudnn_out_digest,
@@ -274,8 +292,10 @@ def main() -> int:
             rendezvous = str(Path(directory) / "process-group")
             mp.spawn(_nccl_worker, args=(n_gpus, q, rendezvous), nprocs=n_gpus, join=True)
         items = sorted([q.get() for _ in range(n_gpus)], key=lambda d: d["rank"])
+        ddp_finite = all(r["ddp_parameters_finite"] for r in items)
         all_synced = (
             _collectives_match_expected(items, n_gpus)
+            and ddp_finite
             and len({r["ddp_weight_digest"] for r in items}) == 1
             and len({r["ddp_parameters_digest"] for r in items}) == 1
         )
@@ -285,13 +305,15 @@ def main() -> int:
             "all_reduce_digest": items[0]["all_reduce_digest"],
             "broadcast_digest": items[0]["broadcast_digest"],
             "all_gather_digest": items[0]["all_gather_digest"],
-            "reduce_scatter_vals": [r["reduce_scatter_val"] for r in items],
+            "reduce_scatter_vals": [_finite_or_none(r["reduce_scatter_val"]) for r in items],
+            "ddp_parameters_finite": ddp_finite,
             "ddp_weight_digest": items[0]["ddp_weight_digest"],
             "ddp_parameters_digest": items[0]["ddp_parameters_digest"],
         }
 
     out = {
-        "passed": single["cuda_graph_matches_eager"] and (nccl_results is None or nccl_results["all_synced"]),
+        "passed": (single["outputs_finite"] and single["cuda_graph_matches_eager"]
+                   and (nccl_results is None or nccl_results["all_synced"])),
         "torch_version": torch.__version__,
         "cuda_version": torch.version.cuda,
         "cudnn_version": torch.backends.cudnn.version(),
@@ -301,7 +323,7 @@ def main() -> int:
         "single_gpu": single,
         "nccl": nccl_results,
     }
-    print(json.dumps(out))
+    print(json.dumps(out, allow_nan=False))
     return 0 if out["passed"] else 1
 
 

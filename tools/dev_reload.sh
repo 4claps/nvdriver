@@ -15,6 +15,9 @@
 # A wedged GSP-RM makes unbind/rmmod wait forever; the script then reports it and leaves
 # the stuck command behind.
 # Exit 3 specifically reports failed udev settling after replacement and alias restoration.
+# Exit 4 comes from tools/dev_health.sh post: the module loaded but /dev/nvidiactl or /dev/nvidia0
+# does not exist (no 70-nvdriver.rules / nvdriver-devnodes.service). Bind the nodes and rerun the
+# health check; no reload retry is needed.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -60,8 +63,10 @@ v=$(read_bool_param /sys/module/nvidia_rs/parameters/uvm_sysfs_compat)
 if [ -e /sys/module/nvidia_rs_modeset ]; then
     [ -f "$MODESET_KO" ] || { echo "missing $MODESET_KO (needed to reload loaded nvidia_rs_modeset)"; exit 2; }
     RELOAD_MODESET=1
-    v=$(read_bool_param /sys/module/nvidia_rs_modeset/parameters/virtual_display)
-    [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS virtual_display=$v"
+    for p in virtual_display modeset_sysfs_compat; do
+        v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
+        [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
+    done
     if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
         v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
         case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
@@ -116,6 +121,58 @@ apply_saved_aliases() (
     sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
 )
 
+stop_persistence() {
+    command -v systemctl >/dev/null 2>&1 || return 0
+    load_state=$(systemctl show -p LoadState --value nvidia-persistenced) || return 1
+    case "$load_state" in
+        loaded|masked|not-found) ;;
+        *) return 1 ;;
+    esac
+    # Removing or masking a unit file does not stop an already active daemon.
+    activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || return 1
+    case "$activity" in
+        inactive|failed) return 0 ;;
+        active) [ "$load_state" = loaded ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    # A timed-out stop job may still be running. Never race it with teardown or restart.
+    if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
+        echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
+        echo "Wait for the stop job to finish, then restore and verify the service before retrying." >&2
+        return 1
+    fi
+    PERSISTED=1
+}
+
+restore_persistence() {
+    [ "$PERSISTED" -ne 0 ] || return 0
+    PERSISTED=0
+    # A daemon start can open GPU nodes, so recheck passive host safety first.
+    if ! sh tools/dev_health.sh pre; then
+        echo "unsafe host during persistence restoration; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
+    # The pre-load check allows a missing core. Restoration requires a live one.
+    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) ||
+       [ "$core_state" != live ]; then
+        echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
+        return 1
+    fi
+    # Bound the client wait. A timed-out systemd job may still be active;
+    # fail closed without probing GPU nodes or retrying the start.
+    sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
+    start_rc=$?
+    if [ "$start_rc" -eq 124 ] || [ "$start_rc" -eq 137 ]; then
+        echo "persistence start timed out; systemd job may still be running; not probing GPU" >&2
+        return 1
+    fi
+    if [ "$start_rc" -ne 0 ] ||
+       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
+        echo "failed to restore nvidia-persistenced" >&2
+        return 1
+    fi
+}
+
 PERSISTED=0
 SAVED_ALIASES=
 if [ -e /sys/module/nvidia_rs ]; then
@@ -123,8 +180,10 @@ if [ -e /sys/module/nvidia_rs ]; then
         echo "cannot snapshot device aliases; no reload attempted" >&2
         exit 1
     }
-    systemctl is-active --quiet nvidia-persistenced 2>/dev/null && PERSISTED=1
-    sudo systemctl stop nvidia-persistenced 2>/dev/null
+    stop_persistence || {
+        echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
+        exit 1
+    }
     H=$(holders)
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
@@ -139,6 +198,8 @@ if [ -e /sys/module/nvidia_rs ]; then
         if [ -n "$SAVED_ALIASES" ]; then
             apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
         fi
+        # No module teardown has started; restore the original service intent.
+        restore_persistence || :
         exit 1
     fi
     if [ "$RELOAD_DRM" -ne 0 ]; then
@@ -190,34 +251,6 @@ fi
 sudo insmod "$KO" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
-restore_persistence() {
-    [ "$PERSISTED" -ne 0 ] || return 0
-    PERSISTED=0
-    # A daemon start can open GPU nodes, so recheck passive host safety first.
-    if ! sh tools/dev_health.sh pre; then
-        echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
-        return 1
-    fi
-    # The pre-load check allows a missing core. Restoration requires a live one.
-    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) ||
-       [ "$core_state" != live ]; then
-        echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
-        return 1
-    fi
-    # Bound the client wait. A timed-out systemd job may still be active;
-    # fail closed without probing GPU nodes or retrying the start.
-    sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
-    start_rc=$?
-    if [ "$start_rc" -eq 124 ] || [ "$start_rc" -eq 137 ]; then
-        echo "persistence start timed out; systemd job may still be running; not probing GPU" >&2
-        return 1
-    fi
-    if [ "$start_rc" -ne 0 ] ||
-       ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-        echo "failed to restore nvidia-persistenced after core reload" >&2
-        return 1
-    fi
-}
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0

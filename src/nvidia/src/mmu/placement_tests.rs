@@ -767,11 +767,10 @@ fn a_failed_hs_load_leaves_the_heap_as_it_was() {
     assert_eq!(heap.free_ranges(), [(0x10_0000, 0x10_b000)]);
 }
 
-#[test]
-fn quadro_gv100_display_placement_and_bar2_plan() {
+fn v100_first_open_inputs() -> Inputs {
     let mut model = Model::new(&V100);
     let hidden_bytes = hidden_aperture_bytes(&mut model, HiddenConfig::GV100_FIRST_OPEN).unwrap();
-    let inputs = Inputs {
+    Inputs {
         framebuffer_range: model.registers[&FRAMEBUFFER_RANGE],
         hidden_bytes,
         ltc_geometry: model.registers[&LTC_GEOMETRY],
@@ -779,7 +778,12 @@ fn quadro_gv100_display_placement_and_bar2_plan() {
         workaround: false,
         attribute_bytes: 0,
         other_heap_bytes: 0,
-    };
+    }
+}
+
+#[test]
+fn quadro_gv100_display_placement_and_bar2_plan() {
+    let inputs = v100_first_open_inputs();
 
     // Headless path is unchanged.
     let headless = first_open(inputs).unwrap();
@@ -904,5 +908,40 @@ fn verify_vga_display_class_fails_closed_before_engine_transition() {
     assert_eq!(
         DisplayVerifyError::BadRegisterWord(DISPLAY_FUSE).errno(),
         -95
+    );
+}
+
+#[test]
+fn display_instance_memory_tracks_reservation_independently_of_workaround_prefix() {
+    let base_inputs = v100_first_open_inputs();
+    let headless = first_open(base_inputs).unwrap();
+    assert_eq!(headless.display_instance_memory(), None);
+
+    let mut wa_inputs = base_inputs;
+    wa_inputs.workaround = true;
+    let headless_wa = first_open(wa_inputs).unwrap();
+    assert_eq!(headless_wa.layout.bar1_instance, BIG_PAGE);
+    assert_eq!(headless_wa.display_instance_memory(), None);
+
+    let disp_no_wa =
+        first_open_with_display(base_inputs, Some(DisplayReservation::GV100), None).unwrap();
+    assert_eq!(
+        disp_no_wa.display_instance_memory(),
+        Some(disp_no_wa.reserved_base)
+    );
+    assert_eq!(
+        disp_no_wa.bar1_instance_block(),
+        disp_no_wa.reserved_base + BIG_PAGE
+    );
+
+    let disp_with_wa =
+        first_open_with_display(wa_inputs, Some(DisplayReservation::GV100), None).unwrap();
+    assert_eq!(
+        disp_with_wa.display_instance_memory(),
+        Some(disp_with_wa.reserved_base + BIG_PAGE)
+    );
+    assert_eq!(
+        disp_with_wa.bar1_instance_block(),
+        disp_with_wa.reserved_base + 2 * BIG_PAGE
     );
 }

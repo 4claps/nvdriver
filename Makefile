@@ -1,6 +1,8 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
+# TARGET_STOCK_ABI=580|620|<release> (or NV_RS_TARGET_STOCK_ABI) selects the stock release the bridge checks conform to.
+TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
 .PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
 modules:
@@ -12,10 +14,10 @@ modules:
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
-	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(UVM_CONFORMANCE_ARGS)
+	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
 modeset-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
-	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py $(MODESET_CONFORMANCE_ARGS)
+	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
@@ -31,6 +33,7 @@ help:
 	@echo "make modules: build the nvidia_rs kernel module"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
 	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
+	@echo "make uvm-bridge|modeset-bridge TARGET_STOCK_ABI=580|620: conform to that stock release (default: the installed one)"
 	@echo "make test: run the Rust workspace tests on the host"
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
@@ -66,9 +69,18 @@ check:
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
 	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
+	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
+	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
+	cd $(ROOT) && python3 tools/generate_class_db_580.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
@@ -81,6 +93,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_control_privilege_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_timeout_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_thread_timeout_oracle.py --check
 	cd $(ROOT) && tools/generate_pf_board_ids.py --check
@@ -90,6 +103,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_bindings_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_aspm_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_register_policy_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_dma_caps_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_check_lpwr108.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_pool_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_objects_oracle.py --check
@@ -97,6 +111,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_owned_clock_templates.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_factory_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_registry_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_pcie_power_control_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_size_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_read_binary.py --check
@@ -164,6 +179,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_nbsi_prefix_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_history_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_ccb_entry_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_level_program.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_owned_oracle.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_factory_oracle.py --check
@@ -171,6 +187,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/gpu_generate_clock_cache_oracle.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_inputs_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_host_time_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_therm_sensor_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_host_time_bindings.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_thread_registration_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_init_binary.py --check
@@ -185,9 +202,11 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_fwcopy_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_tail_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_source_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_selection_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_backing_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_default_size_binary.py --check

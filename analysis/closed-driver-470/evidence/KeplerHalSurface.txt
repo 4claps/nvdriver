@@ -1,0 +1,59 @@
+ === per-generation symbol counts ===
+   GK104    39
+   GK110    3
+   GM200    3
+   GP100    3
+   GV100    4
+ === Kepler surface by subsystem prefix ===
+   _memmgr        1
+   bus            12
+   dma            3
+   fifo           9
+   flcn           6
+   gr             2
+   rc             4
+   sec            5
+ === KEPLER HAL SURFACE (s_<fn>_<GEN>_<addr>) ===
+   s__memmgrScrubMemoryCpu_GK104_01edd440	01edd440	-1
+   s_busCreateFbSegment_GK104_01ec08a0	01ec08a0	-1
+   s_busCreatePerfBuffer_GK104_01ec07a0	01ec07a0	-1
+   s_busDestroyFbSegment_GK104_01ec0880	01ec0880	-1
+   s_busDestroyPerfBuffer_GK104_01ec0780	01ec0780	-1
+   s_busFlush_GK104_01ec0808	01ec0808	-1
+   s_busIFBInit_GK104_01ec07f0	01ec07f0	-1
+   s_busInitBar1_GK104_01ec08c0	01ec08c0	-1
+   s_busInitInstBlk_GK104_01ec08e0	01ec08e0	-1
+   s_busMapFbAperture_GK104_01ec0840	01ec0840	-1
+   s_busPerfBufferInstBlkUpdate_GK104_01ec07c0	01ec07c0	-1
+   s_busUnmapFbAperture_GK104_01ec0820	01ec0820	-1
+   s_busUpdateRmAperture_GK104_01ec0860	01ec0860	-1
+   s_dmaAllocMapping_GK104_01edafc0	01edafc0	-1
+   s_dmaFreeMapping_GK104_01edafa0	01edafa0	-1
+   s_dmaMapBuffer_GK104_01edaf80	01edaf80	-1
+   s_fifoChannelAllocMem_GK104_01eded30	01eded30	-1
+   s_fifoChannelDestroyMem_GK104_01eded10	01eded10	-1
+   s_fifoChannelGroupDisable_GK110_01edf880	01edf880	-1
+   s_fifoChannelGroupEnable_GK110_01edf8a0	01edf8a0	-1
+   s_fifoChannelHwStateAlloc_GK104_01eded50	01eded50	-1
+   s_fifoCommitEngineContext_GK104_01edecd0	01edecd0	-1
+   s_fifoReleaseChannel_GK104_01edecf0	01edecf0	-1
+   s_fifoSetChannelGroupInUse_GK110_01edf8f0	01edf8f0	-1
+   s_fifoSetChannelInUse_GK104_01eded90	01eded90	-1
+   s_flcnBootstrapOS_GK104_01ee5090	01ee5090	-1
+   s_flcnBootstrapWithNoLoader_GK104_01ee50c0	01ee50c0	-1
+   s_flcnEnable_GK104_01ee5120	01ee5120	-1
+   s_flcnHaltEngine_GK104_01ee5140	01ee5140	-1
+   s_flcnLoadUcode_GK104_01ee5070	01ee5070	-1
+   s_flcnWaitForResetToFinish_GK104_01ee5050	01ee5050	-1
+   s_grWaitIdleForSwMethod_GK104_01f6a160	01f6a160	-1
+   s_grWaitIdle_GK104_01f6a180	01f6a180	-1
+   s_rcInitWatchdogPushbuffer_GK104_01f98b60	01f98b60	-1
+   s_rcInitWatchdog_GK104_01f98ba0	01f98ba0	-1
+   s_rcTeardownWatchdog_GK104_01f98b80	01f98b80	-1
+   s_rcWatchdog_GK104_01f98b20	01f98b20	-1
+   s_secCanStartDHKeyExchange_GK104_01ec0fe0	01ec0fe0	-1
+   s_secDHKeyExchangeSetup_GK104_01ec0fc0	01ec0fc0	-1
+   s_secHdcpKeyDecrypt_GK104():_timeo_01ec0f10	01ec0f10	-1
+   s_secHdcpKeyDecrypt_GK104():_timeo_01ec0f58	01ec0f58	-1
+   s_secPokeDHKeyExchange_GK104_01ec0fa0	01ec0fa0	-1
+   (total: 42)

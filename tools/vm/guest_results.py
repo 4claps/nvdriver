@@ -5,7 +5,8 @@ import json
 import re
 
 # Assertions of tests/vm/rmapi_user_test.c.
-RMAPI_USER_CHECKS = 457
+RMAPI_USER_CHECKS = 460
+RMAPI_BATCH_EXTRA_CHECKS = 2
 
 
 def _exact_int(record, field, expected):
@@ -68,6 +69,39 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"result {index}: invalid GPU parity claim")
         if not _exact_int(result, "dma_roundtrip_bytes", 64):
             errors.append(f"result {index}: missing DMA round trip")
+    capabilities = re.findall(r"NV_RS_VM_PAGE_BATCH_CAPABILITY ([01])(?:\s|$)", serial)
+    user_modes = re.findall(r"NV_RS_VM_PAGE_BATCH_USER_MODE ([01])(?:\s|$)", serial)
+    if (len(capabilities) != 2 or len(set(capabilities)) != 1 or
+            user_modes != capabilities):
+        errors.append("missing or inconsistent page batch capability evidence")
+    batch_enabled = capabilities == ["1", "1"]
+    if batch_enabled:
+        for marker in ("NV_RS_VM_BATCH_PARTIAL_FAIL", "NV_RS_VM_BATCH_REFS_RESTORED",
+                       "NV_RS_VM_BATCH_RETRY_PASS"):
+            if serial.count(marker) != 2:
+                errors.append("expected two " + marker + " results")
+        blocks = re.findall(r"NV_RS_VM_PAGE_BATCH_BEGIN(.*?)NV_RS_VM_PAGE_BATCH_END", serial, re.S)
+        if len(blocks) != 2:
+            errors.append("expected two page batch benchmark blocks")
+        for block in blocks:
+            pairs = re.findall(r"NV_RS_VM_PAGE_BATCH_PAIR (\{[^\n]*\})", block)
+            try:
+                rows = [json.loads(row) for row in pairs]
+                expected = [(pages, pair) for pages in (16, 512) for pair in range(16)]
+                if (len(rows) != 32 or
+                    any(set(row) != {"pages", "pair", "maps", "scalar_ns", "batch_ns"}
+                        or any(type(value) is not int for value in row.values())
+                        or row["maps"] != 8 or min(row["scalar_ns"], row["batch_ns"]) <= 0
+                        for row in rows) or
+                    [(row["pages"], row["pair"]) for row in rows] != expected):
+                    errors.append("invalid page batch pairs")
+            except (TypeError, ValueError, KeyError):
+                errors.append("unreadable page batch pairs")
+    elif any(marker in serial for marker in (
+            "NV_RS_VM_BATCH_PARTIAL_FAIL", "NV_RS_VM_BATCH_REFS_RESTORED",
+            "NV_RS_VM_BATCH_RETRY_PASS", "NV_RS_VM_PAGE_BATCH_BEGIN",
+            "NV_RS_VM_PAGE_BATCH_END", "NV_RS_VM_PAGE_BATCH_PAIR")):
+        errors.append("unexpected batch evidence on scalar-only build")
     # RM API control node driven from guest userspace, once per module load.
     rmapi = re.findall(r"NV_RS_VM_RMAPI_PASS (\{[^\n]*\})", serial)
     if len(rmapi) != 2:
@@ -78,7 +112,7 @@ def validate_guest_results(results, serial, iommu):
         except ValueError:
             errors.append("unreadable RM API userspace result")
             continue
-        expected = {"checks": RMAPI_USER_CHECKS, "gpus": 1, "gpu_id": 1}
+        expected = {"checks": RMAPI_USER_CHECKS + (RMAPI_BATCH_EXTRA_CHECKS if batch_enabled else 0), "gpus": 1, "gpu_id": 1}
         if record != expected or any(type(value) is not int for value in record.values()):
             errors.append("missing/incomplete RM API userspace checks")
     if "NV_RS_VM_RMAPI_FAIL" in serial:

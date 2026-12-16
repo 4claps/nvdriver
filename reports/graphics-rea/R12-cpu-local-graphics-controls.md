@@ -6,7 +6,7 @@ Control flags from `src/nvidia/src/rmapi/control_table.rs`: 0x40 = ROUTE_TO_PHYS
 
 | cmd | handler | flags | stock route | verdict |
 |---|---|---|---|---|
-| 0x20800170 GPU_GET_ENGINES_V2 | _nv057800rm (V1 _nv057801rm wraps it, 0x154-byte local) | 0x10109 | CPU, from engineDB | DIVERGES (SEC2) |
+| 0x20800170 GPU_GET_ENGINES_V2 | _nv057800rm (V1 _nv057801rm wraps it, 0x154-byte local) | 0x10109 | CPU, from engineDB | DIVERGED (SEC2) when measured; fixed for the AD106 GeForce |
 | 0x20801201 GR_GET_INFO | _nv058173rm -> _nv013957rm | 0x118 | CPU, copies KernelGraphics static-info list | value path equal, not byte-comparable |
 | 0x20801227 GR_GET_CAPS_V2 | _nv058160rm | 0x10a | CPU, static-info caps, sets params[0x28]=1 | not exercised in captures |
 | 0x20801206 GR_GET_ZCULL_INFO | _nv058184rm | 0x10109 | CPU, 0x28 bytes copied from static info +0x1290 | MATCH [O] 0 byte diffs |
@@ -23,7 +23,7 @@ Control flags from `src/nvidia/src/rmapi/control_table.rs`: 0x40 = ROUTE_TO_PHYS
 - [O] stock (R11 table, 121 classes) contains class 0xb6b9 under engdesc 0x28c40800 = OBJSEC2 inst 0 (ENG row in `.rodata+0x1fbe0`; `gfx_class_db_580.py`).
   So stock lists engine 0x26 (SEC2): stock `[0x1,0x9,0xa,0xb,0xc,0x13,0x1b,0x22,0x26,0x33]` (n=10), rs n=9 without 0x26 and with 0x33 moved up.
   Byte diff of pout: count 0x0a vs 0x09, list[8]=0x26 vs 0x33, list[9]=0x33 vs 0. Identical on all 4 workloads, every occurrence.
-- Rust cause: `src/nvidia/src/gpu/gsp_split_turing.rs:17` `engine_exposed` returns false for t==0x26 unconditionally (comment: "no SEC2 class on a TU1xx", true for TU116 only);
+- Rust cause when measured (fixed since for the AD106 GeForce: `ExposurePolicy::ClassDatabase.sec2_class`): `src/nvidia/src/gpu/gsp_split_turing.rs:17` `engine_exposed` returned false for t==0x26 unconditionally (comment: "no SEC2 class on a TU1xx", true for TU116 only);
   `src/nvidia/kernel/ga10x_mem.rs:1558` (`engine_exposed`, `ce_class_db` branch calls it; else-branch also hard-codes `t == 0x26`);
   applied by `ga10x_objects.rs:2095` `kernel_view` (cmd 0x2080_0170 arm, ~2100-2112). Test pinning the wrong behaviour: `gsp_split_turing.rs:74`.
 - Fix class: SEC2 exposure must follow the class DB of the chip (AD10x: present because the CPU table row (0xb6b9, OBJSEC2) survives the removal pass),

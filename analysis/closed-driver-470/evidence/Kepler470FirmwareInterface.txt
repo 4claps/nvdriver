@@ -1,0 +1,12 @@
+=== nv_put_firmware @ 001058e0 === (GhidraScript)  
+
+ (GhidraScript)  
+=== nv_get_firmware @ 00105820 === (GhidraScript)  
+
+ (GhidraScript)  
+=== nv_firmware_path @ 001057d0 === (GhidraScript)  
+
+ (GhidraScript)  
+=== nv_is_rm_firmware_active @ 00105780 === (GhidraScript)  
+
+ (GhidraScript)  

@@ -112,6 +112,10 @@ class CudaParitySuiteArchTests(unittest.TestCase):
         self.assertIn("CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH */) coop_supported = attr_vals[i];", text)
         self.assertIn("if (!coop_skipped) {", text)
         self.assertIn('if (coop_skipped)\n        printf("\\"coop_skipped\\":true,");', text)
+        # Stream-ordered allocation (section 1r) is gated on the device attribute: Maxwell reports 0.
+        self.assertIn("CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED */, dev));", text)
+        self.assertIn("if (!mempool_skipped) {", text)
+        self.assertIn('if (mempool_skipped)\n        printf("\\"mempool_skipped\\":true,");', text)
 
 
 if __name__ == "__main__":

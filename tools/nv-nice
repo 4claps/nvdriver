@@ -373,6 +373,28 @@ def run(
     if rest and rest[0] == "--":
         rest = rest[1:]
 
+    pids = _expand_ids(args.pid)
+    pgids = _expand_ids(args.pgid)
+    if args.pid and not pids:
+        raise ValueError("invalid -p/--pid target list: no valid PIDs")
+    if args.pgid and not pgids:
+        raise ValueError("invalid -g/--pgid target list: no valid PGIDs")
+
+    has_targets = bool(pids or pgids)
+    launching = not has_targets and bool(rest) and not args.list
+    if has_targets or launching:
+        target_nice, is_auto, is_desktop = resolve_target_spec(args)
+    if has_targets:
+        if not is_auto and target_nice is None:
+            if not rest:
+                raise ValueError("specify a nice level (-20..19), preset (--bg/--idle/--desktop), or --auto")
+            target_nice = parse_nice_value(rest[0])
+            rest = rest[1:]
+        if rest:
+            raise ValueError(f"unexpected trailing arguments for -p/-g: {rest}")
+    elif launching and is_auto:
+        raise ValueError("--auto cannot be used when launching a new command")
+
     # Policy / desktop_comm / sync commands
     if args.policy or args.desktop_comm or args.sync:
         commands = []
@@ -396,23 +418,7 @@ def run(
         if not (args.pid or args.pgid or rest or args.list or args.json):
             return 0
 
-    pids = _expand_ids(args.pid)
-    pgids = _expand_ids(args.pgid)
-    if args.pid and not pids:
-        raise ValueError("invalid -p/--pid target list: no valid PIDs")
-    if args.pgid and not pgids:
-        raise ValueError("invalid -g/--pgid target list: no valid PGIDs")
-
-    if pids or pgids:
-        target_nice, is_auto, is_desktop = resolve_target_spec(args)
-        if not is_auto and target_nice is None:
-            if not rest:
-                raise ValueError("specify a nice level (-20..19), preset (--bg/--idle/--desktop), or --auto")
-            target_nice = parse_nice_value(rest[0])
-            rest = rest[1:]
-        if rest:
-            raise ValueError(f"unexpected trailing arguments for -p/-g: {rest}")
-
+    if has_targets:
         target_pids = list(pids)
         if pgids:
             proc_data = _proc_read(read_fn, args.proc_file)
@@ -477,10 +483,7 @@ def run(
                     )
         return 1 if linux_failed else 0
 
-    if rest and not args.list:
-        target_nice, is_auto, is_desktop = resolve_target_spec(args)
-        if is_auto:
-            raise ValueError("--auto cannot be used when launching a new command")
+    if launching:
         if target_nice is None:
             inherited = getpriority_fn(0)
             target_nice = max(-20, min(19, inherited + 10))  # Match POSIX nice(1) default increment (+10)

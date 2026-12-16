@@ -22,6 +22,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "clock_store_adapter.h"
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
@@ -56,7 +57,9 @@ struct nv_rs_gpu_owner {
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
-    bool runtime_gr_reset_req;
+    struct mutex runtime_gr_reset_lock;
+    spinlock_t runtime_gr_reset_spin;
+    atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     u32 runtime_hshub_cfg[4];
@@ -71,6 +74,10 @@ static bool hardware_inventory;
 module_param(hardware_inventory, bool, 0400);
 MODULE_PARM_DESC(hardware_inventory, "Log a read-only register inventory at first open");
 bool nv_rs_hardware_inventory(void) { return hardware_inventory; }
+static bool preserve_tu106_bar1;
+module_param(preserve_tu106_bar1, bool, 0444);
+MODULE_PARM_DESC(preserve_tu106_bar1, "Opt in to the exact verified TU106 boot-ROM BAR1 plan (default: 0)");
+bool nv_rs_preserve_tu106_bar1(void) { return preserve_tu106_bar1; }
 /* Diagnostic capture only: do not change firmware admission or startup on
  * missing crypto support, allocation failure, or digest failure. */
 static bool firmware_provenance;
@@ -88,9 +95,52 @@ u64 nv_rs_provenance_begin(struct nv_rs_pci *pci, u64 generation)
     if (!attempt)
         return 0;
     dev_info(nv_rs_pci_device(pci),
-             "provenance v1 begin attempt=%llu generation=%llu\n",
+             "provenance v2 begin attempt=%llu generation=%llu\n",
              (unsigned long long)attempt, (unsigned long long)generation);
     return attempt;
+}
+
+static int provenance_hash(const u8 *data, size_t size, u8 *digest)
+{
+    int error = -EOPNOTSUPP;
+#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
+    if (size <= UINT_MAX) {
+        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
+        if (IS_ERR(tfm)) {
+            error = PTR_ERR(tfm);
+        } else {
+            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
+            if (!desc) {
+                error = -ENOMEM;
+            } else {
+                desc->tfm = tfm;
+                error = crypto_shash_digest(desc, data, (unsigned int)size, digest);
+                kfree(desc);
+            }
+            crypto_free_shash(tfm);
+        }
+    } else {
+        error = -EOVERFLOW;
+    }
+#endif
+    return error;
+}
+
+/* The caller owns immutable CPU bytes through return; this does not read a
+ * device or acquire firmware. Never publish a partial digest on failure. */
+int nv_rs_boot_input_sha256(const void *buffer, size_t bytes, u8 out[32])
+{
+    u8 digest[32];
+    int error;
+    if (!buffer || !out || !bytes || bytes > 64 * 1024 * 1024)
+        return -EINVAL;
+    if (!nv_rs_clock_store_process_context())
+        return -EWOULDBLOCK;
+    error = provenance_hash(buffer, bytes, digest);
+    if (error)
+        return error;
+    memcpy(out, digest, sizeof(digest));
+    return 0;
 }
 
 /* The caller holds the original loader handle and invokes this only after
@@ -107,35 +157,37 @@ void nv_rs_provenance_staged(struct nv_rs_pci *pci, u64 attempt, u32 role,
     if (!attempt || !pci || !fw || !version || !version_len || version_len > 32 ||
         role > 1 || !fw->data || !fw->size)
         return;
-#if IS_REACHABLE(CONFIG_CRYPTO_HASH)
-    if (fw->size <= UINT_MAX) {
-        struct crypto_shash *tfm = crypto_alloc_shash("sha256", 0, 0);
-        if (IS_ERR(tfm)) {
-            error = PTR_ERR(tfm);
-        } else {
-            struct shash_desc *desc = kmalloc(sizeof(*desc) + crypto_shash_descsize(tfm), GFP_KERNEL);
-            if (!desc) {
-                error = -ENOMEM;
-            } else {
-                desc->tfm = tfm;
-                error = crypto_shash_digest(desc, fw->data, (unsigned int)fw->size, digest);
-                kfree(desc);
-            }
-            crypto_free_shash(tfm);
-        }
-    } else {
-        error = -EOVERFLOW;
-    }
-#endif
+    error = provenance_hash(fw->data, fw->size, digest);
     if (error) {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
+                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu digest_error=%d\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, error);
     } else {
         dev_info(nv_rs_pci_device(pci),
-                 "provenance v1 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
+                 "provenance v2 staged attempt=%llu role=%u version=%.*s size=%zu sha256=%*phN\n",
                  (unsigned long long)attempt, role, (int)version_len, version, fw->size, 32, digest);
     }
+}
+
+/* Hash an already-owned auxiliary input after its successful preparation.
+ * Source: 0 bundled bytes, 1 external firmware, 2 copied VBIOS.
+ * Neither this nor a container hash establishes the final DMA image. */
+void nv_rs_provenance_aux(struct nv_rs_pci *pci, u64 attempt, u32 role,
+                         u32 source, const u8 *data, size_t size)
+{
+    u8 digest[32];
+    int error;
+    if (!attempt || !pci || !data || !size || role > 3 || source > 2)
+        return;
+    error = provenance_hash(data, size, digest);
+    if (error)
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu digest_error=%d\n",
+                 (unsigned long long)attempt, role, source, size, error);
+    else
+        dev_info(nv_rs_pci_device(pci),
+                 "provenance v2 auxiliary attempt=%llu role=%u source=%u size=%zu sha256=%*phN\n",
+                 (unsigned long long)attempt, role, source, size, 32, digest);
 }
 
 static bool open_trace;
@@ -162,6 +214,17 @@ static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
+static bool uvm_pma_window = false;
+module_param(uvm_pma_window, bool, 0444);
+MODULE_PARM_DESC(uvm_pma_window, "GV100/legacy: carve a PMA window for nvidia_rs_uvm_bridge out of the RM user heap (default 0: full heap, the bridge gets no PMA frames)");
+bool nv_rs_uvm_pma_window_enabled(void)
+{
+    if (!uvm_pma_window) {
+        pr_info_once("nvidia_rs: UVM bridge PMA window is disabled by default (fail-closed); "
+                     "pass nvidia_rs.uvm_pma_window=1 to carve PMA frames for nvidia_rs_uvm_bridge\n");
+    }
+    return uvm_pma_window;
+}
 static unsigned int v100_hbm_ndiv = 0;
 static atomic_t v100_hbm_ndiv_gen = ATOMIC_INIT(0);
 static int v100_hbm_ndiv_set(const char *val, const struct kernel_param *kp)
@@ -317,6 +380,13 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
+void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
+                           u32 active_ndiv)
+{
+    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
+           gpu_id, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
+           (unsigned long long)total_sbe, active_ndiv);
+}
 /*
  * Every GV100 HBM2 session outcome other than a verified unlock, which the two functions above
  * report. outcome is HbmOutcome and fault_kind is HbmSurveyFaultKind from hbm_clock.rs; the
@@ -408,9 +478,9 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         break;
     }
 }
-static unsigned int v100_p0_gpc_ndiv = 190;
+static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
-MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 190=1425MHz w/ PMU VOLT V/F scaling, auto-caps to 172=1290MHz if VOLT HS scaling unavailable; 204=1530MHz; 0=boot 555MHz)");
+MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling; 0=boot 555MHz)");
 u32 nv_rs_v100_p0_gpc_ndiv(void) { return READ_ONCE(v100_p0_gpc_ndiv); }
 static char v100_p0_gpc_ndiv_map[256] = "";
 module_param_string(v100_p0_gpc_ndiv_map, v100_p0_gpc_ndiv_map, sizeof(v100_p0_gpc_ndiv_map), 0644);
@@ -440,6 +510,10 @@ u32 nv_rs_v100_p0_volt_uv(void) {
         return 1050000u;
     return v100_p0_volt_uv;
 }
+static bool v100_pmu_volt = true;
+module_param(v100_pmu_volt, bool, 0444);
+MODULE_PARM_DESC(v100_pmu_volt, "GV100: enable automatic PMU VOLT dynamic V/F scaling from VBIOS tables (default 1; 0 disables automatic V/F selection, keeping boot rail & 1290 MHz cap unless explicit v100_p0_volt_uv override is set, #543/#853)");
+bool nv_rs_v100_pmu_volt(void) { return v100_pmu_volt; }
 /* #136: live board power + `nvidia-smi -pl` on GV100 boards whose PMU PMGR groups are
  * otherwise never populated (seen on SXM2-to-PCIe adapter boards). Builds the nine
  * PERF/PMGR board-object groups from the card's own VBIOS, sends them to the PMU, then
@@ -527,9 +601,9 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen)
     lnkctl2 = (u16)((lnkctl2 & ~PCI_EXP_LNKCTL2_TLS) | (target_gen & PCI_EXP_LNKCTL2_TLS));
     return pcie_capability_write_word(bridge, PCI_EXP_LNKCTL2, lnkctl2);
 }
-static bool idle_pstate = false;
+static bool idle_pstate = true;
 module_param(idle_pstate, bool, 0644);
-MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");
+MODULE_PARM_DESC(idle_pstate, "Built-in headless idle P-state power governor (default 1; steps GPC & LOGIC rail to P8 low-power idle after idle_pstate_delay_s and wakes immediately on activity, #169/#397)");
 bool nv_rs_idle_pstate(void) { return READ_ONCE(idle_pstate); }
 static unsigned int idle_pstate_delay_s = 5;
 module_param(idle_pstate_delay_s, uint, 0644);
@@ -537,8 +611,12 @@ MODULE_PARM_DESC(idle_pstate_delay_s, "Consecutive idle seconds before idle_psta
 u32 nv_rs_idle_pstate_delay_s(void) { return READ_ONCE(idle_pstate_delay_s); }
 static unsigned int idle_pstate_gpc_khz = 0;
 module_param(idle_pstate_gpc_khz, uint, 0644);
-MODULE_PARM_DESC(idle_pstate_gpc_khz, "Explicit idle GPC clock floor in kHz for idle_pstate=1 (0=safe 555 MHz arch default, #169)");
+MODULE_PARM_DESC(idle_pstate_gpc_khz, "Explicit idle GPC clock floor in kHz for idle_pstate=1 (0=safe 300 MHz P8 w/ V/F or 555 MHz boot-rail default, #169/#397)");
 u32 nv_rs_idle_pstate_gpc_khz(void) { return READ_ONCE(idle_pstate_gpc_khz); }
+static bool idle_pcie_gen = false;
+module_param(idle_pcie_gen, bool, 0644);
+MODULE_PARM_DESC(idle_pcie_gen, "Opt-in PCIe Gen1 downstep during idle_pstate LowPower and Gen3 restore on wake (default 0, #397)");
+bool nv_rs_idle_pcie_gen(void) { return READ_ONCE(idle_pcie_gen); }
 static unsigned int pascal_tlb_ack = 1;
 module_param(pascal_tlb_ack, uint, 0400);
 MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client address spaces (UVM channel registration and mappings, RM default mappings): 1 = wait for room in the MMU PRI FIFO before the invalidate and for PRI_FIFO_EMPTY set after it, as nouveau does, then the bus flush; 0 = the legacy wait for that bit clear, which an idle MMU never shows, so each invalidate waits out 10000 register reads and is reported failed (default: 1)");
@@ -633,7 +711,7 @@ void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss
 }
 static bool unlock_nvenc_sessions = true;
 module_param(unlock_nvenc_sessions, bool, 0444);
-MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial GeForce 8-session concurrent NVENC limit on GSP-RM GPUs (0x20808163; default: 1)");
+MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (0x20808163; default: 1)");
 bool nv_rs_unlock_nvenc_sessions(void) { return unlock_nvenc_sessions; }
 static bool disable_cuda_p2;
 module_param(disable_cuda_p2, bool, 0444);
@@ -803,16 +881,16 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
     }
-    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) so idle nvidia_rs_rtN
-     * workers do not inflate system load average by +1 per GPU or appear as D-state
-     * tasks while retaining identical wake_up() and signal-ignoring semantics. */
+    /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
+     * live power-cap enforcement (#853) converges within <= 2 s while idle
+     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
-                                READ_ONCE(owner->runtime_gr_reset_req) ||
+                                atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                 READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(1000));
-    if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
-        WRITE_ONCE(owner->runtime_gr_reset_req, false);
+                            msecs_to_jiffies(200));
+    if (!READ_ONCE(owner->runtime_stop_req) &&
+        atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
     }
     if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
@@ -866,11 +944,11 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
     for (;;) {
         wait_event_idle_timeout(owner->runtime_wq,
                                 READ_ONCE(owner->runtime_stop_req) ||
-                                    READ_ONCE(owner->runtime_gr_reset_req) ||
+                                    atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                     READ_ONCE(owner->runtime_hshub_req),
                                 msecs_to_jiffies(1000));
-        if (READ_ONCE(owner->runtime_gr_reset_req) && !READ_ONCE(owner->runtime_stop_req)) {
-            WRITE_ONCE(owner->runtime_gr_reset_req, false);
+        if (!READ_ONCE(owner->runtime_stop_req) &&
+            atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
             nv_rs_runtime_gr_reset_complete(pci, -ENOSYS);
             continue;
         }
@@ -924,29 +1002,78 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     return owner->runtime_hshub_rc;
 }
 
+bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    if (!owner)
+        return false;
+    return atomic_read_acquire(&owner->runtime_gr_reset_state) != 0;
+}
+
 void nv_rs_runtime_gr_reset_complete(struct nv_rs_pci *pci, int rc)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return;
+    /* Serialize rc publication, completion wakeup, and slot-idle transition
+     * under runtime_gr_reset_spin so a subsequent requester cannot reinit the
+     * completion before this signal finishes, without ever taking the
+     * requester's sleeping mutex. */
+    spin_lock(&owner->runtime_gr_reset_spin);
     owner->runtime_gr_reset_rc = rc;
+    atomic_set_release(&owner->runtime_gr_reset_state, 0);
     complete(&owner->runtime_gr_reset_done);
+    atomic_set_release(&owner->runtime_gr_reset_state, 0);
+    spin_unlock(&owner->runtime_gr_reset_spin);
 }
 
 int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
+    int rc;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    if (!mutex_trylock(&owner->runtime_gr_reset_lock))
+        return -EBUSY;
+    /* Reserve state 3 (preparing) under runtime_gr_reset_spin so the worker
+     * cannot claim an uninitialized request and a prior worker completion
+     * cannot race with reinit_completion(). */
+    spin_lock(&owner->runtime_gr_reset_spin);
+    if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0) {
+        spin_unlock(&owner->runtime_gr_reset_spin);
+        mutex_unlock(&owner->runtime_gr_reset_lock);
+        return -EBUSY;
+    }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
-    WRITE_ONCE(owner->runtime_gr_reset_req, true);
+    atomic_set_release(&owner->runtime_gr_reset_state, 1);
+    spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
-    if (left == 0)
-        return -ETIMEDOUT;
-    return owner->runtime_gr_reset_rc;
+    if (left == 0) {
+        /* Cancel unstarted work so the worker never executes a stale GR reset
+         * after recovery has timed out. If the worker already claimed the
+         * request (state == 2), drain it before returning. */
+        if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1) {
+            mutex_unlock(&owner->runtime_gr_reset_lock);
+            return -ETIMEDOUT;
+        }
+        left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
+                                           msecs_to_jiffies(5000));
+        if (left == 0) {
+            /* The runtime worker already claimed this reset (`state == 2`) and
+             * still owns GR0 hardware; report -EINPROGRESS so callers distinguish
+             * an in-flight runtime reset from an unstarted/cancelled -ETIMEDOUT. */
+            mutex_unlock(&owner->runtime_gr_reset_lock);
+            return -EINPROGRESS;
+        }
+    }
+    spin_lock(&owner->runtime_gr_reset_spin);
+    rc = owner->runtime_gr_reset_rc;
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    mutex_unlock(&owner->runtime_gr_reset_lock);
+    return rc;
 }
 
 /* Must be called with owner->runtime_lock held. If a previously timed-out
@@ -1030,7 +1157,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
-    owner->runtime_gr_reset_req = false;
+    atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_rc = 0;
@@ -1270,6 +1397,7 @@ void nv_rs_firmware_release(void *handle)
     release_firmware(handle);
 }
 void nv_rs_rm_api_lock(void) { mutex_lock(&rm_api); }
+bool nv_rs_rm_api_trylock(void) { return mutex_trylock(&rm_api); }
 void nv_rs_rm_api_unlock(void) { mutex_unlock(&rm_api); }
 void nv_rs_gsp_sessions_lock(void) { mutex_lock(&gsp_sessions_lock); }
 void nv_rs_gsp_sessions_unlock(void) { mutex_unlock(&gsp_sessions_lock); }
@@ -1371,6 +1499,9 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);
     mutex_init(&owner->runtime_lock);
+    mutex_init(&owner->runtime_gr_reset_lock);
+    spin_lock_init(&owner->runtime_gr_reset_spin);
+    atomic_set(&owner->runtime_gr_reset_state, 0);
     init_completion(&owner->runtime_stopped);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);

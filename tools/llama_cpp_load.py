@@ -383,9 +383,18 @@ def profile(plan, switches, args):
     if help_result.returncode != 0:
         raise ValueError(f"cannot inspect runtime options: {help_result.stderr[-1000:]}")
     help_text = help_result.stdout + help_result.stderr
+
+    def advertised(switch):
+        return re.search(r"(?<![\w-])" + re.escape(switch) + r"(?![\w-])", help_text)
+
     for switch in switches:
-        if not re.search(r"(?<![\w-])" + re.escape(switch) + r"(?![\w-])", help_text):
+        if not advertised(switch):
             raise ValueError(f"selected runtime does not advertise {switch}")
+    # Recent llama.cpp emits model buffer sizes at trace level. Avoid the
+    # per-token debug log in measured runs, and support older runtimes.
+    if advertised("--verbosity") and "--verbosity" not in cmd:
+        cmd.extend(("--verbosity", "4"))
+
     def run(command):
         verify_checkpoint(plan)
         report = run_profile(command, args.timeout, options, bool(args.prompt_file))

@@ -1,0 +1,153 @@
+Kepler 470 per-chip primary and display class IDs
+
+Target oracle:
+  /tmp/opencode/kepler-470/nvidia.ko
+  sha256: 4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
+
+[S] NVIDIA's published 3D class table
+
+Source:
+  https://raw.githubusercontent.com/NVIDIA/open-gpu-doc/master/classes/3d/README.txt
+  fetched 2026-12-13
+  sha256: 0b542b02e17d6cd59e3676ce270ed6bbefdea6fc33d9ff041f268ac26f13e65d
+
+Relevant entries:
+
+  Class Name:                 KEPLER_A
+  3D Class Header:            cla097.h
+  GPUs:                       gk104, gk106, gk107
+
+  Class Name:                 KEPLER_B
+  3D Class Header:            cla197.h
+  GPUs:                       gk110, gk208
+
+The corresponding class IDs are defined by the same published class set as:
+
+  KEPLER_A        0x0000a097
+  KEPLER_B        0x0000a197
+
+[S] NVIDIA's published EVO display-class table
+
+Source:
+  https://download.nvidia.com/open-gpu-doc/Display-Class-Methods/2/README.txt
+  fetched 2026-12-13
+  sha256: 0f4e7318f75010da2a1c7a257813775245e1072ff8800c825f8dee0edeab5784
+
+Relevant entries:
+
+  Class Name:                 DISP021X
+  Software Class Number:      9170
+  Cursor Channel:             cl917a.h
+  Overlay Immediate Channel:  cl917b.h
+  Base Channel:               cl917c.h
+  Core Channel:               cl917d.h
+  Overlay Channel:            cl917e.h
+  GPUs:                       gk104, gk106, gk107
+
+  Class Name:                 DISP022X
+  Software Class Number:      9270
+  Cursor Channel:             cl917a.h
+  Overlay Immediate Channel:  cl917b.h
+  Base Channel:               cl927c.h
+  Core Channel:               cl927d.h
+  Overlay Channel:            cl917e.h
+  GPUs:                       gk110, gk208
+
+[S-independent] Local Nouveau corroboration
+
+Nouveau source root:
+  /usr/src/linux-6.18.58-gentoo/drivers/gpu/drm/nouveau
+
+Class constants:
+  include/nvif/class.h
+  sha256: accf5976f71d17943dca4b633b5bf5bd3e60bdc5f35fb202c8ea9854d95478d1
+
+  KEPLER_CHANNEL_GPFIFO_A  0x0000a06f
+  KEPLER_CHANNEL_GPFIFO_B  0x0000a16f
+  KEPLER_A                0x0000a097
+  KEPLER_B                0x0000a197
+  KEPLER_DMA_COPY_A       0x0000a0b5
+  KEPLER_COMPUTE_A        0x0000a0c0
+  KEPLER_COMPUTE_B        0x0000a1c0
+
+Per-chip selections:
+
+  nvkm/engine/gr/gk104.c
+    sha256: 71b413d2d0a51e364d6b5bd93f3a59df555995ba603b185a4cf0b98a20f3ae34
+    graphics: KEPLER_A; compute: KEPLER_COMPUTE_A
+
+  nvkm/engine/fifo/gk104.c
+    sha256: 228ac19766ae877124f3567c3965cb2c54057a31402354b9c4cda49c4c3ef07e
+    channel: KEPLER_CHANNEL_GPFIFO_A
+
+  nvkm/engine/gr/gk110.c
+    sha256: 3af47fec0c4c2aa379e51b14fe43588734181324b55f20be6d5c6ce816f4d693
+    graphics: KEPLER_B; compute: KEPLER_COMPUTE_B
+
+  nvkm/engine/fifo/gk110.c
+    sha256: 581d835a89d4be2a4f1a4383efb56dc02b81f66d055020f744654968b724a9cf
+    channel: KEPLER_CHANNEL_GPFIFO_B
+
+  nvkm/engine/gr/gk208.c
+    sha256: 7523dbd732013be07a81da51d3fc367125abe8625dd93caf789d0a88d7569f09
+    graphics: KEPLER_B; compute: KEPLER_COMPUTE_B
+
+  nvkm/engine/fifo/gk208.c
+    sha256: bcefcc8f6fc1afdb4749b18d22e88d7937ab31da58dc3b96eb1614dc032317d7
+    channel: KEPLER_CHANNEL_GPFIFO_A
+
+[D] Proprietary 470 cross-checks
+
+  evidence/Kepler470KernelClassIdA0.txt records the A0 channel, compute,
+  graphics, and copy class IDs in the 470 kernel module.
+
+  evidence/Kepler470ClassTable.txt records the A1 channel (0xa16f) and
+  compute (0xa1c0) classes in the same 470 class table.
+
+  evidence/Kepler470Instr011384rm.txt records the 470 kernel module's
+  comparison with graphics class 0xa197.
+
+  evidence/Kepler470DisplayClassIndexTable.txt and
+  evidence/Kepler470KernelDisplayRoles.txt record both Kepler EVO display
+  layouts in the 470 module:
+
+    DISP021X: display 0x9170, base 0x917c, core 0x917d
+    DISP022X: display 0x9270, base 0x927c, core 0x927d
+
+[470 tuple selection]
+
+The 470 supported-chip table gives these relevant tuples:
+
+  architecture  implementation  chip              class set
+  0x0e         4               GK104             A
+  0x0e         6               GK106             A
+  0x0e         7               GK107             A
+  0x0f         0               GK110             B
+  0x0f         1               GK110B            B
+  0x0f         2               GK110-family      B
+  0x10         6               GK208B            B with A channel
+  0x10         8               GK208             B with A channel
+
+Therefore the per-chip primary class sets are:
+
+  Class set          Chip      compute  graphics  channel  copy
+  A                 GK104     0xa0c0  0xa097   0xa06f   0xa0b5
+  B                 GK110     0xa1c0  0xa197   0xa16f   0xa0b5
+  B with A channel   GK208B    0xa1c0  0xa197   0xa06f   0xa0b5
+  B with A channel   GK208     0xa1c0  0xa197   0xa06f   0xa0b5
+
+In prose:
+
+  A:                 compute 0xa0c0, graphics 0xa097, channel 0xa06f, copy 0xa0b5
+  B (GK110):         compute 0xa1c0, graphics 0xa197, channel 0xa16f, copy 0xa0b5
+  B/A-channel (GK208B/GK208):
+                      compute 0xa1c0, graphics 0xa197, channel 0xa06f, copy 0xa0b5
+
+And the per-chip display layouts are:
+
+  A:                 display 0x9170, base 0x917c, core 0x917d
+  B (GK110/GK208B/GK208):
+                      display 0x9270, base 0x927c, core 0x927d
+
+The cursor, overlay-immediate, and overlay channel classes remain 0x917a,
+0x917b, and 0x917e in both layouts.

@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -311,23 +312,13 @@ static void *must_calloc(size_t nmemb, size_t size) {
     return p;
 }
 
-/* The inline PTX in this file is written for sm_70. Volta and newer load it unchanged.
- * Pre-Volta GPUs (Maxwell sm_5x, Pascal sm_6x) reject a .target above their own arch
- * (cuModuleLoadData -> CUDA_ERROR_INVALID_PTX), so for them the .target line is lowered to
- * the device's own sm_XY. Nothing else in the PTX changes; the kernels only use instructions
- * that sm_50+ supports. Section 1o (WMMA) is the exception and is skipped below sm_70. */
+/* The inline PTX in this file is written for sm_70 and retargeted for older GPUs (see
+ * cuda_ptx_target.h). Section 1o (WMMA) is the exception and is skipped below sm_70. */
 static char *ptx_for_device(const char *ptx, int cc_major, int cc_minor) {
     size_t n = strlen(ptx);
     char *out = must_malloc(n + 1);
     memcpy(out, ptx, n + 1);
-    if (cc_major >= 7 || cc_major < 1 || cc_major > 9 || cc_minor < 0 || cc_minor > 9)
-        return out;
-    static const char tgt[] = ".target sm_70\n";
-    char *t = strstr(out, tgt);
-    if (t) {
-        t[sizeof(".target sm_") - 1] = (char)('0' + cc_major);
-        t[sizeof(".target sm_")] = (char)('0' + cc_minor);
-    }
+    ptx_retarget(out, cc_major, cc_minor);
     return out;
 }
 
@@ -688,6 +679,9 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < nattrs; i++)
         if (attrs[i].attr == 95 /* CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH */) coop_supported = attr_vals[i];
     const int coop_skipped = !coop_supported;
+    int mempools = 0; /* stream-ordered allocator (section 1r) is not supported on Maxwell */
+    CHECK(cuDeviceGetAttribute(&mempools, 115 /* CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED */, dev));
+    const int mempool_skipped = !mempools;
     char *ptx_shmem_atomic = ptx_for_device(PTX_SHMEM_ATOMIC, cc_major, cc_minor);
     char *ptx_fp64_3d_dynshmem = ptx_for_device(PTX_FP64_3D_DYNSHMEM, cc_major, cc_minor);
     char *ptx_global_and_tex = ptx_for_device(PTX_GLOBAL_AND_TEX, cc_major, cc_minor);
@@ -1080,19 +1074,21 @@ int main(int argc, char **argv) {
     CHECK(cuMemAddressFree(vmm_va, vmm_gran));
 
     /* 1r: Stream-Ordered Memory Allocator (cuMemAllocAsync / cuMemFreeAsync) */
-    CUdeviceptr d_async_pool = 0;
-    CHECK(cuMemAllocAsync(&d_async_pool, 64 * sizeof(uint32_t), stream));
-    uint32_t async_pool_seed = 0x99999999u;
-    void *ap_p[] = { &d_async_pool, &n64, &async_pool_seed };
-    CHECK(cuLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, ap_p, NULL));
-    uint32_t ap_out[64] = {0};
-    CHECK(cuMemcpyDtoHAsync(ap_out, d_async_pool, sizeof(ap_out), stream));
-    CHECK(cuMemFreeAsync(d_async_pool, stream));
-    CHECK(cuStreamSynchronize(stream));
     uint32_t async_pool_digest = 2166136261u;
-    for (int i = 0; i < 64; i++) {
-        async_pool_digest ^= ap_out[i];
-        async_pool_digest *= 16777619u;
+    if (!mempool_skipped) {
+        CUdeviceptr d_async_pool = 0;
+        CHECK(cuMemAllocAsync(&d_async_pool, 64 * sizeof(uint32_t), stream));
+        uint32_t async_pool_seed = 0x99999999u;
+        void *ap_p[] = { &d_async_pool, &n64, &async_pool_seed };
+        CHECK(cuLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, ap_p, NULL));
+        uint32_t ap_out[64] = {0};
+        CHECK(cuMemcpyDtoHAsync(ap_out, d_async_pool, sizeof(ap_out), stream));
+        CHECK(cuMemFreeAsync(d_async_pool, stream));
+        CHECK(cuStreamSynchronize(stream));
+        for (int i = 0; i < 64; i++) {
+            async_pool_digest ^= ap_out[i];
+            async_pool_digest *= 16777619u;
+        }
     }
 
     /* 1s & 1t: Real unmodified libcublas.so.11 SGEMM (256x256x256 FP32) +
@@ -2184,6 +2180,8 @@ int main(int argc, char **argv) {
         printf("\"coop_skipped\":true,");
     if (wmma_skipped)
         printf("\"wmma_shfl_skipped\":true,");
+    if (mempool_skipped)
+        printf("\"mempool_skipped\":true,");
     printf("\"kernel_digests\":[\"0x%08x\",\"0x%08x\",\"0x%08x\",\"0x%08x\"]}\n",
            digests[0], digests[1], digests[2], digests[3]);
     free(ptx_shmem_atomic);

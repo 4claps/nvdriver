@@ -29,6 +29,9 @@ extern size_t nv_rs_device_size(void);
 extern size_t nv_rs_file_size(void);
 extern size_t nv_rs_state_align(void);
 extern int nv_rs_device_init(void *state);
+/* A notifier buffer the modeset module had to leave parked: it owns the descriptor from the
+ * moment the KMS device is freed. */
+extern void nv_rs_modeset_dma_drain(void);
 extern int nv_rs_file_open(void *device, void *file);
 extern int nv_rs_file_close(void *device, void *file);
 extern int nv_rs_nested_copy_error(u32 command, u8 *bytes, size_t length, bool output);
@@ -272,6 +275,9 @@ static void __exit nvidia_rs_exit(void)
      * Join a last worker that has put its pin but has not returned yet. */
     nv_rs_file_cleanup_queue_destroy(&nv_rs_file_cleanup_queue);
     drain_software_manager();
+    /* The GPU and its GSP-RM sessions are gone by now, so a parked notifier buffer can no longer
+     * be owned by the firmware: this is the point where the last of them goes back. */
+    nv_rs_modeset_dma_drain();
     kfree(nv_rs_device_state);
     /* Read after teardown: healthy contexts have closed and returned their
      * tokens, so a non-zero count is exactly what no longer has an owner. */
@@ -287,4 +293,4 @@ module_exit(nvidia_rs_exit);
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Clean-room Rust NVIDIA GPU driver (Maxwell-Blackwell)");
 MODULE_AUTHOR("nvidia-driver-rs reconstruction project");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.3.2");

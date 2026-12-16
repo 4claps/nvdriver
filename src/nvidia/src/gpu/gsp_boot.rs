@@ -508,20 +508,22 @@ pub const fn wpr_params_for_profile(
             uses_legacy_hs_falcon: false,
             has_tu102_debug_fuse: false,
         },
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal | ArchFamily::Volta => {
-            GspFamilyWprParams {
-                heap_min_mb: 64,
-                heap_max_mb: 256,
-                heap_extra_bytes: 0,
-                frts_size: 0,
-                non_wpr_heap_size: 0,
-                pmu_reserved_size: 0,
-                wpr2_size_cap: None,
-                needs_ad102_scrubber: false,
-                uses_legacy_hs_falcon: false,
-                has_tu102_debug_fuse: false,
-            }
-        }
+        ArchFamily::Kepler
+        | ArchFamily::Maxwell1
+        | ArchFamily::Maxwell2
+        | ArchFamily::Pascal
+        | ArchFamily::Volta => GspFamilyWprParams {
+            heap_min_mb: 64,
+            heap_max_mb: 256,
+            heap_extra_bytes: 0,
+            frts_size: 0,
+            non_wpr_heap_size: 0,
+            pmu_reserved_size: 0,
+            wpr2_size_cap: None,
+            needs_ad102_scrubber: false,
+            uses_legacy_hs_falcon: false,
+            has_tu102_debug_fuse: false,
+        },
     }
 }
 

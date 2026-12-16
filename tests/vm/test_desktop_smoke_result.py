@@ -38,6 +38,28 @@ class DesktopSmokeResultTests(unittest.TestCase):
         self.assertIsNone(read_smoke_result("no result\n", errors))
         self.assertTrue(errors)
 
+    def test_every_virtual_connector_must_be_connected_with_a_mode(self):
+        # The C probe modesets only the first usable connector. All three DRM
+        # resource counts still match if another connector is disconnected.
+        result = {"passed": True, "counts": {"crtcs": 3, "encoders": 3, "connectors": 3}}
+        serial = "NV_RS_DESKTOP_JSON " + json.dumps(result) + "\n"
+        serial += "NV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\n"
+        serial += "NV_RS_DESKTOP_OUTPUT card0-DP-2 connected 1920x1080\n"
+        for last, valid in (
+            ("card0-DP-3 connected 1920x1080", True),
+            ("card0-DP-3 con[    1.254000] printk\nnected 1920x1080", True),
+            ("card0-DP-3 disconnected none", False),
+            ("card0-DP-3 connected none", False),
+            ("card0-DP-3 connected", False),
+            ("card0-DP-2 connected 1920x1080", False),
+            ("", False),
+        ):
+            with self.subTest(last=last):
+                errors = []
+                record = f"NV_RS_DESKTOP_OUTPUT {last}\n" if last else ""
+                read_smoke_result(serial + record, errors, expected_heads=3)
+                self.assertEqual(not errors, valid, errors)
+
     def test_virtual_topology_requires_each_requested_drm_resource(self):
         for counts, valid in (
             ({"crtcs": 3, "encoders": 3, "connectors": 3}, True),
@@ -48,6 +70,8 @@ class DesktopSmokeResultTests(unittest.TestCase):
             with self.subTest(counts=counts):
                 serial = "NV_RS_DESKTOP_JSON " + json.dumps({"passed": True, "counts": counts})
                 errors = []
+                for index in range(1, 4):
+                    serial += f"\nNV_RS_DESKTOP_OUTPUT card0-DP-{index} connected 1920x1080"
                 read_smoke_result(serial, errors, expected_heads=3)
                 self.assertEqual(not errors, valid)
 

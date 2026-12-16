@@ -52,52 +52,7 @@ impl<R: RegisterIo, T, S> RegisterIo for Split<'_, R, T, S> {
         self.registers.write32(offset, value)
     }
 }
-impl<R, T: timeout::Io, S> timeout::Io for Split<'_, R, T, S> {
-    fn monotonic_ns(&mut self) -> Result<u64, NvStatus> {
-        self.timing.monotonic_ns()
-    }
-    fn tick_resolution_ns(&mut self) -> Result<u64, NvStatus> {
-        self.timing.tick_resolution_ns()
-    }
-    fn gpu_state(&mut self, gpu: timeout::GpuId) -> Result<timeout::GpuState, NvStatus> {
-        self.timing.gpu_state(gpu)
-    }
-    fn timer_candidates(
-        &mut self,
-        gpu: timeout::GpuId,
-    ) -> Result<timeout::TimerCandidates, NvStatus> {
-        self.timing.timer_candidates(gpu)
-    }
-    fn gpu_time_ns(&mut self, gpu: timeout::GpuId) -> Result<u64, NvStatus> {
-        self.timing.gpu_time_ns(gpu)
-    }
-    fn gpu_delay_ns(&mut self, gpu: timeout::GpuId, duration: u64) -> Result<(), NvStatus> {
-        self.timing.gpu_delay_ns(gpu, duration)
-    }
-    fn os_delay_us(&mut self, duration: u32) -> Result<(), NvStatus> {
-        self.timing.os_delay_us(duration)
-    }
-    fn yield_cpu(
-        &mut self,
-        gpu: Option<timeout::GpuId>,
-        bypass_journal: bool,
-    ) -> Result<(), NvStatus> {
-        self.timing.yield_cpu(gpu, bypass_journal)
-    }
-    fn thread_timeout(&mut self, gpu: Option<timeout::GpuId>) -> Result<NvStatus, NvStatus> {
-        self.timing.thread_timeout(gpu)
-    }
-    fn journal_timeout(
-        &mut self,
-        gpu: Option<timeout::GpuId>,
-        source_line: u32,
-    ) -> Result<(), NvStatus> {
-        self.timing.journal_timeout(gpu, source_line)
-    }
-    fn log_gpu_deadline(&mut self, current: u64, deadline: u64) -> Result<(), NvStatus> {
-        self.timing.log_gpu_deadline(current, deadline)
-    }
-}
+crate::forward_timeout_io!(impl<R, T: timeout::Io, S> Split<'_, R, T, S>, timing);
 impl<R, T, S: FlushServices> FlushServices for Split<'_, R, T, S> {
     fn reset_current_thread_timeout(&mut self) -> Result<NvStatus, NvStatus> {
         self.services.reset_current_thread_timeout()

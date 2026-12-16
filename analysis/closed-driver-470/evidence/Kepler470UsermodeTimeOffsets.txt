@@ -1,0 +1,67 @@
+Kepler 470.256.02 NV_USERMODE_TIME_0/1 BAR0 offsets
+========================================================================
+
+[Target identity]
+  module path: /tmp/opencode/kepler-470/nvidia.ko
+  size: 42732736 bytes
+  sha256: 4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
+  expected sha256: 4cb77d9dfb3ce96d9d134bce21fe33007e636c5fae96a13e2d1e12f5d7ba20ac
+  sha256 check: MATCH
+  .modinfo version: 470.256.02
+  .modinfo srcversion: 33823A9D9F968463ED09E93
+  .modinfo vermagic: 6.8.0-58-generic SMP preempt mod_unload modversions
+
+[A] Proprietary call chain recovered from symbols and relocations
+  entry    nvUvmInterfaceAddressSpaceCreate @ 0x1a9f0 (size 166, 0xa6)
+           direct call at +0x63 -> 0x9c93c0
+  RM thunk rm_gpu_ops_address_space_create @ 0x9c93c0 (size 95, 0x5f)
+           direct call at +0x21 -> 0xac890
+  RM worker _nv031530rm @ 0xac890 (size 786, 0x312)
+           direct call at +0x1d3 -> 0xa7200
+  selector _nv021754rm @ 0xa7200 (size 731, 0x2db)
+
+[A] Exact architecture predicates used by _nv021754rm
+  _nv028464rm @ 0xa6af0 (size 67)
+    CMP dword ptr [RAX+0x54], 0x15f  (81 78 54 5f 01 00 00)
+    SETA AL; therefore: architecture > 0x15F
+  _nv028465rm @ 0xa6aa0 (size 67)
+    CMP dword ptr [RAX+0x54], 0x13f  (81 78 54 3f 01 00 00)
+    SETA AL; therefore: architecture > 0x13F
+
+[A] Recovered selection order and all three layouts
+  high predicate call: _nv021754rm+0x12f
+    TEST AL,AL; JE (0f 84) -> +0x230 (false path)
+  low predicate call:  _nv021754rm+0x237
+    TEST AL,AL; JE (74) -> +0x280 (false path)
+    if architecture > 0x15f: virtual-function timer offsets 0x30080, 0x30084
+    else if architecture > 0x13f: Volta-usermode timer offsets +0x80, +0x84
+    else: legacy BAR0 timer offsets 0x9400, 0x9410
+  legacy instruction evidence:
+    +0x290: 48 8d 88 00 94 00 00  (LEA RCX,[RAX+0x9400])
+    +0x297: 48 05 10 94 00 00  (ADD RAX,0x9410)
+
+[S] Kepler architecture inputs and branch conclusion
+  Established NVIDIA 470 UVM source (ctrl2080mc.h):
+    GK100: 0xe0
+    GK110: 0xf0
+    GK200: 0x100
+  Every listed Kepler architecture is <= 0x13f; therefore
+  architecture > 0x15f is false and
+  architecture > 0x13f is false.
+  Selected branch: legacy.
+  Kepler NV_USERMODE_TIME_0: BAR0 base + 0x9400
+  Kepler NV_USERMODE_TIME_1: BAR0 base + 0x9410
+
+[S-independent] Corroboration only (not the proprietary oracle)
+  GK104 chipset: /usr/src/linux-6.18.58-gentoo/drivers/gpu/drm/nouveau/nvkm/engine/device/base.c
+  timer body:   /usr/src/linux-6.18.58-gentoo/drivers/gpu/drm/nouveau/nvkm/subdev/timer/nv41.c
+  registers:    /usr/src/linux-6.18.58-gentoo/drivers/gpu/drm/nouveau/nvkm/subdev/timer/regsnv04.h
+  Nouveau's GK104 chipset selects nv41_timer_new; its read path uses
+  nv04_timer_read, whose NV04_PTIMER_TIME_0/1 constants are 0x9400/0x9410.
+  This independently corroborates the legacy BAR0 pair, but the proprietary
+  470 branch above remains the parity oracle.
+
+[Extraction method]
+  ELF symbols, relocations, sections, and bytes: imported Elf helper from
+  analysis/closed-driver-470/tools/find_kepler_hal_bodies.py
+  Static extraction only: no network, module loading, GPU access, or hardware run.

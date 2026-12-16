@@ -191,10 +191,13 @@ unsafe extern "C" fn destroy_gpu_owner(owner: *mut c_void) {
         drop(Box::from_raw(owner.gpu)); // MaybeUninit: Rust already destroyed the GPU.
     }
 }
+static PENDING_RETRY_GPU: core::sync::atomic::AtomicPtr<kernel_gpu::KernelGpu> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 unsafe extern "C" fn retry_gpu_owner(owner: *mut c_void) {
     unsafe {
-        (*(*owner.cast::<GpuTestOwner>()).retries)
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        let owner = &*owner.cast::<GpuTestOwner>();
+        PENDING_RETRY_GPU.store(owner.gpu.cast(), core::sync::atomic::Ordering::Release);
+        (*owner.retries).fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
 }
 unsafe fn prepare_pinned_gpu(
@@ -270,11 +273,13 @@ fn gpu_storage_leases_block_unique_close_and_retry_removed_cleanup() {
         assert_eq!(fixture_module_pins(), 0);
         assert_eq!(retries.load(Ordering::Acquire), 1);
         assert_eq!(destroyed.load(Ordering::Acquire), 0);
+        let retry_gpu = PENDING_RETRY_GPU.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        assert!(!retry_gpu.is_null());
         assert!(matches!(
-            kernel_gpu::GpuLease::acquire_pinned(gpu),
+            kernel_gpu::GpuLease::acquire_pinned(retry_gpu),
             Err(-19)
         ));
-        kernel_gpu::nv_rs_gpu_retry_cleanup(gpu);
+        kernel_gpu::nv_rs_gpu_retry_cleanup(retry_gpu);
         assert_eq!(destroyed.load(Ordering::Acquire), 1);
         assert_eq!(close_result.load(Ordering::Acquire), 0);
     }

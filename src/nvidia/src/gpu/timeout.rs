@@ -1,7 +1,7 @@
 //! Original 580 timeoutSet/timeoutCheck and local timeout policy.
 //! Clock, thread-state and journal services must be supplied by their owners.
 use core::num::NonZeroU32;
-use nv_rs_abi::NvStatus;
+pub use nv_rs_abi::NvStatus;
 
 pub mod config;
 
@@ -70,6 +70,83 @@ pub trait Io {
     fn journal_timeout(&mut self, gpu: Option<GpuId>, source_line: u32) -> Result<(), NvStatus>;
     fn log_gpu_deadline(&mut self, current: u64, deadline: u64) -> Result<(), NvStatus>;
 }
+/// The result type of every [`Io`] service.
+pub type IoResult<T> = core::result::Result<T, NvStatus>;
+
+/// Implements [`Io`] by forwarding every service to one field of `$ty`.
+/// Split providers use this so the forwarding list cannot drift between them.
+#[macro_export]
+macro_rules! forward_timeout_io {
+    (impl<$($gen:ident $(: $bound:path)?),*> $ty:ty, $field:ident) => {
+        impl<$($gen $(: $bound)?),*> $crate::gpu::timeout::Io for $ty {
+            fn monotonic_ns(&mut self) -> $crate::gpu::timeout::IoResult<u64> {
+                self.$field.monotonic_ns()
+            }
+            fn tick_resolution_ns(&mut self) -> $crate::gpu::timeout::IoResult<u64> {
+                self.$field.tick_resolution_ns()
+            }
+            fn gpu_state(
+                &mut self,
+                gpu: $crate::gpu::timeout::GpuId,
+            ) -> $crate::gpu::timeout::IoResult<$crate::gpu::timeout::GpuState> {
+                self.$field.gpu_state(gpu)
+            }
+            fn timer_candidates(
+                &mut self,
+                gpu: $crate::gpu::timeout::GpuId,
+            ) -> $crate::gpu::timeout::IoResult<$crate::gpu::timeout::TimerCandidates> {
+                self.$field.timer_candidates(gpu)
+            }
+            fn gpu_time_ns(
+                &mut self,
+                gpu: $crate::gpu::timeout::GpuId,
+            ) -> $crate::gpu::timeout::IoResult<u64> {
+                self.$field.gpu_time_ns(gpu)
+            }
+            fn gpu_delay_ns(
+                &mut self,
+                gpu: $crate::gpu::timeout::GpuId,
+                duration: u64,
+            ) -> $crate::gpu::timeout::IoResult<()> {
+                self.$field.gpu_delay_ns(gpu, duration)
+            }
+            fn os_delay_us(
+                &mut self,
+                duration: u32,
+            ) -> $crate::gpu::timeout::IoResult<()> {
+                self.$field.os_delay_us(duration)
+            }
+            fn yield_cpu(
+                &mut self,
+                gpu: Option<$crate::gpu::timeout::GpuId>,
+                bypass_journal: bool,
+            ) -> $crate::gpu::timeout::IoResult<()> {
+                self.$field.yield_cpu(gpu, bypass_journal)
+            }
+            fn thread_timeout(
+                &mut self,
+                gpu: Option<$crate::gpu::timeout::GpuId>,
+            ) -> $crate::gpu::timeout::IoResult<$crate::gpu::timeout::NvStatus> {
+                self.$field.thread_timeout(gpu)
+            }
+            fn journal_timeout(
+                &mut self,
+                gpu: Option<$crate::gpu::timeout::GpuId>,
+                source_line: u32,
+            ) -> $crate::gpu::timeout::IoResult<()> {
+                self.$field.journal_timeout(gpu, source_line)
+            }
+            fn log_gpu_deadline(
+                &mut self,
+                current: u64,
+                deadline: u64,
+            ) -> $crate::gpu::timeout::IoResult<()> {
+                self.$field.log_gpu_deadline(current, deadline)
+            }
+        }
+    };
+}
+
 pub struct Token {
     remaining_or_deadline: u64,
     flags: u32,

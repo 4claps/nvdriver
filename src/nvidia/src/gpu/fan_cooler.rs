@@ -4,8 +4,42 @@
 //! tachometer RPM (`NV_PMGR_TACH0`), zero-RPM fan-stop hysteresis, and linear thermal
 //! fan curves for GeForce/Quadro/workstation cards and Linux `hwmon` (`pwm1`/`fan1_input`).
 
+use crate::gpu::hbm_clock::is_bus_error;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
+
+/// `NV_THERM_PWM0` shared/active thermal fan PWM period register (`0x200d8`;
+/// verified in 580.178.04 `_nv059252rm` / `_nv059264rm`: `[12:0]` = period,
+/// bit `24` = active/shared).
+pub const NV_THERM_PWM0_SHARED: u32 = 0x0002_00d8;
+/// `NV_THERM_PWM1` shared/active thermal fan PWM duty register (`0x200dc`;
+/// verified in 580.178.04 `_nv059252rm`: `[12:0]` = duty high-time).
+pub const NV_THERM_PWM1_SHARED: u32 = 0x0002_00dc;
+/// Bit 24 of `NV_THERM_PWM0_SHARED`: shared/active PWM output enable (`_nv059264rm`).
+pub const PWM0_SHARED_ACTIVE_BIT: u32 = 1 << 24;
+const PWM_SHARED_MASK: u32 = 0x1fff;
+
+/// Decodes live fan PWM duty cycle from `NV_THERM_PWM0_SHARED` (`0x200d8`) and
+/// `NV_THERM_PWM1_SHARED` (`0x200dc`) as a `UFXP16_16` fraction in `0..=0x10000`
+/// (matching `NV2080_CTRL_FAN_COOLER_STATUS_ACTIVE_PWM` `levelCurrent`/`levelTarget`).
+///
+/// Returns `None` on PRI errors, when `PWM0` bit 24 is clear (e.g., headless
+/// passively cooled boards), or when the period field is zero.
+pub fn read_live_pwm_fxp16(pwm0: u32, pwm1: u32) -> Option<u32> {
+    if is_bus_error(pwm0) || is_bus_error(pwm1) {
+        return None;
+    }
+    if (pwm0 & PWM0_SHARED_ACTIVE_BIT) == 0 {
+        return None;
+    }
+    let period = pwm0 & PWM_SHARED_MASK;
+    if period == 0 {
+        return None;
+    }
+    let duty = (pwm1 & PWM_SHARED_MASK).min(period);
+    let fxp = ((u64::from(duty) << 16) + u64::from(period) / 2) / u64::from(period);
+    Some((fxp as u32).min(0x1_0000))
+}
 
 /// `NV_THERM_PWM0` (PWM period in clock ticks).
 pub const NV_THERM_PWM0: u32 = 0x0002_00e0;
@@ -182,5 +216,28 @@ mod tests {
         regs.tach0 = u32::MAX;
         assert_eq!(fan.apply_pwm_duty(&mut regs, 50), Err(NvStatus(0x0f)));
         assert_eq!(fan.read_tach_rpm(&mut regs), Err(NvStatus(0x0f)));
+    }
+
+    #[test]
+    fn shared_pwm_decodes_gm200_zero_rpm_and_active_duty() {
+        // Physical MSI GeForce GTX 980 Ti (GM200, 10de:17c8 / 1462:3232) idle Zero Frozr:
+        // 0x200d8 = 0x0100_00d8 (active, period 216), 0x200dc = 0x0000_0000 (0% duty).
+        assert_eq!(read_live_pwm_fxp16(0x0100_00d8, 0x0000_0000), Some(0));
+        // 50% duty (108 / 216) -> 0x8000 (UFXP16_16), 100% (216 / 216) -> 0x10000.
+        assert_eq!(read_live_pwm_fxp16(0x0100_00d8, 0x0000_006c), Some(0x8000));
+        assert_eq!(
+            read_live_pwm_fxp16(0x0100_00d8, 0x0000_00d8),
+            Some(0x1_0000)
+        );
+        // Duty above period clamps to 100%.
+        assert_eq!(
+            read_live_pwm_fxp16(0x0100_00d8, 0x0000_01ff),
+            Some(0x1_0000)
+        );
+        // Headless / inactive PWM (bit 24 clear), zero period, or PRI error yields None.
+        assert_eq!(read_live_pwm_fxp16(0x0000_00d8, 0x0000_006c), None);
+        assert_eq!(read_live_pwm_fxp16(0x0100_0000, 0x0000_0000), None);
+        assert_eq!(read_live_pwm_fxp16(0xbadf_5040, 0x0000_0000), None);
+        assert_eq!(read_live_pwm_fxp16(0x0100_00d8, u32::MAX), None);
     }
 }

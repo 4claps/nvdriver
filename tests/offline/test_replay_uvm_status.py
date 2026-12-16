@@ -49,6 +49,31 @@ class UvmReplayStatusTests(unittest.TestCase):
                 if not expected:
                     self.assertIn("UVM rm_status=", issues[0])
 
+    def test_unmatched_uvm_baseline_preserves_explicit_rm_status(self):
+        anchor = dict(record(), nr="0x20", request="0x20")
+        for direction in ("extra", "missing"):
+            with (self.subTest(direction=direction), tempfile.TemporaryDirectory() as td,
+                  contextlib.redirect_stdout(io.StringIO())):
+                root = Path(td)
+                golden, raw, baseline = (root / name for name in ("gold.json", "ours.jsonl", "base.json"))
+
+                def compare(step, *options):
+                    pair = [anchor, step]
+                    gold, ours = ([anchor], pair) if direction == "extra" else (pair, [anchor])
+                    steps = [replay_diff.step_of(r) for r in gold]
+                    golden.write_text(json.dumps({"workloads": {"sample": steps}}))
+                    raw.write_text("".join(json.dumps(r) + "\n" for r in ours))
+                    return replay_diff.main(["diff", str(golden), "sample", str(raw),
+                                             "--baseline", str(baseline), *options])
+
+                self.assertEqual(compare(record(rm_status=0), "--update-baseline"), 0)
+                self.assertEqual(compare(record(rm_status=0)), 0)
+                self.assertEqual(compare(record(rm_status=4)), 1)
+                self.assertEqual(compare(record()), 1)
+                self.assertEqual(compare(record(), "--update-baseline"), 0)
+                self.assertEqual(compare(record()), 0)
+                self.assertEqual(compare(record(rm_status=0)), 1)
+
     def test_cli_golden_diff_and_score(self):
         with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
             root = Path(td)

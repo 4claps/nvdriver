@@ -1,9 +1,10 @@
-//! Physical source3 metadata probe: original054392/059939/060125, GV100 PF.
+//! Physical source3 metadata probe: original054392/059939/060125, PF monolithic
+//! GM107..GV100 (the chips `PromSelection::select` admits).
 //! Reads retain original alignment/order; bounded failures publish no list.
 use super::{
     registers::RegisterIo,
     rom::{PromSelection, PROM_BASE},
-    rom_descriptors::{Descriptor, Descriptors},
+    rom_descriptors::{self, Descriptor, Descriptors},
     rom_validate::SafetyError,
 };
 use nv_rs_abi::NvStatus;
@@ -24,7 +25,8 @@ impl From<SafetyError> for Error {
         }
     }
 }
-/// The actual selected GPIO+198 must exist; its GV100 callback057325 is true.
+/// The actual selected GPIO+198 must exist; on every admitted chip it is
+/// callback057325, which is true.
 /// No reader is constructible without an admitted physical PROM selection.
 pub struct Reader<'a, I> {
     selection: PromSelection,
@@ -62,44 +64,18 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 (1u64 << (width * 8)) - 1
             }) as u32)
     }
-    fn signature(&mut self, offset: u32) -> Result<bool, Error> {
-        Ok([0xaa55, 0x4e56, 0xbb77].contains(&self.read(offset, 2)?))
+    /// `read` as the shared decoders' accessor.
+    fn accessor(&mut self) -> impl FnMut(u32, u32) -> Result<u32, Error> + '_ {
+        move |offset, width| self.read(offset, width)
     }
     /// Actual059939 always reads0,4,8, including non-NVGI images.
     /// Returned NVstatus is separate from OS/MMIO/safety errors.
     pub fn lookup_base(&mut self) -> Result<Result<u32, NvStatus>, Error> {
-        let magic = self.read(0, 4)?;
-        let header = self.read(4, 4)?;
-        let pointer = self.read(8, 4)?;
-        let mut base = 0;
-        if magic == 0x4947564e {
-            match (header >> 8) as u8 {
-                1 | 2 => base = self.read(((header >> 16) & 0x7fff) + 4, 4)?,
-                3 => {
-                    let pointer = self.read(pointer & 0xfffff, 4)?;
-                    if self.read(add(pointer, 0x1000)?, 4)? != 0x44524652 {
-                        return Ok(Err(NvStatus(0x25)));
-                    }
-                    base = self.read(add(pointer, 0x1008)?, 4)?;
-                }
-                _ => return Ok(Err(NvStatus::NOT_SUPPORTED)),
-            }
-            if base & 3 != 0 {
-                return Ok(Err(NvStatus(0x1e)));
-            }
-        }
-        Ok(Ok(base))
+        rom_descriptors::lookup_base(true, &mut self.accessor())
     }
     /// Original constructor's separate header check after the size probe.
     pub fn copy_base(&mut self) -> Result<Option<u32>, Error> {
-        if self.signature(0)? {
-            return Ok(Some(0));
-        }
-        let base = match self.lookup_base()? {
-            Ok(n) => n,
-            Err(_) => return Ok(None),
-        };
-        Ok(self.signature(base)?.then_some(base))
+        Ok(rom_descriptors::signed_base(true, &mut self.accessor())?.ok())
     }
     fn npde(&mut self, header: u32, blocks: u32, mut last: u8) -> Result<(u32, u8, u8), Error> {
         let relative = self.read(add(header, 0xa)?, 2)?;
@@ -127,16 +103,10 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     /// Fresh list only. Caller must implement existing-list/GPU921 bypass
     /// before calling. Selected VBIOS168=060195 is false on this binding.
     pub fn descriptors<const N: usize>(&mut self) -> Result<Descriptors<N>, Error> {
-        let mut base = 0;
-        if !self.signature(0)? {
-            let valid = match self.lookup_base()? {
-                Ok(value) => {
-                    base = value;
-                    self.signature(base)?
-                }
-                Err(_) => false,
-            };
-            if !valid {
+        let signed = rom_descriptors::signed_base(true, &mut self.accessor())?;
+        let base = match signed {
+            Ok(base) => base,
+            Err(base) => {
                 // Original error path still performs these metadata reads.
                 let relative = self.read(add(base, 0x18)?, 2)?;
                 let header = add(base, relative)?;
@@ -144,7 +114,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 self.read(add(header, 0x10)?, 2)?;
                 return Err(Error::InvalidData(0x24));
             }
-        }
+        };
         let mut result = Descriptors {
             image_base: base,
             entries: [Descriptor::default(); N],
@@ -273,5 +243,97 @@ mod tests {
             );
         }
         assert!(io.reads.is_empty());
+    }
+
+    /// PROM window built from `(offset, word)` pairs; every other word reads as erased flash.
+    struct View {
+        words: &'static [(u32, u32)],
+        reads: Vec<u32>,
+    }
+    impl RegisterIo for View {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let offset = offset - PROM_BASE;
+            self.reads.push(offset);
+            Ok(self
+                .words
+                .iter()
+                .find(|(at, _)| *at == offset)
+                .map_or(u32::MAX, |(_, word)| *word))
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            panic!("no writes")
+        }
+    }
+    fn gm107() -> PromSelection {
+        PromSelection::select(0x11, 7, crate::gpu::RuntimeVariant::PfMonolithic).unwrap()
+    }
+    /// IFR header words of the GTX 750 Ti nvflash file: `NVGI`, fixed1 v1 with data
+    /// size 0x10, and the image base 0x600 at data size + 4.
+    const IFR: [(u32, u32); 3] = [(0, 0x4947_564e), (4, 0x0010_0192), (0x14, 0x600)];
+    const fn at(base: u32, word: (u32, u32)) -> (u32, u32) {
+        (base + word.0, word.1)
+    }
+
+    #[test]
+    fn gm107_window_image_at_zero_resolves_base_zero_with_one_read() {
+        // GTX 750 Ti window under stock 580 (mmiotrace 2026-12-06): `55 AA` at 0, and the
+        // IFR seen 0x600 below 0x40000. The base is 0 and nothing reads the IFR.
+        static WORDS: [(u32, u32); 4] = [
+            (0, 0xeb7b_aa55),
+            at(0x3fa00, IFR[0]),
+            at(0x3fa00, IFR[1]),
+            at(0x3fa00, IFR[2]),
+        ];
+        let mut io = View {
+            words: &WORDS,
+            reads: Vec::new(),
+        };
+        assert_eq!(Reader::new(gm107(), &mut io).copy_base(), Ok(Some(0)));
+        assert_eq!(io.reads, [0]);
+        // The IFR copy is still inside the GM107 read bound, so the reader can see it.
+        io.reads.clear();
+        let mut reader = Reader::new(gm107(), &mut io);
+        assert_eq!(reader.read(0x3fa00, 4), Ok(0x4947_564e));
+        assert_eq!(reader.read(0x3fffc, 4), Ok(u32::MAX));
+    }
+
+    #[test]
+    fn nvgi_first_window_resolves_the_ifr_image_base() {
+        // A window that starts at the flash start (the nvflash file layout).
+        static WORDS: [(u32, u32); 4] = [IFR[0], IFR[1], IFR[2], (0x600, 0xeb7b_aa55)];
+        let mut io = View {
+            words: &WORDS,
+            reads: Vec::new(),
+        };
+        assert_eq!(Reader::new(gm107(), &mut io).copy_base(), Ok(Some(0x600)));
+        // signature(0), the 0/4/8 header reads, the fixed1 base, then signature(base).
+        assert_eq!(io.reads, [0, 0, 4, 8, 0x14, 0x600]);
+    }
+
+    #[test]
+    fn nvgi_first_window_without_an_image_at_the_base_has_no_copy_base() {
+        static WORDS: [(u32, u32); 3] = [IFR[0], IFR[1], IFR[2]];
+        let mut io = View {
+            words: &WORDS,
+            reads: Vec::new(),
+        };
+        assert_eq!(Reader::new(gm107(), &mut io).copy_base(), Ok(None));
+        assert_eq!(io.reads, [0, 0, 4, 8, 0x14, 0x600]);
+    }
+
+    #[test]
+    fn maxwell_reads_stop_at_the_selected_bound() {
+        // The bound is the +0x158 value. Stock itself can read past it (see `MAXWELL_PASCAL_MAX_BYTES`);
+        // this checks that our reader refuses rather than reads beyond the selected bound.
+        static WORDS: [(u32, u32); 0] = [];
+        let mut io = View {
+            words: &WORDS,
+            reads: Vec::new(),
+        };
+        let mut reader = Reader::new(gm107(), &mut io);
+        assert_eq!(reader.read(0x3fffc, 4), Ok(u32::MAX));
+        assert_eq!(reader.read(0x3fffe, 4), Err(Error::Bounds));
+        assert_eq!(reader.read(0x40000, 1), Err(Error::Bounds));
+        assert_eq!(io.reads, [0x3fffc]);
     }
 }

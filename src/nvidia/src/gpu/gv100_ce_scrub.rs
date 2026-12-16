@@ -101,6 +101,9 @@ pub const LAUNCH_DMA_SEMAPHORE_RELEASE_SYS: u32 = LAUNCH_DMA_TRANSFER_NONE
 /// CE submission short and responsive.
 pub const MAX_CHUNK_BYTES: u64 = 0x1000_0000;
 
+/// Maximum bytes transferred per single 16-byte remap `LAUNCH_DMA` chunk (512 MiB).
+const MAX_CHUNK_16B_BYTES: u64 = 0x2000_0000;
+
 /// Maximum bytes encoded in a single pushbuffer submission (1 GiB = 4 chunks, ~14 ms on GV100).
 pub const MAX_PUSH_BYTES: u64 = 4 * MAX_CHUNK_BYTES;
 
@@ -285,7 +288,6 @@ pub fn encode_virtual_memset_zero_push(
     let mut cur = dst_va;
     // With 16-byte remap elements, a single `LAUNCH_DMA` covers up to 512 MiB
     // (`0x0200_0000 * 16`), matching full 128-bit memory sector beats.
-    const MAX_CHUNK_16B: u64 = 0x2000_0000;
     let launch = (launch_mid, launch_last);
     if !push_memset_aligned(
         out,
@@ -294,7 +296,7 @@ pub fn encode_virtual_memset_zero_push(
         aligned_bytes,
         REMAP_COMPONENTS_16B,
         16,
-        MAX_CHUNK_16B,
+        MAX_CHUNK_16B_BYTES,
         launch,
         tail_bytes == 0,
     ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
@@ -308,23 +310,52 @@ pub fn encode_virtual_memset_zero_push(
     Some((len, total))
 }
 
-/// Encodes a physical `LOCAL_FB` zero-fill (`uvm_hal_volta_ce_memset_8`, with 1-byte tail if needed)
-/// followed by a SYS-flushed 1-word semaphore release.
+/// Encodes a physical `LOCAL_FB` zero-fill with optional Turing+ `DISABLE_PLC` (bit 26)
+/// and 16-byte remap (`REMAP_COMPONENTS_16B`), falling back to 8-byte and 1-byte remap for
+/// unaligned addresses or tails, followed by a SYS-flushed 1-word semaphore release.
+///
+/// Matches stock 580.178.04 `channel_utils.c:1069-1166` (`SET_DST_PHYS_MODE = LOCAL_FB`,
+/// `LAUNCH_DMA_DST_TYPE_PHYSICAL | REMAP_ENABLE | DISABLE_PLC`).
 ///
 /// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
-pub fn encode_memset_zero_push(
+pub fn encode_phys_memset_zero_push(
     dst_phys: u64,
     bytes: u64,
     sem_va: u64,
     seq: u32,
+    disable_plc: bool,
+    use_16b: bool,
     out: &mut [u32],
 ) -> Option<(usize, u64)> {
     if bytes == 0 {
         return Some((0, 0));
     }
     let total = bytes.min(MAX_PUSH_BYTES);
-    let aligned_bytes = if (dst_phys & 7) == 0 { total & !7 } else { 0 };
+    let end = dst_phys.checked_add(total)?;
+    if end > (1u64 << 49) {
+        return None;
+    }
+    let (elem_bytes, remap_components, max_chunk) =
+        if use_16b && (dst_phys & 15) == 0 && total >= 16 {
+            (16u64, REMAP_COMPONENTS_16B, MAX_CHUNK_16B_BYTES)
+        } else if (dst_phys & 7) == 0 && total >= 8 {
+            (8u64, REMAP_COMPONENTS_8B, MAX_CHUNK_BYTES)
+        } else {
+            (0u64, 0u32, MAX_CHUNK_BYTES)
+        };
+    let aligned_bytes = if elem_bytes != 0 {
+        total & !(elem_bytes - 1)
+    } else {
+        0
+    };
     let tail_bytes = total - aligned_bytes;
+    let plc_bit = if disable_plc {
+        LAUNCH_DMA_DISABLE_PLC
+    } else {
+        0
+    };
+    let launch_mid = LAUNCH_DMA_PHYS_MEMSET | plc_bit;
+    let launch_last = LAUNCH_DMA_PHYS_MEMSET_FLUSH | plc_bit;
 
     let mut len = 0usize;
     if !push_word(
@@ -337,15 +368,15 @@ pub fn encode_memset_zero_push(
     }
 
     let mut cur = dst_phys;
-    let launch = (LAUNCH_DMA_PHYS_MEMSET, LAUNCH_DMA_PHYS_MEMSET_FLUSH);
+    let launch = (launch_mid, launch_last);
     if !push_memset_aligned(
         out,
         &mut len,
         &mut cur,
         aligned_bytes,
-        REMAP_COMPONENTS_8B,
-        8,
-        MAX_CHUNK_BYTES,
+        remap_components,
+        elem_bytes,
+        max_chunk,
         launch,
         tail_bytes == 0,
     ) || !push_memset_tail(out, &mut len, &mut cur, tail_bytes, launch)
@@ -357,6 +388,47 @@ pub fn encode_memset_zero_push(
         return None;
     }
     Some((len, total))
+}
+
+/// Physical `LOCAL_FB` zero-fill used by the GV100 scrubber: 8-byte remap, no `DISABLE_PLC`.
+///
+/// Returns `(dwords_written, bytes_covered)`. Caller loops if `bytes > MAX_PUSH_BYTES`.
+pub fn encode_memset_zero_push(
+    dst_phys: u64,
+    bytes: u64,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<(usize, u64)> {
+    encode_phys_memset_zero_push(dst_phys, bytes, sem_va, seq, false, false, out)
+}
+
+/// Selects the first exposed, non-stubbed asynchronous Copy Engine (`NV2080_ENGINE_TYPE_COPY0..9`,
+/// `9..=18`) with a valid dedicated runlist (distinct from `GR0`'s runlist at index `1`, skipping
+/// GRCEs just like stock `ceutilsGetFirstAsyncCe_IMPL`). Returns `(nv2080_engine, runlist_id)`.
+pub fn select_async_ce_engine(
+    runlist: &[u8],
+    runlist_valid: &[bool],
+    mut exposed: impl FnMut(u32) -> bool,
+) -> Option<(u32, u8)> {
+    let gr_rl = if runlist_valid.get(1).copied().unwrap_or(false) {
+        runlist.get(1).copied()
+    } else {
+        None
+    };
+    let mut eng = 9u32;
+    while eng <= 18 {
+        let idx = eng as usize;
+        if exposed(eng) && runlist_valid.get(idx).copied().unwrap_or(false) {
+            if let Some(&rl) = runlist.get(idx) {
+                if gr_rl != Some(rl) {
+                    return Some((eng, rl));
+                }
+            }
+        }
+        eng += 1;
+    }
+    None
 }
 
 /// Encodes a physical `LOCAL_FB -> LOCAL_FB` copy (`uvm_hal_volta_ce_memcopy`)
@@ -578,17 +650,37 @@ impl AsyncScrubTracker {
         }
     }
 
+    fn find_completed_victim(&self, skip_idx: Option<usize>) -> Option<usize> {
+        let mut victim: Option<usize> = None;
+        let mut min_len = u64::MAX;
+        let mut i = 0usize;
+        while i < self.len {
+            if skip_idx != Some(i) && !self.entries[i].pending && self.entries[i].len <= min_len {
+                if victim.is_none() || self.entries[i].len < min_len {
+                    min_len = self.entries[i].len;
+                    victim = Some(i);
+                }
+            }
+            i += 1;
+        }
+        victim
+    }
+
     /// Removes `[base, base + len)` from all tracked intervals, splitting or trimming
     /// partially overlapping entries.
+    ///
+    /// Returns `true` when every remaining pending fragment was preserved, or `false` if a
+    /// pending extent had to be split at full capacity with no completed entry to evict.
     #[inline(never)]
-    pub fn remove_range(&mut self, base: u64, len: u64) {
+    pub fn remove_range(&mut self, base: u64, len: u64) -> bool {
         if len == 0 {
-            return;
+            return true;
         }
         let Some(end) = base.checked_add(len) else {
             self.clear();
-            return;
+            return true;
         };
+        let mut all_pending_preserved = true;
         let mut i = 0usize;
         while i < self.len {
             let e = self.entries[i];
@@ -619,7 +711,18 @@ impl AsyncScrubTracker {
                     self.entries[i] = left;
                     self.insert_at(i + 1, right);
                     i += 2;
+                } else if let Some(victim) = self.find_completed_victim(Some(i)) {
+                    self.entries[i] = left;
+                    self.delete_at(victim);
+                    if victim < i {
+                        i -= 1;
+                    }
+                    self.insert_at(i + 1, right);
+                    i += 2;
                 } else {
+                    if e.pending {
+                        all_pending_preserved = false;
+                    }
                     // Preserve the larger leftover fragment when at capacity.
                     self.entries[i] = if left.len >= right.len { left } else { right };
                     i += 1;
@@ -633,19 +736,26 @@ impl AsyncScrubTracker {
                 i += 1;
             }
         }
+        all_pending_preserved
     }
 
     /// Records that `[base, base + len)` is scrubbed once the CE semaphore reaches `seq`,
     /// given the latest observed hardware semaphore value `done_seq`.
+    ///
+    /// Returns `true` when the extent was tracked (or was already completed so dropping it
+    /// cannot lose an in-flight fence) without dropping any pending extent. Returns `false`
+    /// when the tracker is full of pending extents and cannot record the new pending extent
+    /// without evicting another pending extent — callers must then wait synchronously for
+    /// `seq` (or retire the channel) so `overlapping_pending_seq` never misses in-flight work.
     #[inline(never)]
-    pub fn insert(&mut self, base: u64, len: u64, seq: u32, done_seq: u32) {
+    pub fn insert(&mut self, base: u64, len: u64, seq: u32, done_seq: u32) -> bool {
         self.retire_completed(done_seq);
         if len == 0 || base.checked_add(len).is_none() {
-            return;
+            return true;
         }
         let pending = !scrub_seq_reached(done_seq, seq);
         let stored_seq = if pending { seq } else { 0 };
-        self.remove_range(base, len);
+        let preserved = self.remove_range(base, len);
         let end = base + len;
         let mut pos = 0usize;
         while pos < self.len && self.entries[pos].base < base {
@@ -669,30 +779,25 @@ impl AsyncScrubTracker {
                 .saturating_add(len)
                 .saturating_add(right_len);
             self.delete_at(pos);
-            return;
+            return preserved;
         }
         if merge_left {
             self.entries[pos - 1].len = self.entries[pos - 1].len.saturating_add(len);
-            return;
+            return preserved;
         }
         if merge_right {
             self.entries[pos].base = base;
             self.entries[pos].len = self.entries[pos].len.saturating_add(len);
-            return;
+            return preserved;
         }
         if self.len == ASYNC_SCRUB_CAPACITY {
-            let mut victim = 0usize;
-            let mut min_len = self.entries[0].len;
-            let mut i = 1usize;
-            while i < self.len {
-                if self.entries[i].len < min_len {
-                    min_len = self.entries[i].len;
-                    victim = i;
-                }
-                i += 1;
-            }
-            if len < min_len {
-                return;
+            let Some(victim) = self.find_completed_victim(None) else {
+                // Never evict or silently drop a pending extent; completed extents may be
+                // omitted safely since re-scrubbing is only a performance miss.
+                return !pending && preserved;
+            };
+            if !pending && len < self.entries[victim].len {
+                return preserved;
             }
             self.delete_at(victim);
             if victim < pos {
@@ -708,6 +813,7 @@ impl AsyncScrubTracker {
                 pending,
             },
         );
+        preserved
     }
 
     /// If `[base, base + len)` is completely covered by tracked scrubbed intervals,
@@ -762,6 +868,48 @@ impl AsyncScrubTracker {
             Some(seq) => ScrubCoverage::Pending(seq),
         })
     }
+
+    /// Retires any completed fences against `done_seq` and returns the farthest-ahead pending
+    /// fence among all tracked extents that overlap `[base, base + len)`, if any.
+    ///
+    /// Used on the synchronous scrub fallback path when `[base, base + len)` is only partially
+    /// covered so callers wait for (or retire) any in-flight overlapping CE clear before
+    /// permitting CPU/BAR1 fallback.
+    #[inline(never)]
+    pub fn overlapping_pending_seq(&mut self, base: u64, len: u64, done_seq: u32) -> Option<u32> {
+        self.retire_completed(done_seq);
+        if len == 0 {
+            return None;
+        }
+        let end = base.checked_add(len)?;
+        let mut max_pending: Option<u32> = None;
+        let mut i = 0usize;
+        while i < self.len {
+            let e = self.entries[i];
+            let e_end = e.base.saturating_add(e.len);
+            if e_end <= base {
+                i += 1;
+                continue;
+            }
+            if e.base >= end {
+                break;
+            }
+            if let Some(seq) = e.pending_seq() {
+                max_pending = Some(match max_pending {
+                    None => seq,
+                    Some(m) => {
+                        if seq.wrapping_sub(done_seq) > m.wrapping_sub(done_seq) {
+                            seq
+                        } else {
+                            m
+                        }
+                    }
+                });
+            }
+            i += 1;
+        }
+        max_pending
+    }
 }
 
 impl Default for AsyncScrubTracker {
@@ -770,8 +918,442 @@ impl Default for AsyncScrubTracker {
     }
 }
 
+/// Hardware register offsets used by GV100 Scrub-CE RC recovery (`#1069`, `#994`).
+pub const REG_PMC_INTR_0: u64 = 0x100;
+pub const REG_PMC_ENABLE: u64 = 0x200;
+pub const REG_PFIFO_INTR_0: u64 = 0x2100;
+pub const REG_PFIFO_ENG_RUNLIST_BASE: u64 = 0x2284;
+pub const REG_PFIFO_INTR_MMU_FAULT_ID: u64 = 0x259c;
+pub const REG_PFIFO_FB_IFACE_CLEAR: u64 = 0x262c;
+pub const REG_PFIFO_SCHED_DISABLE: u64 = 0x2630;
+pub const REG_PFIFO_PREEMPT: u64 = 0x2634;
+pub const REG_PFIFO_RUNLIST_EVENT: u64 = 0x2a00;
+pub const REG_PFIFO_ENG_FAULT_BASE: u64 = 0x2a30;
+pub const REG_PBDMA_INTR_0_BASE: u64 = 0x4_0108;
+pub const REG_PBDMA_INTR_1_BASE: u64 = 0x4_0148;
+pub const PBDMA_STRIDE: u64 = 0x2000;
+pub const PBDMA_COUNT: u64 = 14;
+pub const REG_MMU_CTRL: u64 = 0x10_0c80;
+pub const REG_MMU_INVALIDATE_PDB: u64 = 0x10_0cb8;
+pub const REG_MMU_INVALIDATE: u64 = 0x10_0cbc;
+pub const REG_MMU_INVALIDATE_UPPER: u64 = 0x10_0cec;
+pub const REG_MMU_FAULT_STATUS: u64 = 0x10_0e60;
+
+/// Diagnostic fail codes matching `NOTE_SCRUB_CE` (`0x5343_0001`).
+pub const FAIL_TSG_PREEMPT: u32 = 0xdead_0002;
+pub const FAIL_RUNLIST_PENDING: u32 = 0xdead_0003;
+pub const FAIL_CCSR_BUSY: u32 = 0xdead_0004;
+pub const FAIL_UNBIND: u32 = 0xdead_0005;
+/// Diagnostic note value indicating bounded CE/PFIFO/MMU RC recovery succeeded.
+pub const NOTE_RC_RECOVERED: u32 = 0x5243_0001;
+
+/// Hardware abstraction for GV100 Scrub-CE retirement and bounded RC recovery.
+pub trait ScrubCeHw {
+    fn rd32(&self, offset: u64) -> u32;
+    fn wr32(&mut self, offset: u64, value: u32);
+    /// Checked register write; returns `false` if the underlying MMIO/PCI write failed.
+    fn wr32_checked(&mut self, offset: u64, value: u32) -> bool {
+        self.wr32(offset, value);
+        true
+    }
+    fn busy_us(&mut self, us: u32);
+    fn flush_bus(&mut self) -> bool;
+    fn disable_channel(&mut self);
+    fn preempt_tsg(&mut self) -> bool;
+    fn submit_and_flush_runlist(&mut self) -> bool;
+    fn channel_busy_or_loaded(&mut self) -> bool;
+    fn unbind_channel(&mut self) -> bool;
+    /// Optional persistent per-runlist `(pending_mask, orig_disabled_mask)` storage for
+    /// `NV_PFIFO_SCHED_DISABLE` bits across retries when scheduling restoration fails.
+    fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
+        None
+    }
+    /// Returns `true` when another subsystem (e.g., dirty CE topology on async CE runlists
+    /// 6..=12, or HBM reclocking that itself added `runlist` to `NV_PFIFO_SCHED_DISABLE`)
+    /// already owns restoring `runlist`, so RC recovery may hand off its hold without
+    /// re-enabling the runlist in hardware.
+    fn keep_sched_disabled(&self, _runlist: u32) -> bool {
+        false
+    }
+    /// Returns `true` when `runlist` must stay disabled for now (e.g., HBM clock is still
+    /// unverified) even though the other subsystem does NOT own restoring `runlist`, so RC
+    /// recovery must defer clearing the bit in hardware while RETAINING its pending restore
+    /// obligation until the guard clears.
+    fn defer_sched_enable(&self, _runlist: u32) -> bool {
+        false
+    }
+    /// Returns `true` when `runlist`'s current hardware `NV_PFIFO_SCHED_DISABLE` bit is a
+    /// temporary HBM-owned pause (rather than a genuinely pre-disabled runlist), so RC
+    /// captures `orig_disabled = false` instead of treating HBM's pause as the original state.
+    fn hbm_owns_sched_disable(&self, _runlist: u32) -> bool {
+        false
+    }
+}
+
+#[inline]
+const fn is_invalid_pri_word(v: u32) -> bool {
+    v == u32::MAX || (v >> 20) == 0xbad
+}
+
+fn restore_or_release_sched_bit<H: ScrubCeHw>(
+    hw: &mut H,
+    runlist: u32,
+    orig_disabled: bool,
+) -> bool {
+    let rl_bit = 1u32 << (runlist & 31);
+    let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if is_invalid_pri_word(cur_sched) {
+        return false;
+    }
+    let restored = if hw.keep_sched_disabled(runlist) {
+        (cur_sched & rl_bit) != 0
+    } else if !orig_disabled && hw.defer_sched_enable(runlist) {
+        return false;
+    } else {
+        let want_sched = if orig_disabled {
+            cur_sched | rl_bit
+        } else {
+            cur_sched & !rl_bit
+        };
+        if hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, want_sched) {
+            let after_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+            !is_invalid_pri_word(after_sched) && ((after_sched & rl_bit) != 0) == orig_disabled
+        } else {
+            false
+        }
+    };
+    if restored {
+        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
+            *pending_mask &= !rl_bit;
+            *orig_mask &= !rl_bit;
+        }
+    }
+    restored
+}
+
+/// Result of [`stop_scrub_ce_with_rc`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopOutcome {
+    /// `true` iff the scrub channel is cleanly retired and unbound (`retire_pending` can clear).
+    pub retired: bool,
+    /// `true` if bounded CE/PFIFO/MMU RC recovery ran to clear a wedged preempt/runlist/CCSR.
+    pub rc_recovered: bool,
+    /// Non-zero `0xdead_000x` diagnostic code when `retired == false`.
+    pub fail_code: u32,
+}
+
+fn poll_bit_clear<H: ScrubCeHw>(hw: &mut H, reg: u64, mask: u32, iters: u32) -> bool {
+    if (hw.rd32(reg) & mask) == 0 {
+        return true;
+    }
+    for _ in 0..iters {
+        let v = hw.rd32(reg);
+        if v == u32::MAX {
+            return false;
+        }
+        if (v & mask) == 0 {
+            return true;
+        }
+        hw.busy_us(1);
+    }
+    false
+}
+
+/// W1C-clears pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`/`0x2a00`), and non-replayable
+/// HUB MMU fault (`0x100e60`/`0x259c`) status bits.
+pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
+    for p in 0..PBDMA_COUNT {
+        let i0 = hw.rd32(REG_PBDMA_INTR_0_BASE + p * PBDMA_STRIDE);
+        if i0 == u32::MAX {
+            return;
+        }
+        if i0 != 0 {
+            hw.wr32(REG_PBDMA_INTR_0_BASE + p * PBDMA_STRIDE, i0);
+        }
+        let i1 = hw.rd32(REG_PBDMA_INTR_1_BASE + p * PBDMA_STRIDE);
+        if i1 == u32::MAX {
+            return;
+        }
+        if i1 != 0 {
+            hw.wr32(REG_PBDMA_INTR_1_BASE + p * PBDMA_STRIDE, i1);
+        }
+    }
+    let intr = hw.rd32(REG_PFIFO_INTR_0);
+    if intr == u32::MAX {
+        return;
+    }
+    if intr != 0 {
+        hw.wr32(REG_PFIFO_INTR_0, intr);
+    }
+    let rl_evt = hw.rd32(REG_PFIFO_RUNLIST_EVENT);
+    if rl_evt != 0 && rl_evt != u32::MAX {
+        hw.wr32(REG_PFIFO_RUNLIST_EVENT, rl_evt);
+    }
+    let fstat = hw.rd32(REG_MMU_FAULT_STATUS);
+    if fstat != 0 && fstat != u32::MAX {
+        hw.wr32(REG_MMU_FAULT_STATUS, 0x8000_0000);
+    }
+    let fid = hw.rd32(REG_PFIFO_INTR_MMU_FAULT_ID);
+    if fid != 0 && fid != u32::MAX {
+        hw.wr32(REG_PFIFO_INTR_MMU_FAULT_ID, fid);
+    }
+}
+
+/// Bounded GV100 CE / PFIFO / MMU RC recovery sequence (`#1069`, `#994`):
+/// cancels stalled replayable MMU faults, disables scheduling on `runlist`, clears PBDMA/PFIFO/MMU
+/// faults, pulses `pmc_ce_mask` in `NV_PMC_ENABLE` (`0x200`), invalidates TLB + un-cancels
+/// replayable faults, re-enables scheduling, flushes bus, and verifies `TSG_PREEMPT` (`0x2634`
+/// bit 20) and `NV_PFIFO_ENG_RUNLIST(runlist)` bit 20 are clear.
+pub fn reset_ce_and_clear_faults<H: ScrubCeHw>(
+    hw: &mut H,
+    runlist: u32,
+    pmc_ce_mask: u32,
+    poll_iters: u32,
+) -> bool {
+    let pmc = hw.rd32(REG_PMC_ENABLE);
+    if is_invalid_pri_word(pmc) {
+        return false;
+    }
+    let rl_bit = 1u32 << (runlist & 31);
+    let sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if is_invalid_pri_word(sched) {
+        return false;
+    }
+    let hbm_owned = hw.hbm_owns_sched_disable(runlist);
+    let orig_disabled =
+        if let Some((pending_mask, orig_mask)) = hw.pending_sched_restore_masks_mut() {
+            if (*pending_mask & rl_bit) != 0 {
+                (*orig_mask & rl_bit) != 0
+            } else {
+                let disabled = (sched & rl_bit) != 0 && !hbm_owned;
+                *pending_mask |= rl_bit;
+                if disabled {
+                    *orig_mask |= rl_bit;
+                } else {
+                    *orig_mask &= !rl_bit;
+                }
+                disabled
+            }
+        } else {
+            (sched & rl_bit) != 0 && !hbm_owned
+        };
+    if !hw.wr32_checked(REG_PFIFO_SCHED_DISABLE, sched | rl_bit) {
+        return false;
+    }
+    let disabled_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
+    if is_invalid_pri_word(disabled_sched) || (disabled_sched & rl_bit) == 0 {
+        return false;
+    }
+
+    // 1. If a replayable MMU fault (NV_PMC_INTR_0 bit 9) is pending, cancel globally so
+    //    stalled CE/PBDMA/PFIFO pipelines can drain.
+    let pmc0 = hw.rd32(REG_PMC_INTR_0);
+    if pmc0 != u32::MAX && (pmc0 & 0x200) != 0 {
+        for _ in 0..poll_iters.min(10_000) {
+            let v = hw.rd32(REG_MMU_CTRL);
+            if v == u32::MAX || (v & 0x00ff_0000) != 0 {
+                break;
+            }
+            hw.busy_us(1);
+        }
+        hw.wr32(REG_MMU_INVALIDATE_PDB, 0);
+        hw.wr32(REG_MMU_INVALIDATE_UPPER, 0);
+        // TRIGGER | ALL_VA | ALL_PDB | REPLAY_CANCEL_GLOBAL (4<<3) | SYS_MEMBAR | ACK_GLOBALLY
+        hw.wr32(REG_MMU_INVALIDATE, 0x8000_00e3);
+        for _ in 0..poll_iters.min(10_000) {
+            let v = hw.rd32(REG_MMU_CTRL);
+            if v == u32::MAX || (v & 0x8000) != 0 {
+                break;
+            }
+            hw.busy_us(1);
+        }
+    }
+
+    // 2. Clear PBDMA, PFIFO, engine fault, and HUB MMU fault latches.
+    clear_pfifo_pbdma_mmu_intrs(hw);
+    let eng_reg = REG_PFIFO_ENG_FAULT_BASE + u64::from(runlist & 31) * 4;
+    hw.wr32(eng_reg, 0);
+    hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
+
+    // 3. Reset CE engine(s) via NV_PMC_ENABLE (0x200) + verified readback barriers.
+    let ce_reset_ok = if pmc_ce_mask != 0 {
+        hw.wr32(REG_PMC_ENABLE, pmc & !pmc_ce_mask);
+        let disabled = hw.rd32(REG_PMC_ENABLE);
+        let disable_ok = disabled != u32::MAX && (disabled & pmc_ce_mask) == 0;
+        hw.busy_us(20);
+        hw.wr32(REG_PMC_ENABLE, pmc | pmc_ce_mask);
+        let enabled = hw.rd32(REG_PMC_ENABLE);
+        let enable_ok = enabled != u32::MAX && (enabled & pmc_ce_mask) == pmc_ce_mask;
+        hw.busy_us(20);
+        disable_ok && enable_ok
+    } else {
+        true
+    };
+
+    // 4. Global TLB invalidate + REPLAY_START_ACK_ALL so replayable faults resume cleanly.
+    //    Require checked submission before polling so a failed PCI write never mistakes an
+    //    already-idle trigger bit for a completed MMU command; still restore scheduling below.
+    let mmu_pdb_ok =
+        hw.wr32_checked(REG_MMU_INVALIDATE_PDB, 0) && hw.wr32_checked(REG_MMU_INVALIDATE_UPPER, 0);
+    let mmu_inv_ok = mmu_pdb_ok
+        && hw.wr32_checked(REG_MMU_INVALIDATE, 0x8000_00d3)
+        && poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+    let mmu_replay_ok = mmu_pdb_ok
+        && hw.wr32_checked(REG_MMU_INVALIDATE, 0x8000_00c3)
+        && poll_bit_clear(hw, REG_MMU_INVALIDATE, 0x8000_0000, poll_iters.min(10_000));
+
+    // 5. Clear any fault bits raised during reset, restore `rl_bit` in `REG_PFIFO_SCHED_DISABLE`
+    //    to its entry state in `sched` (unless dirty topology owns keeping it disabled) while
+    //    preserving every other bit's current value, and flush bus.
+    clear_pfifo_pbdma_mmu_intrs(hw);
+    hw.wr32(eng_reg, 0);
+    hw.wr32(REG_PFIFO_FB_IFACE_CLEAR, rl_bit);
+    let sched_restored = restore_or_release_sched_bit(hw, runlist, orig_disabled);
+    let bus_ok = hw.flush_bus();
+
+    let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * u64::from(runlist & 31);
+    ce_reset_ok
+        && mmu_inv_ok
+        && mmu_replay_ok
+        && sched_restored
+        && bus_ok
+        && poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
+        && poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters)
+}
+
+/// Stops, preempts, removes from runlist, and unbinds the GV100 internal scrub CE channel
+/// (`_nv028267rm` sequence), with bounded CE/PFIFO/MMU RC recovery on `TSG_PREEMPT` (`0x2634`
+/// bit 20), `NV_PFIFO_ENG_RUNLIST(runlist)` bit 20, or CCSR busy timeout (`#1069`, `#994`).
+pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
+    hw: &mut H,
+    runlist: u32,
+    pmc_ce_mask: u32,
+    poll_iters: u32,
+) -> StopOutcome {
+    hw.disable_channel();
+    let mut rc_recovered = false;
+
+    // 1. Wait or issue TSG_PREEMPT (0x2634 bit 20). On timeout, run bounded CE/FIFO RC recovery.
+    let preempt_ok = if (hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20)) != 0 {
+        poll_bit_clear(hw, REG_PFIFO_PREEMPT, 1 << 20, poll_iters)
+    } else {
+        hw.preempt_tsg() && (hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20)) == 0
+    };
+    if !preempt_ok {
+        if !reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters) {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered: false,
+                fail_code: FAIL_TSG_PREEMPT,
+            };
+        }
+        rc_recovered = true;
+    }
+
+    // 2. Ensure ENG_RUNLIST(runlist) PENDING bit 20 is clear before submitting updated runlist.
+    let eng_rl_reg = REG_PFIFO_ENG_RUNLIST_BASE + 8 * u64::from(runlist & 31);
+    if !poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters) {
+        if rc_recovered || !reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters) {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered,
+                fail_code: FAIL_RUNLIST_PENDING,
+            };
+        }
+        rc_recovered = true;
+    }
+
+    // 3. Submit updated runlist excluding the scrub channel and wait for PENDING bit 20 clear.
+    if !hw.submit_and_flush_runlist() || !poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters) {
+        if rc_recovered
+            || !reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters)
+            || !hw.submit_and_flush_runlist()
+            || !poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters)
+        {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered,
+                fail_code: FAIL_RUNLIST_PENDING,
+            };
+        }
+        rc_recovered = true;
+    }
+
+    // 4. Verify CCSR BUSY and PBDMA/engine loaded bits clear before unbind.
+    let mut idle = false;
+    for _ in 0..poll_iters {
+        if !hw.channel_busy_or_loaded() {
+            idle = true;
+            break;
+        }
+        hw.busy_us(1);
+    }
+    if !idle {
+        if !rc_recovered
+            && reset_ce_and_clear_faults(hw, runlist, pmc_ce_mask, poll_iters)
+            && hw.submit_and_flush_runlist()
+            && poll_bit_clear(hw, eng_rl_reg, 1 << 20, poll_iters)
+        {
+            rc_recovered = true;
+            for _ in 0..poll_iters {
+                if !hw.channel_busy_or_loaded() {
+                    idle = true;
+                    break;
+                }
+                hw.busy_us(1);
+            }
+        }
+        if !idle {
+            hw.flush_bus();
+            return StopOutcome {
+                retired: false,
+                rc_recovered,
+                fail_code: FAIL_CCSR_BUSY,
+            };
+        }
+    }
+
+    if !hw.unbind_channel() || !hw.flush_bus() {
+        return StopOutcome {
+            retired: false,
+            rc_recovered,
+            fail_code: FAIL_UNBIND,
+        };
+    }
+    // If an earlier recovery left scheduling restoration pending for `runlist`,
+    // confirm restoration of the original bit before reporting clean retirement.
+    let rl_bit = 1u32 << (runlist & 31);
+    let pending_orig =
+        hw.pending_sched_restore_masks_mut()
+            .and_then(|(pending_mask, orig_mask)| {
+                if (*pending_mask & rl_bit) != 0 {
+                    Some((*orig_mask & rl_bit) != 0)
+                } else {
+                    None
+                }
+            });
+    if let Some(orig_disabled) = pending_orig {
+        if !restore_or_release_sched_bit(hw, runlist, orig_disabled) {
+            return StopOutcome {
+                retired: false,
+                rc_recovered,
+                fail_code: FAIL_RUNLIST_PENDING,
+            };
+        }
+    }
+    StopOutcome {
+        retired: true,
+        rc_recovered,
+        fail_code: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -820,8 +1402,16 @@ mod tests {
     fn memset_zero_2mib_and_multi_gib_exact() {
         let mut buf = [0u32; MAX_PUSH_DWORDS];
         // 2 MiB at 0x1_2000_0000 -> 262,144 (0x4_0000) 8-byte elements
-        let (n, covered) =
-            encode_memset_zero_push(0x1_2000_0000, 0x20_0000, 0x1_0000_2000, 7, &mut buf).unwrap();
+        let (n, covered) = encode_phys_memset_zero_push(
+            0x1_2000_0000,
+            0x20_0000,
+            0x1_0000_2000,
+            7,
+            false,
+            false,
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(covered, 0x20_0000);
         assert_eq!(n, 19);
         // SET_DST_PHYS_MODE = LOCAL_FB (0)
@@ -847,8 +1437,16 @@ mod tests {
         assert_eq!(buf[18], 0x0000_000c);
 
         // 640 MiB splits into 3 chunks (256 MiB + 256 MiB + 128 MiB), only last flushes.
-        let (n2, cov2) =
-            encode_memset_zero_push(0x2000_0000, 0x2800_0000, 0x1_0000_2000, 8, &mut buf).unwrap();
+        let (n2, cov2) = encode_phys_memset_zero_push(
+            0x2000_0000,
+            0x2800_0000,
+            0x1_0000_2000,
+            8,
+            false,
+            false,
+            &mut buf,
+        )
+        .unwrap();
         assert_eq!(cov2, 0x2800_0000);
         assert!(n2 < MAX_PUSH_DWORDS);
         // First chunk LAUNCH_DMA has no flush, third has SYS flush:
@@ -1018,5 +1616,396 @@ mod tests {
         assert!(scrub_seq_reached(0, u32::MAX));
         assert!(scrub_seq_reached(5, u32::MAX - 2));
         assert!(!scrub_seq_reached(u32::MAX - 2, 5));
+    }
+
+    #[test]
+    fn async_scrub_tracker_full_never_drops_or_evicts_pending_extents() {
+        let mut t = AsyncScrubTracker::new();
+        // Fill all 64 slots with disjoint pending extents.
+        for i in 0..ASYNC_SCRUB_CAPACITY {
+            let base = ((i as u64) + 1) * 0x10_0000;
+            let seq = (i as u32) + 1;
+            assert!(t.insert(base, 0x4_0000, seq, 0));
+        }
+        assert_eq!(t.len(), ASYNC_SCRUB_CAPACITY);
+
+        // 65th pending extent (even if much larger than existing ones) must fail insert
+        // rather than evicting an existing pending extent or silently dropping itself.
+        let extra_base = ((ASYNC_SCRUB_CAPACITY as u64) + 2) * 0x10_0000;
+        assert!(!t.insert(extra_base, 0x100_0000, 100, 0));
+        assert_eq!(t.len(), ASYNC_SCRUB_CAPACITY);
+        for i in 0..ASYNC_SCRUB_CAPACITY {
+            let base = ((i as u64) + 1) * 0x10_0000;
+            assert_eq!(
+                t.overlapping_pending_seq(base, 0x4_0000, 0),
+                Some((i as u32) + 1)
+            );
+        }
+
+        // Splitting a pending extent in the middle when all 64 slots are pending must
+        // report `false` so callers know a pending fragment could not be kept.
+        assert!(!t.remove_range(0x11_0000, 0x1_0000));
+
+        // Once fence 1 completes (`done_seq = 1`), slot 0 is retired and may be evicted to
+        // track a new (even smaller) pending extent.
+        assert!(t.insert(extra_base, 0x1000, 100, 1));
+        assert_eq!(t.len(), ASYNC_SCRUB_CAPACITY);
+        assert_eq!(t.overlapping_pending_seq(extra_base, 0x1000, 1), Some(100));
+    }
+
+    #[test]
+    fn phys_memset_turing_plus_16b_and_disable_plc() {
+        let mut buf = [0u32; MAX_PUSH_DWORDS];
+        // 1 GiB at 0x2_0000_0000 -> 2 chunks of 512 MiB with 16-byte remap + DISABLE_PLC.
+        let (n, covered) = encode_phys_memset_zero_push(
+            0x2_0000_0000,
+            0x4000_0000,
+            0x2_0000_2000,
+            13,
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(covered, 0x4000_0000);
+        assert_eq!(n, 26);
+        assert_eq!(buf[0], method_inc(SUBCH_CE, METHOD_SET_DST_PHYS_MODE, 1));
+        assert_eq!(buf[1], PHYS_MODE_LOCAL_FB);
+        assert_eq!(buf[2], method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3));
+        assert_eq!(buf[5], REMAP_COMPONENTS_16B);
+        // Chunk 0 (512 MiB = 0x0200_0000 * 16B): DST_PHYSICAL + REMAP + DISABLE_PLC, no flush
+        assert_eq!(buf[10], 0x0200_0000);
+        assert_eq!(buf[12], LAUNCH_DMA_PHYS_MEMSET | LAUNCH_DMA_DISABLE_PLC);
+        // Chunk 1 (512 MiB): DST_PHYSICAL + REMAP + DISABLE_PLC + SYS flush
+        assert_eq!(
+            buf[19],
+            LAUNCH_DMA_PHYS_MEMSET_FLUSH | LAUNCH_DMA_DISABLE_PLC
+        );
+        // Semaphore release seq=13
+        assert_eq!(buf[23], 13);
+        assert_eq!(buf[25], LAUNCH_DMA_SEMAPHORE_RELEASE_SYS);
+
+        // 16B-aligned base with 4-byte unaligned tail: 16B bulk + 1B tail, flush only on tail.
+        let (n_tail, cov_tail) = encode_phys_memset_zero_push(
+            0x10_0000,
+            0x1004,
+            0x2_0000_2000,
+            14,
+            true,
+            true,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(cov_tail, 0x1004);
+        assert_eq!(buf[10], 0x100); // 0x1000 / 16
+        assert_eq!(buf[12], LAUNCH_DMA_PHYS_MEMSET | LAUNCH_DMA_DISABLE_PLC);
+        assert_eq!(buf[15], REMAP_COMPONENTS_1B);
+        assert_eq!(buf[20], 4);
+        assert_eq!(
+            buf[22],
+            LAUNCH_DMA_PHYS_MEMSET_FLUSH | LAUNCH_DMA_DISABLE_PLC
+        );
+        assert_eq!(buf[n_tail - 3], 14);
+
+        // Overflow / crossing 49-bit boundary fails before writing.
+        let mut untouched = [0xfeed_faceu32; MAX_PUSH_DWORDS];
+        assert_eq!(
+            encode_phys_memset_zero_push(
+                (1u64 << 49) - 0x1000,
+                0x2000,
+                0x2_0000_2000,
+                15,
+                true,
+                true,
+                &mut untouched,
+            ),
+            None
+        );
+        assert!(untouched.iter().all(|&w| w == 0xfeed_face));
+    }
+
+    #[test]
+    fn async_ce_selection_skips_grce_and_stubbed() {
+        let mut rl = [0u8; 0x40];
+        let mut valid = [false; 0x40];
+        // GR0 on runlist 0; COPY0/COPY1 share GR0 runlist 0 (GRCE); COPY2 on rl 1; COPY3 on rl 2.
+        rl[1] = 0;
+        valid[1] = true;
+        rl[9] = 0;
+        valid[9] = true;
+        rl[10] = 0;
+        valid[10] = true;
+        rl[11] = 1;
+        valid[11] = true;
+        rl[12] = 2;
+        valid[12] = true;
+
+        assert_eq!(
+            select_async_ce_engine(&rl, &valid, |e| matches!(e, 9..=12)),
+            Some((11, 1))
+        );
+        // If COPY2 is stubbed, skips to COPY3.
+        assert_eq!(
+            select_async_ce_engine(&rl, &valid, |e| matches!(e, 9 | 10 | 12)),
+            Some((12, 2))
+        );
+        // Only GRCEs exposed -> returns None.
+        assert_eq!(
+            select_async_ce_engine(&rl, &valid, |e| matches!(e, 9 | 10)),
+            None
+        );
+    }
+
+    struct MockCeHw {
+        regs: std::collections::BTreeMap<u64, u32>,
+        busy: bool,
+        preempt_ok: bool,
+        submit_ok: bool,
+        unbind_ok: bool,
+        flush_ok: bool,
+        stall_mmu_invalidate: bool,
+        clear_on_pmc_reset: bool,
+        pmc_clears: u32,
+        pmc_restores: u32,
+        disable_calls: u32,
+        submit_calls: u32,
+        unbind_calls: u32,
+        bus_flushes: u32,
+        mmu_cancels: u32,
+        pending_sched_restore_mask: u32,
+        pending_sched_orig_mask: u32,
+        keep_sched_disabled_mask: u32,
+    }
+
+    impl MockCeHw {
+        fn new() -> Self {
+            let mut regs = std::collections::BTreeMap::new();
+            regs.insert(REG_PMC_INTR_0, 0);
+            regs.insert(
+                REG_PMC_ENABLE,
+                0x1fec_dff1 | crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE,
+            );
+            regs.insert(REG_PFIFO_INTR_0, 0);
+            regs.insert(REG_PFIFO_ENG_RUNLIST_BASE + 8 * 7, 0);
+            regs.insert(REG_PFIFO_INTR_MMU_FAULT_ID, 0);
+            regs.insert(REG_PFIFO_SCHED_DISABLE, 0);
+            regs.insert(REG_PFIFO_PREEMPT, 0);
+            regs.insert(REG_PFIFO_RUNLIST_EVENT, 0);
+            regs.insert(REG_MMU_CTRL, 0x0001_8000);
+            regs.insert(REG_MMU_FAULT_STATUS, 0);
+            Self {
+                regs,
+                busy: false,
+                preempt_ok: true,
+                submit_ok: true,
+                unbind_ok: true,
+                flush_ok: true,
+                stall_mmu_invalidate: false,
+                clear_on_pmc_reset: true,
+                pmc_clears: 0,
+                pmc_restores: 0,
+                disable_calls: 0,
+                submit_calls: 0,
+                unbind_calls: 0,
+                bus_flushes: 0,
+                mmu_cancels: 0,
+                pending_sched_restore_mask: 0,
+                pending_sched_orig_mask: 0,
+                keep_sched_disabled_mask: 0,
+            }
+        }
+    }
+
+    impl ScrubCeHw for MockCeHw {
+        fn rd32(&self, offset: u64) -> u32 {
+            self.regs.get(&offset).copied().unwrap_or(0)
+        }
+        fn wr32(&mut self, offset: u64, value: u32) {
+            if offset == REG_PMC_ENABLE {
+                let prev = self.rd32(REG_PMC_ENABLE);
+                let lce3_bit = crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7);
+                if (prev & lce3_bit) != 0 && (value & lce3_bit) == 0 {
+                    self.pmc_clears += 1;
+                } else if (prev & lce3_bit) == 0 && (value & lce3_bit) != 0 {
+                    self.pmc_restores += 1;
+                    if self.clear_on_pmc_reset {
+                        self.regs.insert(REG_PFIFO_PREEMPT, 0);
+                        self.regs.insert(REG_PFIFO_ENG_RUNLIST_BASE + 8 * 7, 0);
+                        self.busy = false;
+                    }
+                }
+            } else if offset == REG_MMU_INVALIDATE {
+                if value == 0x8000_00e3 {
+                    self.mmu_cancels += 1;
+                    self.regs.insert(REG_PMC_INTR_0, 0);
+                }
+                let stored = if self.stall_mmu_invalidate {
+                    value
+                } else {
+                    value & !0x8000_0000
+                };
+                self.regs.insert(offset, stored);
+                return;
+            } else if offset == REG_MMU_FAULT_STATUS && (value & 0x8000_0000) != 0 {
+                self.regs.insert(REG_MMU_FAULT_STATUS, 0);
+                return;
+            }
+            self.regs.insert(offset, value);
+        }
+        fn busy_us(&mut self, _us: u32) {}
+        fn flush_bus(&mut self) -> bool {
+            self.bus_flushes += 1;
+            self.flush_ok
+        }
+        fn disable_channel(&mut self) {
+            self.disable_calls += 1;
+        }
+        fn preempt_tsg(&mut self) -> bool {
+            self.preempt_ok
+        }
+        fn submit_and_flush_runlist(&mut self) -> bool {
+            self.submit_calls += 1;
+            self.submit_ok
+        }
+        fn channel_busy_or_loaded(&mut self) -> bool {
+            self.busy
+        }
+        fn unbind_channel(&mut self) -> bool {
+            self.unbind_calls += 1;
+            self.unbind_ok
+        }
+        fn pending_sched_restore_masks_mut(&mut self) -> Option<(&mut u32, &mut u32)> {
+            Some((
+                &mut self.pending_sched_restore_mask,
+                &mut self.pending_sched_orig_mask,
+            ))
+        }
+        fn keep_sched_disabled(&self, runlist: u32) -> bool {
+            (self.keep_sched_disabled_mask & (1u32 << (runlist & 31))) != 0
+        }
+    }
+
+    #[test]
+    fn stop_scrub_ce_clean_path_skips_rc_reset() {
+        let mut hw = MockCeHw::new();
+        let out =
+            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert_eq!(
+            out,
+            StopOutcome {
+                retired: true,
+                rc_recovered: false,
+                fail_code: 0,
+            }
+        );
+        assert_eq!(hw.pmc_clears, 0);
+        assert_eq!(hw.unbind_calls, 1);
+    }
+
+    #[test]
+    fn stop_scrub_ce_tsg_preempt_timeout_triggers_rc_reset_and_clears_retire_pending() {
+        let mut hw = MockCeHw::new();
+        // Simulate wedged TSG_PREEMPT (bit 20) + pending replayable & non-replayable MMU faults (#1069).
+        hw.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        hw.regs.insert(REG_PMC_INTR_0, 0x200);
+        hw.regs.insert(REG_MMU_FAULT_STATUS, 0x8000_0001);
+        hw.busy = true;
+        let out =
+            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert_eq!(
+            out,
+            StopOutcome {
+                retired: true,
+                rc_recovered: true,
+                fail_code: 0,
+            }
+        );
+        assert_eq!(hw.mmu_cancels, 1);
+        assert_eq!(hw.pmc_clears, 1);
+        assert_eq!(hw.pmc_restores, 1);
+        assert_eq!(hw.rd32(REG_MMU_FAULT_STATUS), 0);
+        assert_eq!(hw.rd32(REG_PFIFO_PREEMPT) & (1 << 20), 0);
+        assert_eq!(hw.rd32(REG_PFIFO_SCHED_DISABLE), 0);
+        assert_eq!(hw.submit_calls, 1);
+        assert_eq!(hw.unbind_calls, 1);
+    }
+
+    #[test]
+    fn stop_scrub_ce_runlist_and_ccsr_timeouts_recover_via_rc_reset() {
+        // ENG_RUNLIST(7) bit 20 stuck -> RC reset clears it, rebuilds runlist, unbinds.
+        let mut hw = MockCeHw::new();
+        hw.regs.insert(REG_PFIFO_ENG_RUNLIST_BASE + 8 * 7, 1 << 20);
+        let out =
+            stop_scrub_ce_with_rc(&mut hw, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert!(out.retired && out.rc_recovered);
+        assert_eq!(hw.pmc_clears, 1);
+        assert_eq!(hw.unbind_calls, 1);
+
+        // CCSR stuck busy -> RC reset clears it, rebuilds runlist, unbinds.
+        let mut hw2 = MockCeHw::new();
+        hw2.busy = true;
+        let out2 =
+            stop_scrub_ce_with_rc(&mut hw2, 7, crate::gpu::nvlink_gv100::PMC_ENABLE_ALL_CE, 16);
+        assert!(out2.retired && out2.rc_recovered);
+        assert_eq!(hw2.pmc_clears, 1);
+        assert_eq!(hw2.unbind_calls, 1);
+    }
+
+    #[test]
+    fn stop_scrub_ce_fails_closed_when_bar0_reads_all_ones() {
+        let mut hw = MockCeHw::new();
+        hw.regs.insert(REG_PMC_ENABLE, u32::MAX);
+        hw.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        hw.clear_on_pmc_reset = false;
+        let out = stop_scrub_ce_with_rc(
+            &mut hw,
+            7,
+            crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7),
+            16,
+        );
+        assert!(!out.retired);
+        assert!(!out.rc_recovered);
+        assert_eq!(out.fail_code, FAIL_TSG_PREEMPT);
+        assert_eq!(hw.unbind_calls, 0);
+    }
+
+    #[test]
+    fn rc_recovery_fails_closed_on_mmu_stall_or_unbind_error_and_preserves_sched_disable() {
+        let lce3_bit = crate::gpu::nvlink_gv100::gv100_ce_pmc_enable_bit_for_runlist(7);
+        // 1. Pre-existing disable on runlist 7 (and another runlist bit 0x1) must be preserved.
+        let mut hw = MockCeHw::new();
+        hw.regs.insert(REG_PFIFO_SCHED_DISABLE, (1 << 7) | 1);
+        hw.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        assert!(reset_ce_and_clear_faults(&mut hw, 7, lce3_bit, 16));
+        assert_eq!(hw.rd32(REG_PFIFO_SCHED_DISABLE), (1 << 7) | 1);
+
+        // 2. Stalled MMU invalidate must fail recovery even if PMC reset cleared preempt bits.
+        let mut hw_stall = MockCeHw::new();
+        hw_stall.regs.insert(REG_PFIFO_PREEMPT, 1 << 20);
+        hw_stall.stall_mmu_invalidate = true;
+        let out = stop_scrub_ce_with_rc(&mut hw_stall, 7, lce3_bit, 8);
+        assert!(!out.retired);
+        assert!(!out.rc_recovered);
+        assert_eq!(out.fail_code, FAIL_TSG_PREEMPT);
+        assert_eq!(hw_stall.unbind_calls, 0);
+
+        // 3. Unbind failure must fail closed with FAIL_UNBIND and keep retired == false.
+        let mut hw_unbind = MockCeHw::new();
+        hw_unbind.unbind_ok = false;
+        let out_u = stop_scrub_ce_with_rc(&mut hw_unbind, 7, lce3_bit, 8);
+        assert!(!out_u.retired);
+        assert_eq!(out_u.fail_code, FAIL_UNBIND);
+
+        // 4. Dirty CE topology ownership must keep async CE scheduling disabled while releasing
+        //    an earlier RC hold whose saved original state was enabled.
+        let mut hw_dirty = MockCeHw::new();
+        hw_dirty.regs.insert(REG_PFIFO_SCHED_DISABLE, 1 << 7);
+        hw_dirty.pending_sched_restore_mask = 1 << 7;
+        hw_dirty.pending_sched_orig_mask = 0;
+        hw_dirty.keep_sched_disabled_mask = 1 << 7;
+        assert!(reset_ce_and_clear_faults(&mut hw_dirty, 7, 0, 16));
+        assert_eq!(hw_dirty.rd32(REG_PFIFO_SCHED_DISABLE) & (1 << 7), 1 << 7);
+        assert_eq!(hw_dirty.pending_sched_restore_mask, 0);
+        assert_eq!(hw_dirty.pending_sched_orig_mask, 0);
     }
 }

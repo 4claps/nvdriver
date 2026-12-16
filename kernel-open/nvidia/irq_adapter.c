@@ -33,6 +33,31 @@ struct nv_rs_irq {
     bool armed, lines_enabled, pinned_module;
     struct nv_rs_irq_vector vectors[];
 };
+/* Per-vector accounting.  A display session that runs without a single DISP
+ * interrupt can be either "the engine never raised it" or "it was raised and
+ * the top half dropped it"; these counters separate the two without a
+ * tracepoint.  They are global because a host has at most one NV GPU per
+ * nvidia_rs instance.  v->index is bounded by owner->count, which is capped at
+ * NV_RS_IRQ_MAX_VECTORS when the vectors are requested, so no per-call check.
+ * The userspace fixture (tests/irq-mock) has no kernel atomics, and it does not
+ * link the dump either, so the whole accounting compiles out there. */
+#ifndef NV_RS_IRQ_HOST_FIXTURE
+#define NV_RS_IRQ_BUMP(array, index) atomic_inc(&(array)[(index)])
+/* Registration snapshot so the dump can say "handlers were armed for N MSI-X
+ * vectors" even when every counter below stayed at zero. */
+static unsigned int nv_rs_irq_armed_count, nv_rs_irq_armed_mode;
+#define NV_RS_IRQ_NOTE_ARM(o) do {                 \
+        nv_rs_irq_armed_count = (o)->count;        \
+        nv_rs_irq_armed_mode = (o)->mode;          \
+    } while (0)
+static atomic_t nv_rs_irq_calls[NV_RS_IRQ_MAX_VECTORS];
+static atomic_t nv_rs_irq_handled[NV_RS_IRQ_MAX_VECTORS];
+static atomic_t nv_rs_irq_none[NV_RS_IRQ_MAX_VECTORS];
+static atomic_t nv_rs_irq_threads[NV_RS_IRQ_MAX_VECTORS];
+#else
+#define NV_RS_IRQ_BUMP(array, index) do { (void)(index); } while (0)
+#define NV_RS_IRQ_NOTE_ARM(o) do { (void)(o); } while (0)
+#endif
 static irqreturn_t nv_rs_irq_top(int number, void *cookie)
 {
     struct nv_rs_irq_vector *v = cookie;
@@ -40,14 +65,26 @@ static irqreturn_t nv_rs_irq_top(int number, void *cookie)
     unsigned long flags;
     unsigned int result;
     (void)number;
-    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci))
+    NV_RS_IRQ_BUMP(nv_rs_irq_calls, v->index);
+    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci)) {
+        NV_RS_IRQ_BUMP(nv_rs_irq_none, v->index);
         return IRQ_NONE;
-    /* Serialize vectors, including forced IRQ threads on PREEMPT_RT. */
+    }
+    /* Serialize vectors, including forced IRQ threads on PREEMPT_RT.  The accounting below
+     * stays outside the lock: it is per-vector and atomic, and the vblank provenance is what
+     * tells a display session that never raised DISP from one whose top half dropped it. */
     spin_lock_irqsave(&owner->top_lock, flags);
     result = owner->ops.top(owner->context, v->index);
     spin_unlock_irqrestore(&owner->top_lock, flags);
-    if (result == NV_RS_IRQ_HANDLED) return IRQ_HANDLED;
-    if (result == NV_RS_IRQ_WAKE_THREAD) return IRQ_WAKE_THREAD;
+    if (result == NV_RS_IRQ_HANDLED) {
+        NV_RS_IRQ_BUMP(nv_rs_irq_handled, v->index);
+        return IRQ_HANDLED;
+    }
+    if (result == NV_RS_IRQ_WAKE_THREAD) {
+        NV_RS_IRQ_BUMP(nv_rs_irq_handled, v->index);
+        return IRQ_WAKE_THREAD;
+    }
+    NV_RS_IRQ_BUMP(nv_rs_irq_none, v->index);
     return IRQ_NONE;
 }
 static irqreturn_t nv_rs_irq_thread(int number, void *cookie)
@@ -55,10 +92,35 @@ static irqreturn_t nv_rs_irq_thread(int number, void *cookie)
     struct nv_rs_irq_vector *v = cookie;
     struct nv_rs_irq *owner = v->owner;
     (void)number;
+    NV_RS_IRQ_BUMP(nv_rs_irq_threads, v->index);
     if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci)) return IRQ_NONE;
     owner->ops.thread(owner->context, v->index);
     return IRQ_HANDLED;
 }
+/* Dumped from the modeset teardown so the counters land next to the vblank
+ * provenance of the same session. */
+#ifndef NV_RS_IRQ_HOST_FIXTURE
+void nv_rs_irq_stats_dump(void)
+{
+    unsigned int i, total = 0, handled = 0, dropped = 0, threads = 0;
+    for (i = 0; i < NV_RS_IRQ_MAX_VECTORS; i++) {
+        int calls = atomic_read(&nv_rs_irq_calls[i]);
+        int ok = atomic_read(&nv_rs_irq_handled[i]);
+        int bad = atomic_read(&nv_rs_irq_none[i]);
+        int th = atomic_read(&nv_rs_irq_threads[i]);
+        total += calls; handled += ok; dropped += bad; threads += th;
+        if (!calls && !th)
+            continue;
+        pr_info("nvidia_rs: irq vector %u calls=%d handled=%d none=%d thread=%d\n",
+                i, calls, ok, bad, th);
+    }
+    pr_info("nvidia_rs: irq totals calls=%u handled=%u none=%u thread=%u\n",
+            total, handled, dropped, threads);
+    pr_info("nvidia_rs: irq armed vectors=%u mode=%u (msix=1 msi=2 intx=%u)\n",
+            nv_rs_irq_armed_count, nv_rs_irq_armed_mode, NV_RS_IRQ_INTX);
+}
+EXPORT_SYMBOL(nv_rs_irq_stats_dump);
+#endif
 static void nv_rs_irq_free_handlers(struct nv_rs_irq *owner)
 {
     unsigned int i;
@@ -283,6 +345,7 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
     }
     /* IRQ handlers must be armed before a source can interrupt on unmask. */
     smp_store_release(&owner->armed, true);
+    NV_RS_IRQ_NOTE_ARM(owner);
     error = owner->ops.unmask(owner->context);
     if (error) {
         int mask_error = owner->ops.mask(owner->context);

@@ -166,11 +166,24 @@ def restore(bdf, report):
         if peers and current == "nvidia_rs":
             raise SystemExit(f"cannot unload nvidia_rs for {bdf}; also bound to {', '.join(peers)}")
         if not peers:
+            if current == "nvidia_rs":
+                # Once nvidia_rs has enabled DMA it pins its own module ("DMA ownership pins
+                # nvidia_rs; unbind this GPU before unloading", pci_adapter.c), so rmmod fails
+                # with "in use" while the GPU is still bound. Unbind it first.
+                try:
+                    write(ORIGINAL.parent / "nvidia_rs" / "unbind", bdf)
+                except OSError as error:
+                    report["restore_steps"] = steps
+                    raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
+                steps.append("unbound from nvidia_rs")
             result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:
                 report["restore_steps"] = steps
-                raise SystemExit("could not unload nvidia_rs; the GPU stays with it")
+                # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.
+                now = functions().get(bdf)
+                where = f"bound to {now}" if now else "unbound"
+                raise SystemExit(f"could not unload nvidia_rs; {bdf} is {where}")
     current_bindings = functions()
     if bdf not in current_bindings or current_bindings[bdf] not in (None, "nvidia"):
         report["restore_steps"] = steps

@@ -6,13 +6,19 @@ logs mappings and every access through them:
 
   MAP <time> <id> <phys> <virt> <len> <pc> <pid>
   R|W <width> <time> <id> <phys> <value> <pc> <pid>
+  UNKNOWN <time> <id> <phys> <b0>,<b1>,<b2> <pc> <pid>
   UNMAP <time> <id> <pc> <pid>
   MARK <time> <text>
 
 This tool attributes each access to a BAR of the given PCI function, splits
 BAR0 into register blocks and reports, per phase between the capture's
 markers: access counts, the order in which blocks were first written, and the
-first writes of each block. With --find it looks for a register sequence such
+first writes of each block. Accesses the tracer could not decode (UNKNOWN: an
+address and three opcode bytes but no width or value, e.g. `rep movsb` copies on
+CPUs with FSRM/ERMS) and malformed records are counted per phase and BAR under
+"incomplete" and in total under "incomplete_accesses", next to the kernel's own
+lost-event count: a phase with such accesses is not a complete record of what the
+driver did. With --find it looks for a register sequence such
 as "r:200 w:200:fffffffe" in BAR0 order. Pass --resource-file with the PCI resource map saved alongside
 the trace to analyze it away from the capture host.
 """
@@ -70,8 +76,19 @@ def bars(pci, *, resource_file=None):
     return ranges
 
 
+def bar_of(ranges, address):
+    """(BAR index, offset) of an address inside one of the function's BARs, else None."""
+    for index, start, end in ranges:
+        if start <= address <= end:
+            return index, address - start
+    return None
+
+
 def parse(path, ranges):
-    """Yield (phase, kind, bar, offset, width, value) for accesses to the function."""
+    """Yield (phase, kind, bar, offset, width, value) for accesses to the function.
+
+    For an UNKNOWN access, width is None and value is the opcode-byte text.
+    """
     phase = "before-first-marker"
     try:
         stream = open(path, errors="replace")
@@ -90,6 +107,18 @@ def parse(path, ranges):
                     continue
                 phase = message
                 yield phase, "MARK", None, None, None, None
+            elif fields[0] == "UNKNOWN":
+                # UNKNOWN <time> <id> <phys> <b0>,<b1>,<b2> <pc> <pid>: an access the tracer
+                # could not decode; the address is known, the width and value are not.
+                try:
+                    address = int(fields[3], 16)
+                except (IndexError, ValueError):
+                    yield phase, "MALFORMED", None, None, None, None
+                    continue
+                matched_bar = bar_of(ranges, address)
+                if matched_bar is not None:
+                    opcode = fields[4] if len(fields) > 4 else "?"
+                    yield phase, "UNKNOWN", matched_bar[0], matched_bar[1], None, opcode
             elif fields[0] in ("R", "W"):
                 if len(fields) < 5:
                     yield phase, "MALFORMED", None, None, None, None
@@ -99,11 +128,7 @@ def parse(path, ranges):
                 except ValueError:
                     yield phase, "MALFORMED", None, None, None, None
                     continue
-                matched_bar = None
-                for index, start, end in ranges:
-                    if start <= address <= end:
-                        matched_bar = (index, address - start)
-                        break
+                matched_bar = bar_of(ranges, address)
                 if matched_bar is None:
                     continue
                 bar_idx, bar_off = matched_bar
@@ -123,15 +148,22 @@ def summarize(path, pci, first_writes, *, resource_file=None):
     ranges = bars(pci, resource_file=resource_file)
     phases = OrderedDict()
     lost_events = 0
+    incomplete = Counter()
+    unknown_opcodes = Counter()
     for phase, kind, bar, offset, _width, value in parse(path, ranges):
         if kind == "LOST":
             lost_events += value
             continue
-        if kind == "MALFORMED":
-            continue
         entry = phases.setdefault(phase, {"reads": Counter(), "writes": Counter(),
                                           "write_order": [], "first_writes": OrderedDict(),
-                                          "other_bars": Counter()})
+                                          "other_bars": Counter(), "incomplete": Counter()})
+        if kind in ("MALFORMED", "UNKNOWN"):
+            where = "unattributed" if bar is None else f"BAR{bar}"
+            entry["incomplete"][f"{where} {kind}"] += 1
+            incomplete["malformed" if kind == "MALFORMED" else "unknown_opcode"] += 1
+            if kind == "UNKNOWN":
+                unknown_opcodes[value] += 1
+            continue
         if kind == "MARK":
             continue
         if bar != 0:
@@ -146,11 +178,15 @@ def summarize(path, pci, first_writes, *, resource_file=None):
             if len(kept) < first_writes:
                 kept.append(f"{offset:06x}={value:08x}")
     return {"pci": pci, "trace": str(path), "reported_lost_events": lost_events,
+            "incomplete_accesses": {"unknown_opcode": incomplete["unknown_opcode"],
+                                    "malformed": incomplete["malformed"]},
+            "unknown_opcodes": dict(unknown_opcodes),
             "bars": [f"BAR{i} {s:#x}-{e:#x}" for i, s, e in ranges],
             "phases": {phase: {"reads": dict(entry["reads"]), "writes": dict(entry["writes"]),
                                "block_first_write_order": entry["write_order"],
                                "first_writes": entry["first_writes"],
-                               "other_bars": dict(entry["other_bars"])}
+                               "other_bars": dict(entry["other_bars"]),
+                               "incomplete": dict(entry["incomplete"])}
                        for phase, entry in phases.items()}}
 
 
@@ -167,7 +203,7 @@ def find(path, pci, pattern, *, resource_file=None):
         raise SystemExit("empty --find pattern")
     window, hits, position = [], [], 0
     for phase, kind, bar, offset, _width, value in parse(path, bars(pci, resource_file=resource_file)):
-        if kind in ("MALFORMED", "LOST"):
+        if kind in ("MALFORMED", "LOST", "UNKNOWN"):
             if bar in (None, 0):
                 window.clear()
             continue

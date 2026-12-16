@@ -1042,20 +1042,17 @@ pub const fn validate_check_lut_notifier(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_IDLE_BASE_CHANNEL` (`cmd = 14`, 36 bytes).
+/// Validates `NVKMS_IOCTL_IDLE_BASE_CHANNEL` (`cmd = 14`, 36 bytes). [D] stock 580.178.04 table entry:
+/// paramSize 0x24, copy-in 0x14 at +0 (`deviceHandle`, `subDevicesPerHead[4]`), copy-out 0x10 at +0x14
+/// (`stopSubDevicesPerHead[4]`); there is no disp handle and no mask range check. A zero `deviceHandle` is not
+/// refused here: stock's handle lookup fails and the ioctl returns `-EPERM` from the owner gate.
 pub const fn validate_idle_base_channel(
     address: u64,
     size: u32,
     device_handle: u32,
-    disp_handle: u32,
-    head_mask: u32,
 ) -> Result<(), i32> {
-    if check_addr_and_size(address, size, 36).is_err()
-        || device_handle == 0
-        || disp_handle == 0
-        || head_mask == 0
-        || (head_mask & !((1u32 << MAX_HEADS_PER_DISP) - 1)) != 0
-    {
+    let _ = device_handle;
+    if check_addr_and_size(address, size, 36).is_err() {
         return Err(EINVAL);
     }
     Ok(())
@@ -2084,19 +2081,9 @@ mod tests {
 
     #[test]
     fn test_idle_base_channel() {
-        assert_eq!(validate_idle_base_channel(0x1000, 36, 1, 1, 0x1), Ok(()));
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 36, 1, 1, 0x100),
-            Err(EINVAL)
-        );
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 32, 1, 1, 0x1),
-            Err(EINVAL)
-        );
-        assert_eq!(
-            validate_idle_base_channel(0x1000, 36, 0, 1, 0x1),
-            Err(EINVAL)
-        );
+        assert_eq!(validate_idle_base_channel(0x1000, 36, 1), Ok(()));
+        assert_eq!(validate_idle_base_channel(0x1000, 32, 1), Err(EINVAL));
+        assert_eq!(validate_idle_base_channel(0x1000, 36, 0), Ok(()));
     }
 
     #[test]

@@ -1,0 +1,6 @@
+# Python packages installed by .github/workflows/build.yml (offline-python and
+# lint jobs), pinned exactly. Dependabot (pip, monthly) proposes updates.
+# The Rust toolchain, runner image and linux-headers are deliberately not here.
+pyyaml==6.0.4
+ruff==0.17.7
+actionlint-py==1.7.12.25
