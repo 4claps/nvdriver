@@ -99,6 +99,7 @@ pub mod gp100_park_lock;
 pub mod gp100_perf_tables;
 pub mod gp100_plan_default;
 pub mod gp100_pmgr;
+pub mod gp100_pmu_tables;
 pub mod gp100_power_cap;
 pub mod gp100_power_sensor;
 #[cfg(test)]

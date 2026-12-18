@@ -528,3 +528,41 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
     let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
     assert_eq!(pwr_policy_tgp_limits(&vb), None);
 }
+
+/// P100 oracle: NV_RS_P100_VBIOS=<prom.bin> NV_RS_P100_SURF=<surface.bin> (stock 580.196.07
+/// super-surface read back from VRAM after stock init). Legacy image 0xf400, extended at 0x2d500.
+#[test]
+fn p100_oracle_report() {
+    let (Ok(rom), Ok(surf)) = (
+        std::env::var("NV_RS_P100_VBIOS"),
+        std::env::var("NV_RS_P100_SURF"),
+    ) else {
+        return;
+    };
+    let rom = std::fs::read(rom).unwrap();
+    let surf = std::fs::read(surf).unwrap();
+    let bit = (0..rom.len() - 4)
+        .find(|&i| &rom[i..i + 4] == b"BIT\0")
+        .unwrap() as u32
+        - 2;
+    let vb = Vbios::new(&rom, bit, 0xf400, 0x2d500 - 0xf400).expect("BIT 'P' found");
+    for (i, g) in GROUPS.iter().enumerate() {
+        let mut buf = vec![0u8; g.region as usize];
+        let ok = emit(&vb, i, &mut |at, byte| buf[at as usize] = byte).is_some();
+        let s = &surf[g.surface as usize..g.surface as usize + buf.len()];
+        let d: Vec<usize> = (0..buf.len()).filter(|&k| buf[k] != s[k]).collect();
+        let nz = s.iter().filter(|b| **b != 0).count();
+        std::println!(
+            "P100 class {:02x}: emit={} {} differ (stock nz {})",
+            g.class,
+            ok,
+            d.len(),
+            nz
+        );
+        if ok {
+            for &k in d.iter().take(48) {
+                std::println!("   +{:#06x}: ours {:02x} stock {:02x}", k, buf[k], s[k]);
+            }
+        }
+    }
+}

@@ -101,6 +101,9 @@ pub fn first_point_uv(domain: u16, bus: u8, device: u8, function: u8) -> [u32; R
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => [675_000, 681_250],
         (0, 0x09, 0, 0) => [712_500, 718_750],
+        // 01:00.0 / 02:00.0 (mmiotrace 2026-12-17, every start)
+        (0, 0x01, 0, 0) => [712_500, 718_750],
+        (0, 0x02, 0, 0) => [725_000, 731_250],
         _ => [712_500, 718_750],
     }
 }

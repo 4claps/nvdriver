@@ -28,6 +28,9 @@ pub fn duty_cap(domain: u16, bus: u8, device: u8, function: u8) -> u32 {
     match (domain, bus, device, function) {
         (0, 0x09, 0, 0) => 68,
         (0, 0x0a, 0, 0) => 62,
+        // 01:00.0 / 02:00.0: stock's rail 1 at 810 MHz, 718.75 / 731.25 mV, at period 160
+        (0, 0x01, 0, 0) => 67,
+        (0, 0x02, 0, 0) => 69,
         _ => 62,
     }
 }

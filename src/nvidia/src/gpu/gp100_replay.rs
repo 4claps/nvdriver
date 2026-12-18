@@ -1491,3 +1491,41 @@ mod tests {
         assert_eq!(Image::parse(&good[..10]), Err(ImageError::Length));
     }
 }
+
+#[cfg(test)]
+mod p100_vbios_image_check {
+    use super::*;
+    extern crate std;
+
+    /// NV_RS_P100_IMAGES=<dir>: parse every gp100-replay-*.bin and build every PLAN request.
+    #[test]
+    fn p100_vbios_images_parse_and_build() {
+        let Ok(dir) = std::env::var("NV_RS_P100_IMAGES") else {
+            return;
+        };
+        for f in std::fs::read_dir(&dir).unwrap().flatten() {
+            let bytes = std::fs::read(f.path()).unwrap();
+            let image = Image::parse(&bytes).expect("image parses");
+            let mut out = [0u8; MAX_REQUEST];
+            let mut mask = None;
+            let mut n = 0;
+            for request in PLAN {
+                let built =
+                    build_request(&request, &image, mask, &mut out).expect("request builds");
+                if let Source::Body = request.source {
+                    if request.stock == 40 {
+                        mask = image.record(40).map(|r| r.word(0));
+                    }
+                }
+                assert_eq!((built[1], built[2]), (request.unit, request.function));
+                n += 1;
+            }
+            std::println!(
+                "IMAGE {} ok: {} requests built, eval mask {:x?}",
+                f.path().display(),
+                n,
+                mask
+            );
+        }
+    }
+}

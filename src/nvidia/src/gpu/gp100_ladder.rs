@@ -94,6 +94,8 @@ pub fn ladder(domain: u16, bus: u8, device: u8, function: u8) -> Option<&'static
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some(&LADDER_0A),
         (0, 0x09, 0, 0) => Some(&LADDER_09),
+        (0, 0x01, 0, 0) => Some(&LADDER_01),
+        (0, 0x02, 0, 0) => Some(&LADDER_02),
         _ => None,
     }
 }
@@ -313,6 +315,16 @@ pub const HOLD_UNTIL_TEARDOWN: u32 = u32::MAX;
 /// The plan's top: stock's under-load point (the point its host held most under the compute
 /// load in the recordings, 24 times on 0a and 14 times on 09).
 pub const PLAN_TOP_KHZ: u32 = 2_531_000;
+
+/// The plan's stage 1 GPC clock on the card at this address: `PLAN_TOP_KHZ` on the ladder cards,
+/// stock's base point (2379000, nvidia-smi 1189 MHz) on the cards at 01:00.0 / 02:00.0, which stock never ran at
+/// `PLAN_TOP_KHZ`.
+pub fn plan_top_khz(domain: u16, bus: u8, device: u8, function: u8) -> u32 {
+    match (domain, bus, device, function) {
+        (0, 0x01, 0, 0) | (0, 0x02, 0, 0) => 2_379_000,
+        _ => PLAN_TOP_KHZ,
+    }
+}
 /// The plan's margin, steps of 6.25 mV on every target (both cards reached `PLAN_TOP_KHZ` with
 /// it, report 18m).
 pub const PLAN_MARGIN_STEPS: u32 = 2;
@@ -323,6 +335,9 @@ pub fn outer_limit_uv(domain: u16, bus: u8, device: u8, function: u8) -> Option<
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some(800_000),
         (0, 0x09, 0, 0) => Some(850_000),
+        // 01:00.0 / 02:00.0: stock's highest target (825 mV) plus three steps, the most a regulator was
+        // seen above its target on the ladder cards.
+        (0, 0x01, 0, 0) | (0, 0x02, 0, 0) => Some(843_750),
         _ => None,
     }
 }
@@ -383,6 +398,9 @@ pub fn evaluated_range(
     match (domain, bus, device, function) {
         (0, 0x0a, 0, 0) => Some([[675_972, 678_628], [681_505, 684_161]]),
         (0, 0x09, 0, 0) => Some([[706_922, 710_605], [711_654, 715_337]]),
+        // 01:00.0 / 02:00.0: stock's own #41 answers (4 starts each, mmiotrace 2026-12-17).
+        (0, 0x01, 0, 0) => Some([[706_976, 708_315], [711_900, 713_239]]),
+        (0, 0x02, 0, 0) => Some([[719_177, 720_561], [723_909, 725_293]]),
         _ => None,
     }
 }
@@ -706,7 +724,7 @@ pub fn plan(domain: u16, bus: u8, device: u8, function: u8, top: PlanTop) -> Opt
     };
     Some(Plan {
         rungs,
-        top: at(PLAN_TOP_KHZ)?,
+        top: at(plan_top_khz(domain, bus, device, function))?,
         high,
         margin_uv: PLAN_MARGIN_STEPS * STEP_UV,
         outer_uv,
@@ -919,6 +937,25 @@ pub const LADDER_0A: [Rung; 50] = [
     rung([2_556_000, 2_505_000, 2_455_000, 2_278_000], [762_500, 762_500], [762_500, 762_500], 4),
     rung([2_581_000, 2_556_000, 2_505_000, 2_328_000], [775_000, 775_000], [775_000, 775_000], 1),
     rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [793_750, 793_750], [793_750, 793_750], 6),
+];
+
+/// P100-PCIE-16GB card 01 (PCI 0000:01:00.0): every operating point NVIDIA's 580 driver sent it in
+/// four starts (mmiotrace 2026-12-17, one under llama-bench load), one rung per GPC clock.
+#[rustfmt::skip]
+pub const LADDER_01: [Rung; 3] = [
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [712_500, 718_750], [712_500, 718_750], 8),
+    rung([2_379_000, 2_354_000, 2_303_000, 2_126_000], [750_000, 750_000], [750_000, 750_000], 4),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [825_000, 825_000], [825_000, 825_000], 2),
+];
+
+/// P100-PCIE-16GB card 02 (PCI 0000:02:00.0), recorded as card 01.
+#[rustfmt::skip]
+pub const LADDER_02: [Rung; 5] = [
+    rung([810_000, 1_544_000, 1_544_000, 1_670_000], [725_000, 731_250], [725_000, 731_250], 8),
+    rung([2_379_000, 2_354_000, 2_303_000, 2_126_000], [762_500, 762_500], [762_500, 762_500], 4),
+    rung([2_607_000, 2_556_000, 2_505_000, 2_328_000], [812_500, 812_500], [812_500, 812_500], 1),
+    rung([2_632_000, 2_607_000, 2_556_000, 2_379_000], [825_000, 825_000], [825_000, 825_000], 1),
+    rung([2_657_000, 2_607_000, 2_556_000, 2_379_000], [825_000, 825_000], [825_000, 825_000], 3),
 ];
 
 /// Card 09 (PCI 0000:09:00.0).
@@ -2287,6 +2324,48 @@ mod tests {
             let back = hub_checked(read);
             assert!(back.is_none() || back == Some(HUB_IDLE));
             assert_eq!(back.is_none(), read == Some(HUB_P0));
+        }
+    }
+}
+
+#[cfg(test)]
+mod bus01_02_ladders {
+    use super::super::gp100_operating_point::{first_point_uv, Point, Rail, FIRST_POINT_KHZ};
+    use super::*;
+
+    /// Both 01:00.0 / 02:00.0 plans: rung 0, stage 1 (1189 MHz), stage 2 (1328 MHz), back down, every jump
+    /// passing the plan's own checks with the margin and the outer limit, from step 9's state
+    /// at stock's first-point voltages.
+    #[test]
+    fn bus01_02_plans_walk_up_and_down() {
+        for bus in [0x01u8, 0x02] {
+            let plan = plan(0, bus, 0, 0, PlanTop::Stock).expect("plan");
+            assert_eq!(plan.rungs[plan.top].clocks[0], 2_379_000);
+            assert_eq!(plan.high.map(|h| plan.rungs[h].clocks[0]), Some(2_657_000));
+            let boot = first_point_uv(0, bus, 0, 0);
+            let mut current = Point {
+                rails: boot.map(|uv| Rail {
+                    target_uv: uv,
+                    floor_uv: uv,
+                }),
+                clocks: FIRST_POINT_KHZ,
+            };
+            let cap = [plan.outer_uv; RAILS];
+            let mut at = None;
+            for to in [0, plan.top, plan.high.unwrap(), plan.top, 0] {
+                let (point, _order) = plan
+                    .check_jump(at, to, &current, cap)
+                    .unwrap_or_else(|r| panic!("bus {bus:x} to {to}: {r:?}"));
+                extern crate std;
+                std::println!(
+                    "bus {bus:02x} rung {to}: {:?} uV, {:?} kHz",
+                    point.rails.map(|r| r.target_uv),
+                    point.clocks
+                );
+                assert!(point.rails.iter().all(|r| r.target_uv <= plan.outer_uv));
+                current = point;
+                at = Some(to);
+            }
         }
     }
 }
