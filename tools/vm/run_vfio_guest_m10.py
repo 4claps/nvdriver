@@ -315,7 +315,11 @@ def main() -> int:
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
         "-machine", "q35,accel=kvm",
-        "-cpu", "host,host-phys-bits=on",
+        # GUEST_PHYS_BITS_LIMIT=40 keeps the guest's 64-bit BARs below 1 TiB, where a Maxwell
+        # sysmem PTE can reach them; the host IOMMU then maps them to the real (46-bit) BARs.
+        "-cpu", "host,host-phys-bits=on" + (
+            f",host-phys-bits-limit={os.environ['GUEST_PHYS_BITS_LIMIT']}"
+            if os.environ.get("GUEST_PHYS_BITS_LIMIT") else ""),
         "-m", str(ram_mb),
         "-smp", "4",
         "-nodefaults",
