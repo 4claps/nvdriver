@@ -195,7 +195,9 @@ pub const fn is_copy_engine_class(class_id: u16) -> bool {
 /// `rmapi::providers::class_db::map_class_for_arch()` so architecture class tables stay in sync.
 pub const fn arch_classes(family: ArchFamily, boot42_impl: u32) -> (u16, u16, u16, u16) {
     match (family, boot42_impl) {
-        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xb06f, 0xb0b5),
+        // GM10x channels are KEPLER_CHANNEL_GPFIFO_B (0xa16f), the class stock 580 lists and
+        // allocates on GM107 (seen on the Tesla M10); GM20x uses MAXWELL_CHANNEL_GPFIFO_A.
+        (ArchFamily::Maxwell1, _) => (0xb0c0, 0xb097, 0xa16f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => (0xb1c0, 0xb197, 0xb06f, 0xb0b5),
         (ArchFamily::Pascal, 0) => (0xc0c0, 0xc097, 0xc06f, 0xc0b5),
         (ArchFamily::Pascal, _) => (0xc1c0, 0xc197, 0xc06f, 0xc1b5),

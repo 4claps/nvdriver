@@ -277,18 +277,75 @@ pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     fecs_bind_with_aperture(io, inst_block_phys, Aperture::Video)
 }
 
-/// `_nv031605rm`: clears the whole mailbox (`0x409840 = 0xffffffff`), submits FECS method
-/// `0x03` with `inst_block_word(inst_block_phys, aperture)`, then polls `0x409800` with bit
-/// tests (nouveau `gf100_gr_fecs_bind_pointer`): ok on `& 0x10`, error on `& 0x20`. Bit
-/// tests (not equality) are required because the mailbox can hold a stale value (e.g. the
-/// boot size-query answer `0x1a800` seen on a GM107) whose high bits would defeat an
-/// `== 0x10` check. A PRI-error or all-ones readback bails at once.
+/// `_nv031605rm`: clears `0x409840 = 0x30`, submits FECS method `0x03` with
+/// `inst_block_word(inst_block_phys, aperture)`, polls `0x409800` for `0x10` (ok) or `0x21` (fail).
 pub fn fecs_bind_with_aperture<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
     aperture: Aperture,
 ) -> NvStatus {
     let inst_word = inst_block_word(inst_block_phys, aperture);
+    io.write32(FECS_MAILBOX0_CLEAR, 0x30);
+    io.write32(FECS_METHOD_DATA, inst_word);
+    io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
+    for _ in 0..MAX_POLLS {
+        let mb0 = io.read32(FECS_MAILBOX0);
+        if is_pri_error(mb0) {
+            return TIMEOUT;
+        }
+        if mb0 == 0x10 {
+            return NvStatus::OK;
+        }
+        if mb0 == 0x21 {
+            return GENERIC;
+        }
+        io.delay_us(1);
+    }
+    TIMEOUT
+}
+
+/// `_nv013582rm` for a video-memory instance block.
+pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStatus {
+    fecs_save_with_aperture(io, inst_block_phys, Aperture::Video, method)
+}
+
+/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`):
+/// clears `0x409840 = 0x03`, submits FECS method with `inst_block_word(inst_block_phys, aperture)`,
+/// polls `0x409800` for `0x01` (ok) or `0x02` (fail).
+pub fn fecs_save_with_aperture<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    aperture: Aperture,
+    method: u32,
+) -> NvStatus {
+    let inst_word = inst_block_word(inst_block_phys, aperture);
+    io.write32(FECS_MAILBOX0_CLEAR, 0x03);
+    io.write32(FECS_METHOD_DATA, inst_word);
+    io.write32(FECS_METHOD_PUSH, method);
+    for _ in 0..MAX_POLLS {
+        let mb0 = io.read32(FECS_MAILBOX0);
+        if is_pri_error(mb0) {
+            return TIMEOUT;
+        }
+        if mb0 == 0x01 {
+            return NvStatus::OK;
+        }
+        if mb0 == 0x02 {
+            return GENERIC;
+        }
+        io.delay_us(1);
+    }
+    TIMEOUT
+}
+
+/// GM107 forms of the FECS bind/save handshake, kept apart from [`fecs_bind_with_aperture`]
+/// / [`fecs_save_with_aperture`] on purpose (AGENTS.md section 4): on the GM107 the whole
+/// mailbox is cleared (`0x409840 = 0xffffffff`) and `0x409800` is bit-tested (nouveau
+/// `gf100_gr_fecs_bind_pointer` / `gf100_gr_fecs_wfi_golden_save`), the sequence the Tesla
+/// M10 golden context was verified with on silicon; the GV100/GP100 path compares exact
+/// mailbox values. A PRI error reading `0x409800` is a dead GPU on both.
+pub fn gm107_fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    let inst_word = inst_block_word_vidmem(inst_block_phys);
     io.write32(FECS_MAILBOX0_CLEAR, 0xffff_ffff);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
@@ -308,23 +365,10 @@ pub fn fecs_bind_with_aperture<I: Io>(
     TIMEOUT
 }
 
-/// `_nv013582rm` for a video-memory instance block.
-pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStatus {
-    fecs_save_with_aperture(io, inst_block_phys, Aperture::Video, method)
-}
-
-/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`): clears the whole
-/// mailbox (`0x409840 = 0xffffffff`), submits FECS method with
-/// `inst_block_word(inst_block_phys, aperture)`, then polls `0x409800` with bit tests
-/// (nouveau `gf100_gr_fecs_wfi_golden_save`): ok on `& 0x1`, error on `& 0x2`. A PRI-error
-/// or all-ones readback bails at once.
-pub fn fecs_save_with_aperture<I: Io>(
-    io: &mut I,
-    inst_block_phys: u64,
-    aperture: Aperture,
-    method: u32,
-) -> NvStatus {
-    let inst_word = inst_block_word(inst_block_phys, aperture);
+/// GM107 save (method `0x01`) or WFI golden save (`0x09`); see [`gm107_fecs_bind`]. Ok on
+/// `0x409800 & 0x1`, error on `& 0x2`.
+pub fn gm107_fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStatus {
+    let inst_word = inst_block_word_vidmem(inst_block_phys);
     io.write32(FECS_MAILBOX0_CLEAR, 0xffff_ffff);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, method);
@@ -342,6 +386,23 @@ pub fn fecs_save_with_aperture<I: Io>(
         io.delay_us(1);
     }
     TIMEOUT
+}
+
+/// GM107 WFI golden save (method `0x09`) with [`gm107_fecs_save`].
+pub fn gm107_fecs_golden_save<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    gm107_fecs_save(io, inst_block_phys, FECS_METHOD_GOLDEN_SAVE)
+}
+
+/// [`fecs_unload_ctx`] with the GM107 handshake.
+pub fn gm107_fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    let st = gm107_fecs_bind(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let st = gm107_fecs_save(io, inst_block_phys, FECS_METHOD_SAVE);
+    let cur = io.read32(GR_CUR_CTX);
+    io.write32(GR_CUR_CTX, cur & 0x7fff_ffff);
+    st
 }
 
 /// `_nv013582rm` mode 2: FECS WFI golden save (method `0x09`).
@@ -774,7 +835,7 @@ pub fn create_golden_gm107<I: Io>(
     if st != NvStatus::OK {
         return st;
     }
-    let st = fecs_bind(io, inst_block_phys);
+    let st = gm107_fecs_bind(io, inst_block_phys);
     if st != NvStatus::OK {
         return st;
     }
@@ -782,14 +843,14 @@ pub fn create_golden_gm107<I: Io>(
     if st != NvStatus::OK {
         return st;
     }
-    let st = fecs_golden_save(io, inst_block_phys);
+    let st = gm107_fecs_golden_save(io, inst_block_phys);
     if st != NvStatus::OK {
         return st;
     }
     // `_nv033702rm`: unload the golden scratch context and clear bit 31 of GR_CUR_CTX.
     // Without this FECS keeps the scratch context current and the host's first real
     // context switch never happens (hwtest 5 hang on the die).
-    let st = fecs_unload_ctx(io, inst_block_phys);
+    let st = gm107_fecs_unload_ctx(io, inst_block_phys);
     if st != NvStatus::OK {
         return st;
     }
@@ -1181,8 +1242,8 @@ mod tests {
         assert!(gr.writes.contains(&(0x50_30c0, 0x2730)));
         assert!(gr.writes.contains(&(0x50_30f4, 0x1_e000)));
 
-        // Verify FECS bind clears the whole mailbox (0x409840 = 0xffffffff) and uses 0x807fdb90.
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
+        // Verify FECS bind uses 0x409840 = 0x30 and 0x807fdb90.
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x30)));
         assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
         assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
         // Verify sw_ctx_load write.
@@ -1221,7 +1282,7 @@ mod tests {
         // Verify 0x404154 restored to 0x1800.
         assert!(gr.writes.contains(&(FE_CTXSW_HALT_REG, 0x1800)));
         // Verify FECS golden save (0x09) and unload (_nv033702rm: 0x01 + GR_CUR_CTX bit 31 cleared).
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x03)));
         assert!(gr
             .writes
             .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));

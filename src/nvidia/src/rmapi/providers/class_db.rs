@@ -107,9 +107,6 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
     };
     let (compute, three_d, gpfifo, copy) = arch_classes(family, arch[1]);
     match class {
-        // GM10x channels are KEPLER_CHANNEL_GPFIFO_B (0xa16f), as stock GM107 allocates
-        // (verified on the Tesla M10); GM20x uses MAXWELL_CHANNEL_GPFIFO_A (0xb06f).
-        0xc36f if arch[0] == 0x110 => Some(0xa16f),
         0xc36f => Some(gpfifo as u32),
         0xc3c0 => Some(compute as u32),
         0xc397 => Some(three_d as u32),

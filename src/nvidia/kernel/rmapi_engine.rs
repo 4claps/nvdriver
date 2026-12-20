@@ -6299,7 +6299,7 @@ impl LiveEngine {
             log.on = true;
             log.n = 0;
         }
-        let st = gr_golden::fecs_bind(self, inst);
+        let st = gr_golden::gm107_fecs_bind(self, inst);
         note(NOTE_GM107_BIND, st.0);
         note(NOTE_GM107_BIND_MB0, self.rd32(0x409800));
         note(NOTE_GM107_BIND_RES, self.rd32(0x409804));
@@ -6399,7 +6399,7 @@ impl LiveEngine {
             note(NOTE_CB_COMMIT_BASE + slot as u32, self.rd32(*reg));
         }
         }
-        let st = gr_golden::fecs_golden_save(self, inst);
+        let st = gr_golden::gm107_fecs_golden_save(self, inst);
         note(NOTE_GM107_SAVE, st.0);
         note(NOTE_GM107_SAVE_MB0, self.rd32(0x409800));
         note(NOTE_GM107_SAVE_RES, self.rd32(0x409804));
@@ -6445,7 +6445,7 @@ impl LiveEngine {
         // hwtest 5: without this FECS keeps the scratch context current and the host's
         // first real context switch never happens (hang). Expect status 0 and `0x409b00`
         // with bit 31 clear.
-        let st = gr_golden::fecs_unload_ctx(self, inst);
+        let st = gr_golden::gm107_fecs_unload_ctx(self, inst);
         note(NOTE_GM107_UNLOAD, st.0);
         note(NOTE_GM107_UNLOAD_MB0, self.rd32(0x409800));
         note(NOTE_GM107_UNLOAD_CURCTX, self.rd32(0x409b00));
