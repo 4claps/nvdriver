@@ -70,23 +70,19 @@ pub struct LoadPlan<'a> {
 
 impl LoadPlan<'_> {
     pub fn source_end(&self) -> usize {
-        [
-            self.pmu_table,
-            self.pre_os.descriptor,
-            self.pre_os.boot,
-            self.pre_os.code,
-            self.pre_os.data,
-            self.devinit.descriptor,
-            self.devinit.boot,
-            self.devinit.code,
-            self.devinit.data,
-            self.tables_upload,
-            self.scripts_upload,
-        ]
-        .into_iter()
-        .map(|region| region.physical + region.bytes.len())
-        .max()
-        .unwrap_or(0)
+        // One region at a time: an array of the eleven regions by value is 0x160 bytes, and
+        // building its iterator compiled to a `memcpy` call, which the kernel object check
+        // forbids.
+        let end = |region: &Region<'_>| region.physical + region.bytes.len();
+        let mut max = end(&self.pmu_table);
+        for app in [&self.pre_os, &self.devinit] {
+            max = max.max(end(&app.descriptor));
+            max = max.max(end(&app.boot));
+            max = max.max(end(&app.code));
+            max = max.max(end(&app.data));
+        }
+        max = max.max(end(&self.tables_upload));
+        max.max(end(&self.scripts_upload))
     }
 }
 
