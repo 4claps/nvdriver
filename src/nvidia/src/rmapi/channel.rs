@@ -3167,10 +3167,6 @@ impl<A: RmAlloc> Table<A> {
                 if result != status::OK {
                     return result;
                 }
-                // hwtest 11: the chid -> TSG map, the GR context pointer (`inst + 0x210/
-                // 0x214`) and the CCSR runlist field, noted from the builder that actually
-                // runs (this one, not `uvm_submit_ce_runlist`).
-                engine.channel_scheduled(gpu, runlist, group.id, channel.id, channel.instance);
             }
             return status::OK;
         }

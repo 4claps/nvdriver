@@ -8547,12 +8547,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
-            // Pre-Volta channels with RM-owned USERD are mapped by libcuda through the
-            // channel handle. [O] Stock 580 on a GM107 answers 2 (FBMEM).
-            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
-                Some(_) => memory::ADDR_SPACE_FBMEM,
-                None => return status::NOT_SUPPORTED,
-            },
             _ => return status::NOT_SUPPORTED,
         };
         put(params, 8, kind);
