@@ -314,7 +314,8 @@ def main() -> int:
     ram_mb = int(os.environ.get("GUEST_RAM_MB", max(4096, 2048 * len(bdfs))))
     qemu_cmd = [
         "sudo", "-n", "qemu-system-x86_64",
-        "-machine", "q35,accel=kvm",
+        # GUEST_VIOMMU=1: an emulated VT-d in front of the VFIO devices (guest DMA domains, IOVAs).
+        "-machine", "q35,accel=kvm" + (",kernel-irqchip=split" if os.environ.get("GUEST_VIOMMU") == "1" else ""),
         # GUEST_PHYS_BITS_LIMIT=40 keeps the guest's 64-bit BARs below 1 TiB, where a Maxwell
         # sysmem PTE can reach them; the host IOMMU then maps them to the real (46-bit) BARs.
         "-cpu", "host,host-phys-bits=on" + (
@@ -330,6 +331,8 @@ def main() -> int:
         "-nic", "none",
         "-global", f"q35-pcihost.pci-hole64-size={hole64_gb}G",
     ]
+    if os.environ.get("GUEST_VIOMMU") == "1":
+        qemu_cmd += ["-device", "intel-iommu,intremap=on,caching-mode=on"]
     if len(bdfs) >= 2:
         # Place all multi-GPU VFIO devices behind a common virtual PCIe switch so
         # direct PCIe BAR1 P2P is supported across every GPU pair in stock & Rust drivers.
@@ -355,7 +358,8 @@ def main() -> int:
         "-virtfs", "local,path=/usr,mount_tag=hostusr,security_model=none,readonly=on",
         "-kernel", str(VMLINUZ),
         "-initrd", str(initramfs_path),
-        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc log_buf_len=32M iomem=relaxed",
+        "-append", "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc log_buf_len=32M iomem=relaxed"
+        + (" intel_iommu=on" if os.environ.get("GUEST_VIOMMU") == "1" else ""),
     ]
     model_disk = os.environ.get("GUEST_MODEL_DISK")
     if model_disk:
