@@ -3013,7 +3013,7 @@ impl LiveEngine {
 
     /// Whether mapping `globals` below `pde3` needs any new directory or table: a read-only
     /// walk of the existing entries (the same reads `uvm_map_global_ctx_in_pde3` does).
-    fn global_ctx_needs_tables(&self, pde3: u64, globals: &[(u64, u64, u64); 3]) -> bool {
+    fn global_ctx_needs_tables(&self, pde3: u64, globals: &[(u64, u64, u64); 5]) -> bool {
         use nv_rs_core::uvm::mmu_v2;
         let entry = |engine: &Self, addr: u64| {
             u64::from(engine.pramin_read32(addr))
@@ -5695,7 +5695,9 @@ impl LiveEngine {
                         }
                     }
                 }
-                5 => self.flush_tlb(self.golden_pdb),
+                5 => {
+                    let _ = self.flush_tlb(self.golden_pdb);
+                }
                 _ => {}
             }
         }
@@ -5742,7 +5744,7 @@ impl LiveEngine {
         self.flush_bus();
         // PMU VA space: MMU v1 tree (Maxwell PDB words, aperture 0) mapping the
         // image at 0x8000000 and the args buffer at 0x801e000.
-        let Some((pde, _)) = self.uvm_create_vas() else {
+        let Ok(Some((pde, _))) = self.uvm_create_vas() else {
             self.note_bringup(0x4747_0d10, 0xdead_0003);
             return false;
         };
@@ -6102,11 +6104,9 @@ impl LiveEngine {
         // the golden-context VA to ctx_vram, PDB at inst+0x200, GR-ctx (WFI) pointer
         // at inst+0x210/0x214 — the RAMINSTANCE layout nouveau uses for the golden
         // context. Bind/save that instance block.
-        let vas = self.uvm_create_vas();
-        if vas.is_none() {
+        let Ok(Some((pde, _))) = self.uvm_create_vas() else {
             return false;
-        }
-        let (pde, _) = vas.unwrap();
+        };
         if self
             .uvm_map_range(pde, pde, GOLDEN_CTX_VA, self.gr_ctx_vram, ctx_size, true)
             .is_none()
