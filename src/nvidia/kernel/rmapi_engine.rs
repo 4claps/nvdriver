@@ -4562,8 +4562,22 @@ impl LiveEngine {
                     sys_membar: true,
                     ack_type: 1,
                 });
-                for op in ops {
-                    self.exec_legacy_mmio_checked(op)?;
+                // The two writes, then wait for `0x100c80` bit 15 to be SET: on GM107 that bit
+                // reports the invalidate done (stock reads 0x208000 here; nouveau
+                // `gf100_vmm_invalidate` waits for `& 0x8000`). The generic op waits for it
+                // clear, which never comes; the GM107 bring-up ran with that timeout ignored,
+                // so a missing ack stays non-fatal here too (only a dead GPU fails).
+                for op in &ops[..2] {
+                    self.exec_legacy_mmio_checked(*op)?;
+                }
+                for _ in 0..10_000 {
+                    let v = self.pci_read32_checked(u64::from(mmu_v1::NV_PFB_PRI_MMU_CTRL))?;
+                    if v == u32::MAX {
+                        return Err(status::INVALID_STATE);
+                    }
+                    if v & mmu_v1::NV_PFB_PRI_MMU_CTRL_ATOMIC_CAPABILITY_BUSY_BIT != 0 {
+                        break;
+                    }
                 }
                 self.flush_bus_checked()?;
                 return Ok(());
