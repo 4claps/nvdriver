@@ -1809,7 +1809,7 @@ impl LiveEngine {
                     other.root = 0;
                 }
             }
-            self.flush_tlb(hole.root);
+            let _ = self.flush_tlb(hole.root);
             freed = true;
         }
         freed
