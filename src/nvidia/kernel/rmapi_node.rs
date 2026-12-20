@@ -405,12 +405,30 @@ pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
     }
 }
 
-/// GM10x peer window: `owner`'s PCI BAR1 base and size, only with the `force_p2p` GM10x opt-in bit.
-/// With no RM loaded (stock unbinds before nvidia_rs takes the die) BAR1 sits in physical mode
-/// (`0x1704` bit 31 clear) and maps VRAM 1:1 from offset 0 (checked 2026-12-06 on all four dies:
-/// 6400/6400 words equal through BAR1 and PRAMIN). A peer reaches VRAM `[0, bar1_size)` there.
+/// GM10x peer window, only with the `force_p2p` GM10x opt-in bit: the address at which `local`
+/// reaches `owner`'s PCI BAR1, and the BAR's size. With no RM loaded (stock unbinds before nvidia_rs
+/// takes the die) BAR1 sits in physical mode (`0x1704` bit 31 clear) and maps VRAM 1:1 from offset 0
+/// (checked 2026-12-06 on all four dies: 6400/6400 words equal through BAR1 and PRAMIN). A peer
+/// reaches VRAM `[0, bar1_size)` there.
+///
+/// The address comes from `dma_map_resource` on `local` (`nv_rs_pci_peer_bar_dma`): a Maxwell
+/// system-memory PTE carries 40 address bits, and with Above 4G Decoding on the X79 board puts the
+/// M10 BARs near the top of the 46-bit space. Behind a translating IOMMU the peer BAR gets an IOVA
+/// below 1 TiB; in an identity domain the bus address is used as before, and refused when it does not
+/// fit (the shim logs why).
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn gm10x_peer_bar1(owner: u32) -> Option<(u64, u64)> {
+pub(crate) unsafe fn gm10x_peer_bar1(local: u32, owner: u32) -> Option<(u64, u64)> {
+    unsafe extern "C" {
+        fn nv_rs_pci_peer_bar_dma(
+            local: *mut core::ffi::c_void,
+            owner: *mut core::ffi::c_void,
+            bar: u32,
+            limit_bits: u32,
+            dma_out: *mut u64,
+        ) -> i32;
+    }
+    /// Address bits of a Maxwell system-memory PTE (`mmu_v1::encode_pte`: 28 bits of 4 KiB page).
+    const GM10X_SYSMEM_ADDRESS_BITS: u32 = 40;
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -420,7 +438,22 @@ pub(crate) unsafe fn gm10x_peer_bar1(owner: u32) -> Option<(u64, u64)> {
         if gpus.force_p2p & nv_rs_core::rmapi::client::FORCE_P2P_GM10X_BIT == 0 {
             return None;
         }
-        Some((gpus.bar1_phys(owner)?, gpus.bar1_size(owner)?))
+        let size = gpus.bar1_size(owner)?;
+        let engines = &*ptr::addr_of!(LIVE_ENGINES);
+        let (local_engine, owner_engine) = (engines.by_gpu(local)?, engines.by_gpu(owner)?);
+        // Only a GM10x BAR1 in physical mode maps VRAM 1:1 (see above): never another GPU's.
+        if !local_engine.arch_mode.is_maxwell() || !owner_engine.arch_mode.is_maxwell() {
+            return None;
+        }
+        let (local_pci, owner_pci) = (local_engine.pci, owner_engine.pci);
+        if local_pci.is_null() || owner_pci.is_null() {
+            return None;
+        }
+        let mut dma = 0u64;
+        if nv_rs_pci_peer_bar_dma(local_pci, owner_pci, 1, GM10X_SYSMEM_ADDRESS_BITS, &mut dma) != 0 {
+            return None;
+        }
+        Some((dma, size))
     }
 }
 

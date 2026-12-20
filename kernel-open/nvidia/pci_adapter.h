@@ -36,6 +36,12 @@ void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *pci);
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
+/* P2P without a usable BAR address: the address at which `local` reaches BAR `bar` of `owner`, from
+ * dma_map_resource on `local` (behind a translating IOMMU an IOVA below `local`'s DMA mask; in an
+ * identity domain the bus address itself). -ERANGE when it does not fit in `limit_bits` (logged once
+ * per device). Cached per (local, owner, bar); undone when either device is removed. */
+int nv_rs_pci_peer_bar_dma(struct nv_rs_pci *local, struct nv_rs_pci *owner, unsigned int bar,
+                           unsigned int limit_bits, u64 *dma_out);
 void nv_rs_pci_dma_release(struct nv_rs_pci *pci);
 /* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);

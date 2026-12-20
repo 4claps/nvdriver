@@ -1706,7 +1706,7 @@ impl Backend for KernelUvmBackend {
             // the opt-in owner-BAR1 window (`force_p2p` bit 0x1000) maps a peer.
             #[cfg(not(nv_rs_edu_guest))]
             if is_peer_vram && tree.maxwell {
-                let Some((bar1, bar1_size)) = (unsafe { rmapi_node::gm10x_peer_bar1(mem_gpu_id) })
+                let Some((bar1, bar1_size)) = (unsafe { rmapi_node::gm10x_peer_bar1(tree.gpu_id, mem_gpu_id) })
                 else {
                     return Ok(status::NOT_SUPPORTED);
                 };

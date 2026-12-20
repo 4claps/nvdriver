@@ -142,7 +142,9 @@ impl GpuProperties {
     /// Returns the streaming DMA address limit in bits (`40` for `GV11B`, `47` otherwise).
     pub const fn dma_bits_for_arch(arch: u32) -> u8 {
         match arch {
-            0x150 => 40,
+            // Maxwell: a system-memory PTE carries 40 address bits (`mmu_v1::encode_pte`); behind a
+            // translating IOMMU a wider mask lets IOVAs above 1 TiB reach the GPU, cut short.
+            0x110 | 0x120 | 0x150 => 40,
             _ => 47,
         }
     }
