@@ -6073,7 +6073,6 @@ impl LiveEngine {
         let decoded_opt = gm107_netlist_ref();
         if decoded_opt.is_none() {
             note(NOTE_GM107_PREP, 1);
-            self.note_bringup(0x4747_0f00 + 0, 9);
             return false;
         }
         let decoded = decoded_opt.unwrap();
@@ -6083,7 +6082,6 @@ impl LiveEngine {
         ).ok();
         if parsed_opt.is_none() {
             note(NOTE_GM107_PREP, 2);
-            self.note_bringup(0x4747_0f00 + 1, 18);
             return false;
         }
         let nl = parsed_opt.unwrap();
@@ -6121,14 +6119,12 @@ impl LiveEngine {
         // at inst+0x210/0x214 — the RAMINSTANCE layout nouveau uses for the golden
         // context. Bind/save that instance block.
         let Ok(Some((pde, _))) = self.uvm_create_vas() else {
-            self.note_bringup(0x4747_0f00 + 2, 55);
             return false;
         };
         if self
             .uvm_map_range(pde, pde, GOLDEN_CTX_VA, self.gr_ctx_vram, ctx_size, true)
             .is_none()
         {
-            self.note_bringup(0x4747_0f00 + 3, 61);
             return false;
         }
         // hwtest 20: allocate + zero the 3 global GR circular buffers and map them
@@ -6142,7 +6138,6 @@ impl LiveEngine {
         let pagepool_phys = self.alloc_vram(GOLDEN_PAGEPOOL_SIZE, 0x1000).unwrap_or(0);
         let attrib_phys = self.alloc_vram(attrib_bytes, 0x1000).unwrap_or(0);
         if bundle_phys == 0 || pagepool_phys == 0 || attrib_phys == 0 {
-            self.note_bringup(0x4747_0f00 + 4, 74);
             return false;
         }
         self.pramin_zero(bundle_phys, bundle_bytes);
@@ -6155,7 +6150,6 @@ impl LiveEngine {
             .uvm_map_range(pde, pde, GOLDEN_BUNDLE_CB_VA, bundle_phys, bundle_bytes, true)
             .is_none()
         {
-            self.note_bringup(0x4747_0f00 + 5, 86);
             return false;
         }
         if self
@@ -6169,14 +6163,12 @@ impl LiveEngine {
             )
             .is_none()
         {
-            self.note_bringup(0x4747_0f00 + 6, 99);
             return false;
         }
         if self
             .uvm_map_range(pde, pde, GOLDEN_ATTRIB_CB_VA, attrib_phys, attrib_bytes, true)
             .is_none()
         {
-            self.note_bringup(0x4747_0f00 + 7, 105);
             return false;
         }
         // hwtest 25: per stock's per-channel ctx header, the CUDA channel's ctx carries
@@ -6189,7 +6181,6 @@ impl LiveEngine {
         let patch_phys = self.alloc_vram(GOLDEN_PATCH_BUF_SIZE, 0x1000).unwrap_or(0);
         let priv_map_phys = self.alloc_vram(GOLDEN_PRIV_MAP_SIZE, 0x1000).unwrap_or(0);
         if patch_phys == 0 || priv_map_phys == 0 {
-            self.note_bringup(0x4747_0f00 + 8, 117);
             return false;
         }
         self.pramin_zero(priv_map_phys, GOLDEN_PRIV_MAP_SIZE);
@@ -6250,7 +6241,6 @@ impl LiveEngine {
         self.priv_map_phys = priv_map_phys;
         let inst_opt = self.alloc_vram(0x1000, 0x1000);
         if inst_opt.is_none() {
-            self.note_bringup(0x4747_0f00 + 9, 177);
             return false;
         }
         let inst = inst_opt.unwrap();
@@ -6304,7 +6294,6 @@ impl LiveEngine {
         note(NOTE_GM107_IDLE, st.0);
         note(NOTE_GM107_CPUCTL_IDLE, self.rd32(0x409100));
         if st != NvStatus::OK {
-            self.note_bringup(0x4747_0f00 + 10, 230);
             return false;
         }
         let st = gr_golden::ctxsw_reset(self);
@@ -6316,7 +6305,6 @@ impl LiveEngine {
         note(NOTE_GM107_CURCTX_PRE, self.rd32(0x409b00));
         note(NOTE_GM107_CURCTX_HI_PRE, self.rd32(0x409b04));
         if st != NvStatus::OK {
-            self.note_bringup(0x4747_0f00 + 11, 241);
             return false;
         }
         // hwtest 22: start the golden-path BAR0 write log (dumped after the save).
@@ -6352,7 +6340,6 @@ impl LiveEngine {
                     note(NOTE_GM107_FAULT_UNIT_BASE + unit * 4 + 3, self.rd32((fb + 0xc) as u64));
                 }
             }
-            self.note_bringup(0x4747_0f00 + 12, 276);
             return false;
         }
         if Self::GM107_STOCK_REPLAY {
@@ -6368,14 +6355,12 @@ impl LiveEngine {
                 {
                     note(0x4747_0e70 + i as u32, self.rd32(*r));
                 }
-                self.note_bringup(0x4747_0f00 + 13, 291);
                 return false;
             }
         } else {
         let st = gr_golden::replay_init_lists_gm107(self, &regions, r6);
         note(NOTE_GM107_REPLAY, st.0);
         if st != NvStatus::OK {
-            self.note_bringup(0x4747_0f00 + 14, 297);
             return false;
         }
         // hwtest 21: stock programs the GR CB registers directly over BAR0 between
@@ -6433,7 +6418,6 @@ impl LiveEngine {
         note(NOTE_GM107_SAVE_MB0, self.rd32(0x409800));
         note(NOTE_GM107_SAVE_RES, self.rd32(0x409804));
         if st != NvStatus::OK {
-            self.note_bringup(0x4747_0f00 + 15, 354);
             return false;
         }
         // 29ai: stock GR debug/config words (mmio-mmio2.txt l.303315/303316). Stock writes
@@ -6480,14 +6464,12 @@ impl LiveEngine {
         note(NOTE_GM107_UNLOAD_MB0, self.rd32(0x409800));
         note(NOTE_GM107_UNLOAD_CURCTX, self.rd32(0x409b00));
         if st != NvStatus::OK {
-            self.note_bringup(0x4747_0f00 + 16, 400);
             return false;
         }
         // Step 7 as GV100 does: GR must be idle again before the host schedules real work.
         let st = gr_golden::wait_gr_idle(self);
         note(NOTE_GM107_IDLE_POST, st.0);
         if st != NvStatus::OK {
-            self.note_bringup(0x4747_0f00 + 17, 406);
             return false;
         }
         // The GM107 GR-init tail (nouveau gm107_gr_init, its last writes after the
