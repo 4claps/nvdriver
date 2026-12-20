@@ -117,6 +117,9 @@ pub fn initialize_ramfc(
         p.device_mask
     };
     put(memory, 0x94, 0x30000000 | (mask & 0xfff));
+    // hwtest 16 (stock GM107 mmiotrace): the stock driver writes RAMFC +0x9c =
+    // 0x100 on every channel; the old code left it 0.
+    put(memory, 0x9c, 0x100);
     put(memory, 0x30, acquire_word(p));
     let timeslice_status = service(services.register_timeslice())?;
     //028021 logs/ignores an executed registration error, then still writes f8.

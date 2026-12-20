@@ -56,6 +56,10 @@ pub const FLAG_NVLINK_ATS_TEST: u32 = 0x4000;
 
 /// Last address of the 49-bit space of the version 2 format.
 pub const VA_LIMIT_MAX: u64 = (1 << 49) - 1;
+/// Last address of the 40-bit space of Maxwell MMU v1 (GM10x). The stock 580
+/// GM107 mmiotrace shows CUDA channels with `+0x208 = 0xff_ffffffff`
+/// (hwtest 16 follow-up: the instance-block limit word comes from here).
+pub const VA_LIMIT_MAX_40: u64 = (1 << 40) - 1;
 /// `gvaspaceGetReservedVaspaceBase`: where a space starts when the caller names no base.
 pub const VA_START_MIN: u64 = 0x10_0000;
 pub const SMALL_PAGE: u64 = 0x1000;
@@ -96,6 +100,10 @@ pub struct VaSpace {
     pub externally_owned: bool,
     /// Channels of the space run with replayable faults enabled.
     pub fault_capable: bool,
+    /// Maxwell GM10x (MMU v1): the space is 40-bit and the instance-block PDB
+    /// words carry no VER2/64K or fault-replay bits (stock 580 GM107 mmiotrace:
+    /// `+0x200 = 0x00210000`, `+0x208 = 0xff_ffffffff`).
+    pub maxwell: bool,
 }
 
 impl VaSpace {
@@ -106,7 +114,24 @@ impl VaSpace {
         big_page: BIG_PAGE_64K,
         externally_owned: false,
         fault_capable: false,
+        maxwell: false,
     };
+    /// [`DEVICE_DEFAULT`] of a device on a chip whose MMU is version 1 with a
+    /// 40-bit address space (GM10x).
+    pub const fn device_default(maxwell: bool) -> Self {
+        Self {
+            start: VA_START_MIN,
+            limit: if maxwell {
+                VA_LIMIT_MAX_40
+            } else {
+                VA_LIMIT_MAX
+            },
+            big_page: BIG_PAGE_64K,
+            externally_owned: false,
+            fault_capable: false,
+            maxwell,
+        }
+    }
     pub const fn size(&self) -> u64 {
         self.limit.saturating_sub(self.start).saturating_add(1)
     }
@@ -129,12 +154,15 @@ fn flags_refused(flags: u32) -> bool {
 }
 
 /// The VaSpaceApi constructor for a caller without kernel privilege. `device_mode` is the
-/// VA mode of the device above the object and `device_default` its default space. On
-/// success `vaBase` and `vaSize` of the block are rewritten; nothing else is.
+/// VA mode of the device above the object and `device_default` its default space. `maxwell`
+/// marks a GM10x device (MMU v1): a zero limit becomes the 40-bit maximum and a
+/// larger requested limit is refused. On success `vaBase` and `vaSize` of the block are
+/// rewritten; nothing else is.
 pub fn construct(
     params: &mut [u8],
     device_mode: u32,
     device_default: Option<&VaSpace>,
+    maxwell: bool,
 ) -> Result<Constructed, NvStatus> {
     if params.len() < PARAMS_BYTES {
         return Err(status::INVALID_ARGUMENT);
@@ -171,10 +199,15 @@ pub fn construct(
             if flags & FLAG_MIRRORED != 0 {
                 return Err(status::ILLEGAL_ACTION);
             }
-            // A limit of 0 asks for the whole space.
+            // A limit of 0 asks for the whole space (40-bit on a GM10x MMU v1).
+            let whole = if maxwell {
+                VA_LIMIT_MAX_40
+            } else {
+                VA_LIMIT_MAX
+            };
             if limit == 0 {
-                limit = VA_LIMIT_MAX;
-            } else if limit > VA_LIMIT_MAX {
+                limit = whole;
+            } else if limit > whole {
                 return Err(status::INVALID_ARGUMENT);
             }
             let start = if base == 0 && flags & FLAG_ALLOW_ZERO_ADDRESS == 0 {
@@ -191,6 +224,7 @@ pub fn construct(
                 big_page: if big == 0 { BIG_PAGE_64K } else { big },
                 externally_owned: flags & FLAG_EXTERNALLY_OWNED != 0,
                 fault_capable: flags & FLAG_PAGE_FAULTING != 0,
+                maxwell,
             };
             (space, Constructed::New(space))
         }
@@ -384,14 +418,14 @@ mod tests {
     fn workload_address_spaces() {
         // The channel space: externally owned with page faulting, base 0x1000.
         let mut params = block(0, 0x48, 0, 0x1000);
-        let Ok(Constructed::New(space)) = construct(&mut params, 2, None) else {
+        let Ok(Constructed::New(space)) = construct(&mut params, 2, None, false) else {
             panic!("refused");
         };
         assert!(space.externally_owned && space.fault_capable);
         assert_eq!(quad(&params, 8), 0x1_ffff_ffff_f000);
         // The RM-managed space at 0x5000000.
         let mut params = block(0, 0, 0, 0x500_0000);
-        assert!(construct(&mut params, 2, None).is_ok());
+        assert!(construct(&mut params, 2, None, false).is_ok());
         assert_eq!(quad(&params, 8), 0x1_ffff_fb00_0000);
         let mut caps = [0xa5u8; VA_CAPS_BYTES];
         assert_eq!(va_caps(&space, &mut caps), status::OK);

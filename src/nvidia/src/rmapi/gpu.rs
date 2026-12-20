@@ -66,7 +66,7 @@ use crate::rmapi::ctrl_ext7;
 use crate::rmapi::ctrl_ext8;
 use crate::rmapi::ctrl_ext9;
 use crate::rmapi::event;
-use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
+use crate::rmapi::memory::{self, Backing, Extent, OsMemory, VideoRegion};
 use crate::rmapi::providers::bif::{self, Atomics};
 use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
 use crate::rmapi::providers::kernel_bus::{self, Chipset};
@@ -3183,6 +3183,11 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// A Maxwell GM10x GPU: MMU v1 with a 40-bit address space (hwtest 16
+    /// follow-up: the CUDA VA space and instance-block PDB words follow this).
+    pub fn is_gm10x(&self) -> bool {
+        self.arch()[0] == 0x110
+    }
     /// Any Pascal GPU (`0x130`: GP100..GP108).
     pub fn is_pascal(&self) -> bool {
         self.arch()[0] == 0x130
@@ -4176,6 +4181,84 @@ pub fn patch_fb_info_v2_gsp_reply(
             0x09 => put(params, 8 + i * 8, total_kib),
             0x12 => put(params, 8 + i * 8, largest_free_kib),
             0x16 => put(params, 8 + i * 8, free_kib),
+            _ => {}
+        }
+    }
+}
+
+/// The client heap of a GM10x die as `NV2080_CTRL_CMD_FB_GET_INFO_V2` reports it, in KiB.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Gm10xHeapKib {
+    /// `HEAP_SIZE` / `MAPPABLE_HEAP_SIZE`: the client region.
+    pub size: u32,
+    /// `HEAP_FREE`.
+    pub free: u32,
+    /// `LARGEST_FREE_REGION_SIZE_KB`.
+    pub largest_free: u32,
+}
+
+/// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` on a GM10x die (Tesla M10 GM107: 8 GiB GDDR5,
+/// 128-bit, 2 FBPs, 2 MiB L2). Every index 0x00..=0x40 answers like stock 580.196 does: the
+/// constants are the values it returned on all four M10 dies (`scripts/fbinfo_probe.py`,
+/// 2026-12-05, identical per die); the V100 table (HBM2, 4096-bit, 6 MiB L2, 8 FBPs) answered
+/// before, and indices it lacked failed the whole call. Sizes come from this die: RAM from
+/// `ram_kib`, BAR1 from the BAR, the heap from the client region.
+pub fn fb_info_v2_gm10x(
+    bars: &PciBars,
+    ram_kib: u32,
+    heap: Gm10xHeapKib,
+    params: &mut [u8],
+) -> NvStatus {
+    let count = get(params, 0) as usize;
+    if count == 0 || count > 128 {
+        return status::INVALID_ARGUMENT;
+    }
+    let bar1_kib = (bars.bar1_size >> 10).min(u64::from(u32::MAX)) as u32;
+    let bar1_avail_kib = bar1_kib.saturating_sub(2048);
+    for i in 0..count {
+        let val = match get(params, 4 + 8 * i) {
+            0x02 => 0x8000,                      // DRAM_PAGE_STRIDE
+            0x04 | 0x19 | 0x22 | 0x35 => 2, // PARTITION_COUNT, FBP_COUNT, LTC_COUNT, ECC_STATUS_SIZE
+            0x05 => bar1_kib,               // BAR1_SIZE
+            0x06 => 0x2_0000,               // BANK_SWIZZLE_ALIGNMENT
+            0x07 | 0x08 => ram_kib,         // RAM_SIZE, TOTAL_RAM_SIZE
+            0x09 | 0x0a => heap.size,       // HEAP_SIZE, MAPPABLE_HEAP_SIZE
+            0x0b => 128,                    // BUS_WIDTH
+            0x0c => 7,                      // RAM_CFG
+            0x0d => 8,                      // RAM_TYPE: GDDR5
+            0x0e | 0x2a | 0x2f => 1, // BANK_COUNT, ALLOW_PAGE_RETIREMENT, FORCED_BAR1_64KB_MAPPING
+            0x12 => heap.largest_free, // LARGEST_FREE_REGION_SIZE_KB
+            0x14 | 0x1a => 3,        // PARTITION_MASK, FBP_MASK
+            0x15 => 1024,            // VISTA_RESERVED_HEAP_SIZE
+            0x16 => heap.free,       // HEAP_FREE
+            0x1b => 0x20_0000,       // L2CACHE_SIZE: 2 MiB
+            0x1c => 6,               // MEMORYINFO_VENDOR_ID
+            0x1d | 0x1f => bar1_avail_kib, // BAR1_AVAIL_SIZE, BAR1_MAX_CONTIGUOUS_AVAIL_SIZE
+            0x20 => ram_kib.saturating_sub(128), // USABLE_RAM_SIZE
+            0x23 => 8,               // LTS_COUNT
+            0x29 => 0x1000_0000,     // SUSPEND_RESUME_RSVD_SIZE
+            0x3b => 0xffff_ffff,     // NUMA_NODE_ID: none
+            0x00..=0x40 => 0,
+            _ => return status::INVALID_ARGUMENT,
+        };
+        put(params, 8 + 8 * i, val);
+    }
+    status::OK
+}
+
+/// Answers `HEAP_SIZE` (0x09) and `HEAP_FREE` (0x16) of a `NV2080_CTRL_CMD_FB_GET_INFO_V2` reply
+/// from the client heap the VRAM allocator places in (`region`, `used` bytes allocated in it),
+/// as the GSP path does: the fixed V100 reserve made CUDA report up to 240 MiB free on a full
+/// GM107 die (cuMemGetInfo free > 0 while every cuMemAlloc failed).
+pub fn fb_info_v2_client_heap(region: Extent, used: u64, params: &mut [u8]) {
+    let heap = region.last.saturating_sub(region.base).saturating_add(1);
+    let heap_kib = (heap >> 10).min(u64::from(u32::MAX)) as u32;
+    let free_kib = (heap.saturating_sub(used) >> 10).min(u64::from(u32::MAX)) as u32;
+    let count = (get(params, 0) as usize).min(128);
+    for i in 0..count {
+        match get(params, 4 + 8 * i) {
+            0x9 => put(params, 8 + 8 * i, heap_kib),
+            0x16 => put(params, 8 + 8 * i, free_kib),
             _ => {}
         }
     }
@@ -7598,11 +7681,18 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             return status::NOT_SUPPORTED;
         }
-        let default = (device.va_mode != 2 && device.va_plain).then_some(VaSpace::DEVICE_DEFAULT);
+        // hwtest 16 follow-up (stock 580 GM107 mmiotrace): a GM10x device gets
+        // the MMU v1 space — 40-bit limit and Maxwell PDB words.
+        let maxwell = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|facts| facts.is_gm10x());
+        let default =
+            (device.va_mode != 2 && device.va_plain).then_some(VaSpace::device_default(maxwell));
         if get(params, 0) == 3 && device.va_mode != 2 && !device.va_plain {
             return status::NOT_SUPPORTED;
         }
-        let space = match vaspace::construct(params, device.va_mode, default.as_ref()) {
+        let space = match vaspace::construct(params, device.va_mode, default.as_ref(), maxwell) {
             Ok(space) => space,
             Err(status) => return status,
         };
@@ -7839,6 +7929,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             _ => (None, false),
         };
+        let _huge = memory::HugePageScope::enter(
+            self.gpus.facts(device.gpu_id).is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
+        );
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
             return status::NOT_SUPPORTED;
@@ -7978,6 +8071,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        let _huge = memory::HugePageScope::enter(
+            self.gpus.facts(device.gpu_id).is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
+        );
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let request = match memory::system_for_arch(&mut reply, turing_plus) {
@@ -8172,6 +8268,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        let _huge = memory::HugePageScope::enter(
+            self.gpus.facts(device.gpu_id).is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
+        );
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
@@ -8448,6 +8547,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             // An object without a GPU behind it.
             Kind::ConfidentialCompute => return status::INVALID_OBJECT,
+            // Pre-Volta channels with RM-owned USERD are mapped by libcuda through the
+            // channel handle. [O] Stock 580 on a GM107 answers 2 (FBMEM).
+            Kind::Channel => match self.classes.channels.channel_userd(client, handle) {
+                Some(_) => memory::ADDR_SPACE_FBMEM,
+                None => return status::NOT_SUPPORTED,
+            },
             _ => return status::NOT_SUPPORTED,
         };
         put(params, 8, kind);
@@ -9866,6 +9971,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
+            | channel::CLASS_CHANNEL_KEPLER_B
             | channel::CLASS_CHANNEL_MAXWELL
             | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
             channel::CLASS_COMPUTE
@@ -11078,6 +11184,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 &gpu.live_ecc_per_fbpa_dbe,
                 params,
             ),
+            CMD_FB_INFO_V2 if gpu.is_gm10x() => match (&gpu.bars, gpu.video) {
+                (Some(bars), Some(v)) if v.base <= v.last => {
+                    let region = Extent {
+                        base: v.base,
+                        last: v.last,
+                    };
+                    match self.classes.memory.video_heap_stats(entry.gpu_id, region) {
+                        Ok((used, largest_free)) => {
+                            let kib = |b: u64| (b >> 10).min(u64::from(u32::MAX)) as u32;
+                            let size = v.last - v.base + 1;
+                            let heap = Gm10xHeapKib {
+                                size: kib(size),
+                                free: kib(size.saturating_sub(used)),
+                                largest_free: kib(largest_free),
+                            };
+                            let ram = if gpu.vram_total_bytes != 0 {
+                                gpu.vram_total_bytes
+                            } else {
+                                v.last + 1
+                            };
+                            fb_info_v2_gm10x(bars, kib(ram), heap, params)
+                        }
+                        Err(st) => st,
+                    }
+                }
+                _ => status::NOT_SUPPORTED,
+            },
             CMD_FB_INFO_V1 | CMD_FB_INFO_V2 => match &gpu.bars {
                 Some(bars) => {
                     let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
@@ -11235,6 +11368,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // [O] GM107 has no ECC; stock answers NOT_SUPPORTED.
+            CMD_GPU_ECC_STATUS if gpu.arch()[0] == 0x110 => status::NOT_SUPPORTED,
             CMD_GPU_ECC_STATUS => {
                 clear(params);
                 // 580.178.04 `_nv031075rm` (Subdevice+0x2a8 -> `_nv057872rm` on a
@@ -11857,6 +11992,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gr_caps_v2(params)
                 }
             }
+            // [O] Stock GM107 GR caps (48 bytes, Tesla M10).
+            CMD_GR_CAPS_V2 if gpu.arch()[0] == 0x110 && gpu.gr_fs.is_some() => {
+                clear(params);
+                const GM107: [u32; 12] = [
+                    0x0000_2eb0,
+                    0x0100_0000,
+                    0x1000_0000,
+                    0x1000_0800,
+                    0x0080_0010,
+                    0x0000_801c,
+                    0,
+                    0,
+                    0,
+                    0,
+                    1,
+                    0,
+                ];
+                for (i, &w) in GM107.iter().enumerate() {
+                    if 4 * i + 4 <= params.len() {
+                        put(params, 4 * i, w);
+                    }
+                }
+                status::OK
+            }
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
                 Some(_) => gr_caps_v2_for_arch(gpu.arch(), params),
                 None => status::NOT_SUPPORTED,
@@ -12113,6 +12272,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
+            // [O] Stock GM107 engine list: GR0, CE0, CE2, NVDEC, NVENC, 0x22, SEC.
+            CMD_ENGINES if gpu.arch()[0] == 0x110 => {
+                clear(params);
+                const GM107: [u32; 8] = [7, 0x01, 0x09, 0x0b, 0x13, 0x1b, 0x22, 0x26];
+                for (i, &w) in GM107.iter().enumerate() {
+                    if 4 * i + 4 <= params.len() {
+                        put(params, 4 * i, w);
+                    }
+                }
+                status::OK
+            }
             CMD_ENGINES => {
                 let stage = gpu.engine_stage();
                 let p2000_mobile = gpu.swept && gpu.is_quadro_p2000_mobile();

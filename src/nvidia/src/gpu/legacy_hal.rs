@@ -356,6 +356,28 @@ pub mod mmu_v1 {
         Some((pde_idx, pte_idx))
     }
 
+    /// Big-page shift for MMU v1, taken from hardware `NV_PFB_PRI_MMU_CTRL` (`0x100c80`)
+    /// bit 0 (`vm_pg_size`): 0 = 128 KiB big pages (shift 17, each PDE covers 128 MiB),
+    /// 1 = 64 KiB big pages (shift 16, 64 MiB). Read-only: RM leaves 128 KiB on GM107
+    /// (hwtest 4 read `0x00208000` on the die), and the driver never writes the register.
+    #[inline]
+    pub const fn big_page_shift_from_mmuctl(mmuctl: u32) -> u8 {
+        if mmuctl & 1 != 0 {
+            16
+        } else {
+            17
+        }
+    }
+
+    /// Bytes of one small (4 KiB) PTE table covered by a single PDE entry: the PDE spans
+    /// `1 << (big_page_shift + 10)` bytes of VA = `1 << (big_page_shift - 2)` entries at
+    /// 8 bytes = `1 << (big_page_shift + 1)` bytes (256 KiB at 128 KiB big pages, 128 KiB
+    /// at 64 KiB).
+    #[inline]
+    pub const fn small_pt_bytes(big_page_shift: u8) -> u64 {
+        1u64 << (big_page_shift as u64 + 1)
+    }
+
     pub const NV_MMU_PTE_KIND_PITCH: u8 = 0x00;
     pub const NV_MMU_PTE_KIND_SMSKED_MESSAGE: u8 = 0xca;
 
@@ -1709,7 +1731,14 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    // hwtest 8: enable_set is bit 10 (`0x400`), not bit 8. `hw_ccsr_gk20a.h`
+    // `ccsr_channel_enable_set_true_f` returns `0x400` and `ccsr_channel_enable_clr_true_f`
+    // returns `0x800`; `channel_gk20a.c` enables with the former. The stock RM trace agrees
+    // (`W 0x800014 = 0x11000400`), and the GV100 branch of `LiveEngine::enable` already writes
+    // `cur | 0x400`. With `0x100` the write lands on a non-field bit, so the channel never
+    // enables and CCSR(2) keeps reading back `0x12000000` (enable clear, status 2 =
+    // PENDING_CTX_RELOAD, busy).
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -1792,12 +1821,18 @@ pub mod fifo {
         timeslice_scale: u8,
         timeslice_timeout: u8,
     ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
+        // Kepler..Pascal NV_RAMRL TSG entry (nouveau `gk110_runl_insert_cgrp`, nvgpu
+        // `hw_ram_gm20b.h` / `hw_ram_gp10b.h`):
+        // word0 = ID[11:0] | TYPE_TSG (bit 13) | TIMESLICE_SCALE[17:14] |
+        //         TIMESLICE_TIMEOUT[25:18] | TSG_LENGTH[31:26]; word1 = 0.
+        // [O] The previous (Volta-style) layout makes a GM107 raise PFIFO SCHED_ERROR
+        // 0x20 (BAD_TSG) on the first submit; this layout schedules.
+        let w0 = (tsg_id & 0x0fff)
+            | (1 << 13)
+            | (((timeslice_scale as u32) & 0xf) << 14)
+            | ((timeslice_timeout as u32) << 18)
+            | (((tsg_length as u32) & 0x3f) << 26);
+        [w0, 0]
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -1884,7 +1919,7 @@ pub mod fifo {
         }
     }
 
-    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x100`.
+    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x400` (enable_set).
     pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32) -> MmioOp {
         MmioOp::Write32 {
             reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,
@@ -2539,7 +2574,7 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
@@ -2576,7 +2611,7 @@ mod tests {
             fifo::ccsr_enable_mmio(5, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(
@@ -2752,5 +2787,35 @@ mod tests {
             panic!("the fourth op is the poll");
         };
         assert_ne!(idle & mask, expect);
+    }
+
+    #[test]
+    fn gm107_big_page_shift_from_hw_drives_pde_index_and_small_pt_size() {
+        // hwtest 4 on the die: NV_PFB_PRI_MMU_CTRL (0x100c80) = 0x00208000, bit 0 = 0
+        // -> 128 KiB big pages (shift 17); bit 0 = 1 -> 64 KiB (shift 16).
+        assert_eq!(mmu_v1::big_page_shift_from_mmuctl(0x0020_8000), 17);
+        assert_eq!(mmu_v1::big_page_shift_from_mmuctl(0x0020_8001), 16);
+
+        // GOLDEN_CTX_VA 0x1_0040_0000: with 128 KiB big pages the MMU reads PDE index
+        // 0x20 (hwtest 4's fault); the old hardcoded shift 16 filled 0x40 instead.
+        let walk_128k = mmu_v1::walk_va(
+            0x1_0040_0000,
+            mmu_v1::big_page_shift_from_mmuctl(0x0020_8000),
+        )
+        .unwrap();
+        let walk_64k = mmu_v1::walk_va(
+            0x1_0040_0000,
+            mmu_v1::big_page_shift_from_mmuctl(0x0020_8001),
+        )
+        .unwrap();
+        assert_eq!(walk_128k.pde_index, 0x20);
+        assert_eq!(walk_64k.pde_index, 0x40);
+        assert_eq!(walk_128k.small_pte_index, 0x400);
+        assert_eq!(walk_64k.small_pte_index, 0x400);
+
+        // Small PT sized from the shift: 32768 PTEs (256 KiB) at 128 KiB big pages,
+        // 16384 PTEs (128 KiB) at 64 KiB.
+        assert_eq!(mmu_v1::small_pt_bytes(17), 0x4_0000);
+        assert_eq!(mmu_v1::small_pt_bytes(16), 0x2_0000);
     }
 }

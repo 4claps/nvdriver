@@ -109,6 +109,7 @@ mod rm_device_controls;
 #[allow(dead_code)]
 mod rm_devices;
 mod rmapi_engine;
+mod gm107_stock_replay;
 mod rmapi_node;
 #[allow(dead_code)]
 mod rom;

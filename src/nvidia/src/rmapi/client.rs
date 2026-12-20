@@ -31,6 +31,10 @@ pub const ATTACH_ALL_PROBED: u32 = 0xffff;
 pub const FORCE_P2P_DEFAULT: u32 = 0x11;
 /// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
+/// Opt-in bit in `force_p2p` (`0x1011`): report PCIe P2P on GM10x (Tesla M10) dies, which stock and
+/// the default report as GPU_NOT_SUPPORTED. Only for dies whose switch ports route peer traffic
+/// directly (ACS P2P redirect off) on a host with an identity IOMMU domain.
+pub const FORCE_P2P_GM10X_BIT: u32 = 0x1000;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
@@ -742,6 +746,12 @@ pub trait SystemView {
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
     }
+    /// True when PCIe peer access between the two GPUs must be reported unsupported. Stock
+    /// reports GM10x (Tesla M10 dies) as GPU-not-supported (`nvidia-smi topo -p2p r` = GNS);
+    /// advertising BAR1 P2P there made the first direct peer copy hang (hwtest 29cs).
+    fn pcie_p2p_unsupported(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+        false
+    }
     /// System properties +0x6c, +0x6d and +0x6e, which select the fabric status of 0x136.
     fn fabric(&self) -> [bool; 3] {
         [false; 3]
@@ -1001,6 +1011,13 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for (i, &b) in NVLINK_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
+        } else if pcie_p2p_unsupported_any(system, params, raw_count) {
+            // No caps; READ, WRITE, PROP and PCI report GPU_NOT_SUPPORTED (2).
+            put(params, 0x84, 0);
+            const GNS_STATUS: [u8; 12] = [2, 2, 5, 5, 2, 5, 2, 5, 5, 0, 0, 0];
+            for (i, &b) in GNS_STATUS.iter().enumerate() {
+                params[0x90 + i] = core::hint::black_box(b);
+            }
         } else {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
@@ -1025,7 +1042,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         for off in (0x9c..8348).step_by(4) {
             put(params, off, INVALID_ID);
         }
-        if gpu_count > 1 {
+        if gpu_count > 1 && !pcie_p2p_unsupported_any(system, params, raw_count) {
             for a in 0..raw_count {
                 let id_a = get(params, 4 * a);
                 for b in 0..raw_count {
@@ -1227,6 +1244,20 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// Any pair of distinct GPUs in the 0x127 `gpuIds` list without PCIe peer support.
+fn pcie_p2p_unsupported_any<S: SystemView + ?Sized>(
+    system: &S,
+    params: &[u8],
+    count: usize,
+) -> bool {
+    (0..count).any(|a| {
+        (0..count).any(|b| {
+            let (id_a, id_b) = (get(params, 4 * a), get(params, 4 * b));
+            id_a != id_b && system.pcie_p2p_unsupported(id_a, id_b)
+        })
+    })
+}
+
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
@@ -1286,6 +1317,8 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     put(params, 72 + 4 * idx, 0x1b);
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
+                } else if system.pcie_p2p_unsupported(id_a, id_b) {
+                    // GPU_NOT_SUPPORTED: no caps (the matrix was zeroed above).
                 } else {
                     let peer_caps = 0x47
                         | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
@@ -1856,6 +1889,52 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x47); // (0,1) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 8), 0x47); // (1,0) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // (1,1) loopback
+    }
+
+    #[test]
+    fn p2p_get_caps_v2_and_matrix_gm10x_not_supported() {
+        // Two GM107 dies (Tesla M10): no peer caps, READ/WRITE/PROP/PCI = GPU_NOT_SUPPORTED.
+        struct TwoGm107;
+        impl SystemView for TwoGm107 {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                (i < 2).then(|| AttachedGpu {
+                    gpu_id: 0x0300 + 0x100 * i as u32,
+                    gpu_instance: i as u32,
+                    device_instance: i as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn pcie_p2p_unsupported(&self, _: u32, _: u32) -> bool {
+                true
+            }
+        }
+        let mut buf = [0u8; 8348];
+        put(&mut buf, 0, 0x0300);
+        put(&mut buf, 4, 0x0400);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGm107, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0);
+        assert_eq!(&buf[0x90..0x9c], &[2, 2, 5, 5, 2, 5, 2, 5, 5, 0, 0, 0]);
+        assert_eq!(get(&buf, 0x9c + 4), INVALID_ID); // no bus peer id for (0,1)
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 8, 0x0300);
+        put(&mut mat, 12, 0x0400);
+        assert_eq!(p2p_caps_matrix(&TwoGm107, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0x67); // (0,0) loopback
+        assert_eq!(get(&mat, 72 + 4), 0); // (0,1)
+        assert_eq!(get(&mat, 72 + 4 * 8), 0); // (1,0)
     }
 
     #[test]

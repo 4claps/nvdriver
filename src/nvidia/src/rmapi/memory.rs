@@ -246,20 +246,53 @@ pub enum Space {
     Virtual,
 }
 
+/// Whether the GPU of the allocation in progress has 2 MiB pages (`kgmmuIsHugePageSupported`).
+/// Pascal and later do; Maxwell's MMU v1 does not, and RM then picks the big page for a
+/// default request and refuses an explicit HUGE one. Set per request by [`HugePageScope`]
+/// from that GPU's architecture (a box can hold Maxwell and Pascal GPUs together).
+static HUGE_PAGES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Whether a GPU of architecture `arch` (`PMC_BOOT_42` arch, e.g. `0x110`) has 2 MiB pages:
+/// every architecture but Maxwell (GM10x `0x110`, GM20x `0x120`).
+pub const fn arch_has_huge_pages(arch: u32) -> bool {
+    !matches!(arch, 0x110 | 0x120)
+}
+
+/// Sets [`HUGE_PAGES`] for one allocation request and restores the previous value when
+/// dropped. RM API allocations run under the RM API lock, so one request sees its own GPU.
+#[must_use]
+pub struct HugePageScope(bool);
+
+impl HugePageScope {
+    pub fn enter(supported: bool) -> Self {
+        Self(HUGE_PAGES.swap(supported, core::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Drop for HugePageScope {
+    fn drop(&mut self) {
+        HUGE_PAGES.store(self.0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
 /// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
+/// Without 2 MiB pages (Maxwell) a default request gets the big page and HUGE is refused,
+/// as `_memmgrPickDefaultGpuPageSize` / `memmgrDeterminePageSize` do.
 pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
     let _ = format;
+    let huge = HUGE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
     let page = match *attr >> 23 & 3 {
         1 => PAGE_4K,
         2 => PAGE_64K,
+        3 if !huge => return 0,
         3 => match *attr2 >> 20 & 3 {
             0 | 1 => PAGE_2M,
             _ => return 0,
         },
         _ => match space {
             Space::System => PAGE_4K,
-            _ if size >= PAGE_2M => PAGE_2M,
+            _ if huge && size >= PAGE_2M => PAGE_2M,
             _ => PAGE_64K,
         },
     };
@@ -1398,6 +1431,29 @@ fn video_request<A: RmAlloc>(
     } else {
         // Contiguous failed or caller explicitly requested NONCONTIGUOUS(1).
         if want_contig && req_physicality != 3 {
+            return Err(status::NO_MEMORY);
+        }
+        // Short of memory is checked first: a full heap answers NO_MEMORY
+        // (CUDA_ERROR_OUT_OF_MEMORY) as stock does, not INVALID_ARGUMENT for the aligned
+        // request that could not be placed (found on the Tesla M10 when a die fills up).
+        let avail = if first > last {
+            0
+        } else if let Some(sorted) = sorted_used {
+            let mut total = 0u64;
+            free_blocks_sorted(first, last, sorted, false, |low, high| -> Option<()> {
+                let start = low.div_ceil(frame_page) * frame_page;
+                if high >= start {
+                    total += (high - start + 1) / frame_page * frame_page;
+                }
+                None
+            });
+            total
+        } else if let Some(used_fn) = used {
+            free_pages(first, last, frame_page, used_fn)
+        } else {
+            0
+        };
+        if avail < bytes {
             return Err(status::NO_MEMORY);
         }
         // pmaAllocatePages (5.1 step 5): discontiguous allocation rejects alignment > pageSize.
@@ -4896,6 +4952,46 @@ mod tests {
         assert_eq!(
             table.video_heap_stats(7, region),
             Ok((0x2400_0000, 0x0c00_0000))
+        );
+    }
+
+    #[test]
+    fn noncontiguous_retry_full_heap_is_no_memory() {
+        // ALLOW_NONCONTIGUOUS (attr physicality 3), 4 MiB aligned to 4 MiB, on a heap with
+        // no free page: CUDA's request on a full die. Stock answers NO_MEMORY
+        // (CUDA_ERROR_OUT_OF_MEMORY); the alignment rule used to answer INVALID_ARGUMENT.
+        let mut block = [0u8; PARAMS];
+        put(&mut block, 0, 0xc1d0_0001);
+        put(&mut block, 8, 0x1_c101);
+        put(&mut block, 24, 0x1800_0000);
+        put_quad(&mut block, 64, 0x40_0000);
+        put_quad(&mut block, 72, 0x40_0000);
+        let region = VideoRegion {
+            base: 0,
+            last: 0xff_ffff,
+        };
+        let full = |index: usize| {
+            (index == 0).then_some(Extent {
+                base: 0,
+                last: 0xff_ffff,
+            })
+        };
+        assert_eq!(video(&mut block, &region, &full), Err(status::NO_MEMORY));
+        // Enough free pages (4 MiB at 2 MiB) but no 4 MiB-aligned block: still refused.
+        let holes = |index: usize| match index {
+            0 => Some(Extent {
+                base: 0,
+                last: 0x1f_ffff,
+            }),
+            1 => Some(Extent {
+                base: 0x60_0000,
+                last: 0xff_ffff,
+            }),
+            _ => None,
+        };
+        assert_eq!(
+            video(&mut block, &region, &holes),
+            Err(status::INVALID_ARGUMENT)
         );
     }
 

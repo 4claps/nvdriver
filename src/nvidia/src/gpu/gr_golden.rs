@@ -277,15 +277,19 @@ pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
     fecs_bind_with_aperture(io, inst_block_phys, Aperture::Video)
 }
 
-/// `_nv031605rm`: clears `0x409840 = 0x30`, submits FECS method `0x03` with
-/// `inst_block_word(inst_block_phys, aperture)`, polls `0x409800` for `0x10` (ok) or `0x21` (fail).
+/// `_nv031605rm`: clears the whole mailbox (`0x409840 = 0xffffffff`), submits FECS method
+/// `0x03` with `inst_block_word(inst_block_phys, aperture)`, then polls `0x409800` with bit
+/// tests (nouveau `gf100_gr_fecs_bind_pointer`): ok on `& 0x10`, error on `& 0x20`. Bit
+/// tests (not equality) are required because the mailbox can hold a stale value (e.g. the
+/// boot size-query answer `0x1a800` seen on a GM107) whose high bits would defeat an
+/// `== 0x10` check. A PRI-error or all-ones readback bails at once.
 pub fn fecs_bind_with_aperture<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
     aperture: Aperture,
 ) -> NvStatus {
     let inst_word = inst_block_word(inst_block_phys, aperture);
-    io.write32(FECS_MAILBOX0_CLEAR, 0x30);
+    io.write32(FECS_MAILBOX0_CLEAR, 0xffff_ffff);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
     for _ in 0..MAX_POLLS {
@@ -293,11 +297,11 @@ pub fn fecs_bind_with_aperture<I: Io>(
         if is_pri_error(mb0) {
             return TIMEOUT;
         }
-        if mb0 == 0x10 {
-            return NvStatus::OK;
-        }
-        if mb0 == 0x21 {
+        if mb0 & 0x20 != 0 {
             return GENERIC;
+        }
+        if mb0 & 0x10 != 0 {
+            return NvStatus::OK;
         }
         io.delay_us(1);
     }
@@ -309,9 +313,11 @@ pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStat
     fecs_save_with_aperture(io, inst_block_phys, Aperture::Video, method)
 }
 
-/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`):
-/// clears `0x409840 = 0x03`, submits FECS method with `inst_block_word(inst_block_phys, aperture)`,
-/// polls `0x409800` for `0x01` (ok) or `0x02` (fail).
+/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`): clears the whole
+/// mailbox (`0x409840 = 0xffffffff`), submits FECS method with
+/// `inst_block_word(inst_block_phys, aperture)`, then polls `0x409800` with bit tests
+/// (nouveau `gf100_gr_fecs_wfi_golden_save`): ok on `& 0x1`, error on `& 0x2`. A PRI-error
+/// or all-ones readback bails at once.
 pub fn fecs_save_with_aperture<I: Io>(
     io: &mut I,
     inst_block_phys: u64,
@@ -319,7 +325,7 @@ pub fn fecs_save_with_aperture<I: Io>(
     method: u32,
 ) -> NvStatus {
     let inst_word = inst_block_word(inst_block_phys, aperture);
-    io.write32(FECS_MAILBOX0_CLEAR, 0x03);
+    io.write32(FECS_MAILBOX0_CLEAR, 0xffff_ffff);
     io.write32(FECS_METHOD_DATA, inst_word);
     io.write32(FECS_METHOD_PUSH, method);
     for _ in 0..MAX_POLLS {
@@ -327,11 +333,11 @@ pub fn fecs_save_with_aperture<I: Io>(
         if is_pri_error(mb0) {
             return TIMEOUT;
         }
-        if mb0 == 0x01 {
-            return NvStatus::OK;
-        }
-        if mb0 == 0x02 {
+        if mb0 & 0x2 != 0 {
             return GENERIC;
+        }
+        if mb0 & 0x1 != 0 {
+            return NvStatus::OK;
         }
         io.delay_us(1);
     }
@@ -740,6 +746,213 @@ pub fn create_golden<I: Io>(
     create_golden_diag(io, inst_block_phys, regions, &GlobalCtxBuffers::default()).status
 }
 
+/// GM107 (Maxwell-1) non-secure FECS golden context: replays the GR netlist
+/// register lists `sw_ctx_load` (region 5), `sw_bundle_init` (region 4),
+/// `sw_non_ctx_load` (region 6, the list that matched 125/181 live stock registers
+/// when the GM10x netlist was identified) and `sw_method_init` (region 7), then
+/// binds (`0x03`) and saves the golden context (`0x09`, WFI_GOLDEN_SAVE), polling
+/// `CTXSW_MAILBOX(0)` (`0x409800`). Unlike the GV100 path it carries no 64-VEID
+/// broadcast, no fixed 3-PPC-per-GPC and no 6-GPC clamp: the GPC/TPC geometry is
+/// supplied by the caller from the hardware.
+///
+/// Sequence: `wait_gr_idle` -> `ctxsw_reset` (`_nv031734rm`) -> `fecs_bind`
+/// (`_nv031605rm`, method `0x03`) -> `replay_init_lists_gm107` (`_nv033275rm`
+/// GM10x subset) -> `fecs_golden_save` (`_nv013582rm` mode 2, method `0x09`) ->
+/// `fecs_unload_ctx` (`_nv033702rm`) -> `wait_gr_idle` -> `gr_init_tail_gm107` (the
+/// nouveau `gm107_gr_init` tail: GR FIFO access + interrupt enables).
+pub fn create_golden_gm107<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    regions: &GoldenRegions<'_>,
+    non_ctx_load: &[u8],
+) -> NvStatus {
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let st = ctxsw_reset(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let st = fecs_bind(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let st = replay_init_lists_gm107(io, regions, non_ctx_load);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let st = fecs_golden_save(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return st;
+    }
+    // `_nv033702rm`: unload the golden scratch context and clear bit 31 of GR_CUR_CTX.
+    // Without this FECS keeps the scratch context current and the host's first real
+    // context switch never happens (hwtest 5 hang on the die).
+    let st = fecs_unload_ctx(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+    gr_init_tail_gm107(io);
+    mc_reset_engine(io, PMC_RESET_CE0);
+    mc_reset_engine(io, PMC_RESET_GRCE);
+    NvStatus::OK
+}
+
+/// GR FIFO access enable (`0x400500`), PGRAPH interrupt disable trigger (`0x400100`),
+/// PGRAPH interrupt enable (`0x40013c`) and FECS host interrupt enable (`0x409c24`).
+pub const GR_FIFO_ACCESS: u32 = 0x40_0500;
+pub const PGRAPH_INTR_DISABLE: u32 = 0x40_0100;
+pub const PGRAPH_INTR_ENABLE: u32 = 0x40_013c;
+pub const FECS_HOST_INTR_ENABLE: u32 = 0x40_9c24;
+
+/// GM107 GR-init tail: the last writes of nouveau `gm107_gr_init`, after the GPC/TPC
+/// broadcast and geometry writes. `0x400500` is what hands GR its FIFO access, so with
+/// it clear the host never submits a GR method and FECS is never asked to load a context
+/// (hwtest 6: `0x400500` read 0 on the die, ENG_STATUS ctx_status INVALID, no chsw).
+///
+/// Values: `0x400500 = 0x00010001`, `0x400100 = 0xffffffff` and `0x409c24 = 0x000e0000`
+/// are nouveau's (`drm/nouveau/nvkm/engine/gr/gm107.c`, and `0x400500` also in `gf100.c`).
+/// `0x40013c` is the closed driver's narrowed enable `0x003901f3` (nouveau writes
+/// `0xffffffff`; the stock die reads `0x003901f3` with a live context).
+///
+/// Deliberately not written, after checking the sources:
+/// - `0x406000` (stock `0x00004044`): clock-gating state, owned by `clock_gating` (its
+///   table writes `0xc444`); nouveau's gm107 tail touches `0x406018`, not `0x406000`.
+/// - `0x409c00` (stock `0x2`): FECS ctx-transfer status - `engine/gr/fuc/hub.fuc` writes
+///   `0x409c08 = 4` then polls `0x409c00 & 0x2000` in `ctx_xfer`. A status read, not an
+///   init write.
+/// - `0x41ac94` (stock `0x001f003f`): GPCCS GPC/TPC mask; nouveau writes it only on gk20a
+///   (`(((1 << tpc_total) - 1) & 0xff) << 16`), not in the gm107 init path.
+/// - `0x419e10` (stock `0x1c01`, ours `0x1c00`): nvgpu `gr_pri_gpcs_tpcs_sm_dbgr_control0`,
+///   restored per context load (`ctxgm107.c` entry `{0x419e10, 1, 0x04, 0x00001c02}`), so
+///   the difference is context state, not init state.
+///
+/// PFIFO `0x2140` (stock `0x79810101`, ours `0`) is also left alone: this bring-up polls
+/// instead of taking the PFIFO interrupt, which is what the golden sequence already does.
+pub fn gr_init_tail_gm107<I: Io>(io: &mut I) {
+    io.write32(GR_FIFO_ACCESS, 0x0001_0001);
+    io.write32(PGRAPH_INTR_DISABLE, 0xffff_ffff);
+    io.write32(PGRAPH_INTR_ENABLE, 0x0039_01f3);
+    io.write32(FECS_HOST_INTR_ENABLE, 0x000e_0000);
+}
+
+/// PMC reset bits of the copy engines GM107 has to leave enabled: CE0 (engine 4, runlist
+/// 4) and GRCE (engine 5, runlist 0 - the runlist GR itself sits on).
+pub const PMC_RESET_CE0: u32 = 1 << 6;
+pub const PMC_RESET_GRCE: u32 = 1 << 21;
+
+/// nouveau's engine reset for one engine (`nvkm_mc_reset`: `nvkm_mask(0x200, mask, 0)` ->
+/// `nvkm_mask(0x200, mask, mask)` -> read back). Clearing the engine's `NV_PMC_ENABLE` bit
+/// stops it and setting it again brings it back up, so the engine ends enabled through the
+/// sequence rather than by copying a value over.
+///
+/// hwtest 7: `0x200` ended `0xf011312c` with CE0 (bit 6) and GRCE (bit 21) held in reset
+/// while stock has both on. GRCE shares runlist 0 with GR and CUDA's GR TSG allocates its
+/// copy object on GRCE, so with it in reset the runlist-0 scheduler never completes the
+/// TSG switch - the hang this whole sequence is chasing.
+pub fn mc_reset_engine<I: Io>(io: &mut I, mask: u32) {
+    let enable = io.read32(PMC_ENABLE);
+    io.write32(PMC_ENABLE, enable & !mask);
+    let cleared = io.read32(PMC_ENABLE);
+    io.write32(PMC_ENABLE, cleared | mask);
+    let _ = io.read32(PMC_ENABLE);
+}
+
+/// GM107 subset of `_nv033275rm`: replays the four GR-netlist register lists onto
+/// the bound Graphics context. Geometry (per-GPC TPC counts and `CWD_FS`) comes
+/// from `regions` (read from hardware by the caller), not from GV100 constants.
+pub fn replay_init_lists_gm107<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    non_ctx_load: &[u8],
+) -> NvStatus {
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // sw_ctx_load (netlist region 5): 12-byte (addr, index, value) triples.
+    for chunk in regions.sw_ctx_load.as_chunks::<12>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let value = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        io.write32(addr, value);
+    }
+
+    // GM107 floorsweep: per-GPC TPC counts (CWD + PD) and CWD_FS, from hardware
+    // counts (no 64-VEID / 3-PPC / 6-GPC GV100 assumptions).
+    if regions.gpc_count != 0 {
+        for word_idx in 0..4usize {
+            let base = word_idx * 8;
+            let mut packed = 0u32;
+            for lane in 0..8usize {
+                let cnt = u32::from(regions.gpc_tpc_counts[base + lane] & 0xf);
+                packed |= cnt << (lane * 4);
+            }
+            io.write32(CWD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
+            io.write32(PD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
+        }
+        io.write32(
+            CWD_FS,
+            (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count),
+        );
+    }
+
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // Save & clear the FE halt register around the bundle broadcast.
+    let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
+    let _ = io.read32(FE_CTXSW_HALT_REG);
+    io.write32(FE_CTXSW_HALT_REG, 0);
+
+    // Enable bundle broadcast and replay sw_bundle_init (region 4) then
+    // sw_non_ctx_load (region 6); both are 8-byte (addr, data) pair lists.
+    io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
+    let st = replay_bundle_list(io, regions.sw_bundle_init);
+    if st != NvStatus::OK {
+        io.write32(FE_BUNDLE_CONFIG, 0);
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
+    let st = replay_bundle_list(io, non_ctx_load);
+    io.write32(FE_BUNDLE_CONFIG, 0);
+    io.write32(FE_CTXSW_HALT_REG, saved_404154);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // sw_method_init (netlist region 7): 8-byte (addr, data) pairs, unknown class skipped.
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in regions.sw_method_init.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if method_class_kind(addr as u16) == 4 {
+            continue;
+        }
+        if first || data != last_data {
+            io.write32(FE_METHOD_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
+    }
+
+    wait_gr_idle(io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,8 +1181,8 @@ mod tests {
         assert!(gr.writes.contains(&(0x50_30c0, 0x2730)));
         assert!(gr.writes.contains(&(0x50_30f4, 0x1_e000)));
 
-        // Verify FECS bind uses 0x409840 = 0x30 and 0x807fdb90.
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x30)));
+        // Verify FECS bind clears the whole mailbox (0x409840 = 0xffffffff) and uses 0x807fdb90.
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
         assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
         assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
         // Verify sw_ctx_load write.
@@ -1008,7 +1221,7 @@ mod tests {
         // Verify 0x404154 restored to 0x1800.
         assert!(gr.writes.contains(&(FE_CTXSW_HALT_REG, 0x1800)));
         // Verify FECS golden save (0x09) and unload (_nv033702rm: 0x01 + GR_CUR_CTX bit 31 cleared).
-        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x03)));
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
         assert!(gr
             .writes
             .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
@@ -1209,5 +1422,58 @@ mod tests {
             halt_err.writes.as_slice(),
             &[(FE_CTXSW_USER_STATE, 0x12), (FE_CTXSW_USER_STATE, 0x10)]
         );
+    }
+
+    #[test]
+    fn create_golden_gm107_binds_then_saves_0x09() {
+        let mut ctx_load = [0u8; 12];
+        ctx_load[0..4].copy_from_slice(&0x40_5000u32.to_le_bytes());
+        ctx_load[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        let bundle = [0x04, 0x00, 0x01, 0x00, 0x22, 0x11, 0x00, 0x00];
+        let non_ctx = [0x08, 0x00, 0x01, 0x00, 0x44, 0x33, 0x00, 0x00];
+        let methods = [0xc0, 0xc3, 0x01, 0x00, 0x66, 0x55, 0x00, 0x00];
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[..3].copy_from_slice(&[4, 4, 4]);
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &[],
+            gpc_tpc_counts,
+            gpc_count: 3,
+            tpc_count: 12,
+        };
+        let mut gr = FakeGr::new();
+        let st = create_golden_gm107(&mut gr, 0x7_fdb9_0000, &regions, &non_ctx);
+        assert_eq!(st, NvStatus::OK);
+        // Bind (0x03) then golden save (0x09).
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0xffff_ffff)));
+        assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
+        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
+        assert!(gr
+            .writes
+            .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
+        // Golden scratch context unloaded (`_nv033702rm`): save (0x01) + GR_CUR_CTX bit 31
+        // cleared, as GV100 create_golden does.
+        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
+        assert!(gr.writes.contains(&(GR_CUR_CTX, 0x007f_db90)));
+        // GR-init tail (nouveau gm107_gr_init): GR FIFO access enable + interrupt enables.
+        assert!(gr.writes.contains(&(GR_FIFO_ACCESS, 0x0001_0001)));
+        assert!(gr.writes.contains(&(PGRAPH_INTR_DISABLE, 0xffff_ffff)));
+        assert!(gr.writes.contains(&(PGRAPH_INTR_ENABLE, 0x0039_01f3)));
+        assert!(gr.writes.contains(&(FECS_HOST_INTR_ENABLE, 0x000e_0000)));
+        // Copy engines left enabled through nouveau's engine reset: CE0 (bit 6) then GRCE
+        // (bit 21), each cleared and set again from the read value.
+        assert!(gr
+            .writes
+            .contains(&(PMC_ENABLE, PMC_ENABLE_GR | PMC_RESET_CE0)));
+        assert!(gr
+            .writes
+            .contains(&(PMC_ENABLE, PMC_ENABLE_GR | PMC_RESET_GRCE)));
+        // Floorsweep uses the GM107 hardware counts (3 GPC, 12 TPC), not GV100 6/40.
+        assert!(gr.writes.contains(&(CWD_FS, (12 << 8) | 3)));
+        // sw_ctx_load (region 5) and sw_non_ctx_load (region 6) replayed.
+        assert!(gr.writes.contains(&(0x40_5000, 0xdead_beef)));
+        assert!(gr.writes.contains(&(FE_BUNDLE_ADDR, 0x0001_0008)));
     }
 }

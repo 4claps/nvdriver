@@ -26,7 +26,7 @@
   "data_relocations_with_nonzero_addend": 12885,
   "unresolved_data_relocation_targets_in_code_sections": 0,
   "ambiguous_truncated_names": 0,
-  "unattributable_duplicate_names": 0,
+  "unattributable_duplicate_names": 2,
   "elf_machine": "Advanced Micro Devices X86-64",
   "object_sha256": "dc524b50dac7c3ea2976bc5cdc497d20d51902f55d4be21460b1d7674bbb8937",
   "module_sha256": null,

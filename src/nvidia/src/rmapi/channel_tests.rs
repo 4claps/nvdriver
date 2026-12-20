@@ -1464,7 +1464,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
     let made = table.channel(1, 0x21).unwrap();
     assert_eq!((made.id, made.veid, made.userd), (1, 0, 0x7_eee3_0000));
     let block = 0x7_fdb9_6000;
-    let traced: [(u32, u32); 28] = [
+    let traced: [(u32, u32); 29] = [
         (0x200, 0xfdf6_4c00),
         (0x204, 7),
         (0x208, 0xffff_ffff),
@@ -1486,6 +1486,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
         (0x10, 0xface),
         (0x84, 0x2040_0000),
         (0x94, 0x3000_0001),
+        (0x9c, 0x100),
         (0x30, 0x7fff_f902),
         (0xf8, 0x1000_3080),
         (0xe8, 1),
@@ -4291,7 +4292,8 @@ fn ramfc_write_list_reproduces_the_encoder() {
         assert_eq!(built[..], expected[..]);
         // The slot order of `_nv028300rm`.
         let mut slots = vec![
-            0x48, 0x4c, 0x00, 0x14, 0x10, 0x84, 0x94, 0x30, 0xf8, 0xe8, 0xe4, 0xfc, 0x218, 0xf4,
+            0x48, 0x4c, 0x00, 0x14, 0x10, 0x84, 0x94, 0x9c, 0x30, 0xf8, 0xe8, 0xe4, 0xfc, 0x218,
+            0xf4,
         ];
         if buffer.is_some() {
             slots.extend([0x220, 0x224]);

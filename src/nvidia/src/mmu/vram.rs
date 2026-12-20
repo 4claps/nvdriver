@@ -210,6 +210,23 @@ pub fn read_vram_bytes_for_family(
     use crate::gpu::chip_arch::ArchFamily;
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match family {
+        // GM107/GM108: the sum over the FBPs (count in `0x22438` [4:0]) of `0x11020c + fbp *
+        // 0x1000` (MB in [19:0]), as stock GM107 reads it (0x22438 = 2, 0x11020c = 0x11120c =
+        // 0x1000 on a Tesla M10 die = 8 GiB). `0x10f20c` there is one partition's 4096 MB, so
+        // the old read reported half the VRAM (hwtest 29cb).
+        ArchFamily::Maxwell1
+            if read32(0x0002_2438)
+                .filter(|&v| valid(v))
+                .is_some_and(|v| v & 0x1f != 0) =>
+        {
+            let fbps = read32(0x0002_2438)? & 0x1f;
+            let mut mb = 0u64;
+            for fbp in 0..fbps {
+                let raw = read32(0x0011_020c + fbp * 0x1000).filter(|&v| valid(v))?;
+                mb += u64::from(raw & 0x000f_ffff);
+            }
+            mb << 20
+        }
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.

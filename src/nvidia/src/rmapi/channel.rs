@@ -42,6 +42,8 @@ pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
+/// KEPLER_CHANNEL_GPFIFO_B: the channel class stock 580 lists on GM10x.
+pub const CLASS_CHANNEL_KEPLER_B: u32 = 0xa16f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
@@ -528,6 +530,21 @@ pub trait Engine {
     /// R/W 0x2a00, `_nv028258rm`) is serviced by the stall interrupt path afterwards.
     /// Level 6 (`fifo/context.rs`).
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus;
+
+    /// hwtest 11: per-channel hook called by `submit_runlist` for every entry it writes.
+    /// The driver notes the chid -> TSG map and the channel's GR context pointer (`inst +
+    /// 0x210/0x214`), and sets the CCSR runlist field: nouveau masks `0x800004 + chid * 8`
+    /// with `0x000f0000 = runl << 16` in `gk104_fifo_gpfifo_init`
+    /// (`engine/fifo/gpfifogk104.c:191`) before the bind. Default: nothing.
+    fn channel_scheduled(
+        &mut self,
+        _gpu: u32,
+        _runlist: u32,
+        _tsg: u32,
+        _chid: u32,
+        _instance: Instance,
+    ) {
+    }
 
     /// TSG header fields `(TIMESLICE_TIMEOUT, TIMESLICE_SCALE)` for a timeslice in
     /// microseconds. Only the default (1,024 us = 0x80, 3) is established; the encoding of
@@ -2260,7 +2277,10 @@ impl<A: RmAlloc> Table<A> {
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) = if userd_memory
             == 0
         {
-            if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+            if matches!(
+                request.class,
+                CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL
+            ) {
                 let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
                 let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
                     match engine.pascal_userd_slot(request.gpu, id) {
@@ -2553,7 +2573,11 @@ impl<A: RmAlloc> Table<A> {
     ) -> NvStatus {
         let gpu = physical.gpu;
         let instance = physical.instance;
-        let base = PdbWords::new(&physical.directory, physical.space.space.fault_capable);
+        let base = PdbWords::new(
+            &physical.directory,
+            physical.space.space.fault_capable,
+            physical.space.space.maxwell,
+        );
         // `_nv019335rm` -> `_nv040832rm`.
         let result = engine.instance_begin(gpu, instance, Phase::Directory);
         if result != status::OK {
@@ -2580,12 +2604,18 @@ impl<A: RmAlloc> Table<A> {
                 share.client == physical.client && share.group == group.handle && share.veid == veid
             })?;
             let space = resolver.space(physical.client, share.space).ok()?;
-            Some(PdbWords::new(&space.directory?, space.space.fault_capable))
+            Some(PdbWords::new(
+                &space.directory?,
+                space.space.fault_capable,
+                space.space.maxwell,
+            ))
         };
         let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
             apply(engine, gpu, instance, op)
         });
-        if result == status::OK {
+        if result == status::OK && !physical.space.space.maxwell {
+            // hwtest 16 follow-up: Maxwell RAMIN has no subcontext PDB words
+            // (stock GM107 writes none; the kernel side gates them too).
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
         engine.instance_end(gpu, instance, Phase::Directory);
@@ -2741,6 +2771,23 @@ impl<A: RmAlloc> Table<A> {
             }
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
+            // Maxwell (MAXWELL_DMA_COPY_A 0xb0b5): when CE0 does not share the channel's
+            // runlist (GM107: CE0 is on runlist 4, the GRCE CE2 on runlist 0 with GR), pick
+            // the CE that does; otherwise CE0. Found on the Tesla M10, where CUDA's copy
+            // object on CE0 never ran. Other architectures keep CE0.
+            0xb0b5 => {
+                let current = self
+                    .channel(request.client, request.parent)
+                    .filter(|ch| ch.runlist_set)
+                    .map(|ch| ch.runlist);
+                let index = current
+                    .and_then(|rl| {
+                        (0..20u32)
+                            .find(|&i| engine.engine_runlist(ch_gpu, ENGINE_COPY0 + i) == Some(rl))
+                    })
+                    .unwrap_or(0);
+                (ENGDESC_COPY | index, ENGINE_COPY0 + index)
+            }
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC_GP104 | CLASS_NVDEC => {
@@ -3120,6 +3167,10 @@ impl<A: RmAlloc> Table<A> {
                 if result != status::OK {
                     return result;
                 }
+                // hwtest 11: the chid -> TSG map, the GR context pointer (`inst + 0x210/
+                // 0x214`) and the CCSR runlist field, noted from the builder that actually
+                // runs (this one, not `uvm_submit_ce_runlist`).
+                engine.channel_scheduled(gpu, runlist, group.id, channel.id, channel.instance);
             }
             return status::OK;
         }

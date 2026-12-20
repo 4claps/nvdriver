@@ -971,7 +971,9 @@ pub(crate) fn run(
             }
         }
     }
-    let fstat = guard.read(0x10_0e60).unwrap_or(0);
+    // GV100 HUB MMU fault status; absent on pre-Pascal (GM10x PRI timeout), so skip there.
+    let chip = (guard.read(0).unwrap_or(0) >> 20) & 0x1ff;
+    let fstat = if chip >= 0x130 { guard.read(0x10_0e60).unwrap_or(0) } else { 0 };
     if fstat != 0 && fstat != u32::MAX {
         let _ = guard.write(0x10_0e60, 0x8000_0000);
     }

@@ -405,6 +405,25 @@ pub(crate) unsafe fn bar1_p2p_bus_base(gpu_id: u32) -> Option<u64> {
     }
 }
 
+/// GM10x peer window: `owner`'s PCI BAR1 base and size, only with the `force_p2p` GM10x opt-in bit.
+/// With no RM loaded (stock unbinds before nvidia_rs takes the die) BAR1 sits in physical mode
+/// (`0x1704` bit 31 clear) and maps VRAM 1:1 from offset 0 (checked 2026-12-06 on all four dies:
+/// 6400/6400 words equal through BAR1 and PRAMIN). A peer reaches VRAM `[0, bar1_size)` there.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gm10x_peer_bar1(owner: u32) -> Option<(u64, u64)> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let gpus = &(&*ptr).gpus;
+        if gpus.force_p2p & nv_rs_core::rmapi::client::FORCE_P2P_GM10X_BIT == 0 {
+            return None;
+        }
+        Some((gpus.bar1_phys(owner)?, gpus.bar1_size(owner)?))
+    }
+}
+
 /// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
 /// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
 /// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
@@ -1689,11 +1708,11 @@ pub(crate) unsafe fn lookup_channel(
 /// Returns `(va, phys, size)` triples for the 3 global GR circular buffers
 /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) referenced by the saved golden context.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3] {
+pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 5] {
     unsafe {
         (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
-            .map_or([(0, 0, 0); 3], |eng| eng.global_ctx_buffers_phys())
+            .map_or([(0, 0, 0); 5], |eng| eng.global_ctx_buffers_phys())
     }
 }
 
@@ -2776,6 +2795,83 @@ pub(crate) unsafe fn uvm_hw_create_vas(
     Ok(None)
 }
 
+/// hwtest 16 follow-up (stock GM107 mmiotrace): the UVM Maxwell tree helpers
+/// (`uvm_node.rs`): arch gate, the hardware big-page shift, and the VRAM page-table
+/// pages + PRAMIN writes of the 2-level GF100 tree.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_is_maxwell(gpu_id: u32) -> bool {
+    unsafe {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => engine.arch_mode.is_maxwell(),
+            None => false,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_is_maxwell(_gpu_id: u32) -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_big_page_shift(gpu_id: u32) -> u8 {
+    unsafe {
+        match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            Some(engine) => engine.maxwell_big_page_shift(),
+            None => 17,
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_big_page_shift(_gpu_id: u32) -> u8 {
+    17
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_alloc_page(gpu_id: u32, bytes: u64) -> Option<u64> {
+    unsafe {
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)?
+            .uvm_tree_alloc_page(bytes)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_alloc_page(_gpu_id: u32, _bytes: u64) -> Option<u64> {
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_free_page(gpu_id: u32, root: u64, phys: u64, bytes: u64) {
+    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+        engine.uvm_tree_free_page(root, phys, bytes);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_free_page(_gpu_id: u32, _root: u64, _phys: u64, _bytes: u64) {}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_release(gpu_id: u32) {
+    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+        engine.uvm_tree_release();
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_release(_gpu_id: u32) {}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_tree_write64(gpu_id: u32, phys: u64, val: u64) {
+    if let Some(engine) = unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) } {
+        engine.uvm_tree_write64(phys, val);
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_tree_write64(_gpu_id: u32, _phys: u64, _val: u64) {}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_hw_map_range(
     gpu_id: u32,
@@ -3076,6 +3172,19 @@ pub(crate) unsafe fn uvm_hw_map_global_ctx_in_pde3(
 ) -> Result<(), nv_rs_abi::NvStatus> {
     Ok(())
 }
+
+// hwtest 20: bind-path diagnostics from `uvm_node.rs` into the bring-up note sink.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_hw_note(gpu_id: u32, code: u32, value: u32) {
+    unsafe {
+        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
+            eng.note_bringup(code, value);
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn uvm_hw_note(_gpu_id: u32, _code: u32, _value: u32) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {

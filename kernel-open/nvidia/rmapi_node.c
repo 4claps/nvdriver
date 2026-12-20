@@ -1045,7 +1045,7 @@ module_param_named(NVreg_SystemMemoryPoolRetainMB, system_memory_pool_retain_mb,
 static unsigned int force_p2p = 0x11;
 module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
+                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics; 0x1011 = also report P2P on GM10x / Tesla M10)");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
 
 /*

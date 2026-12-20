@@ -362,6 +362,15 @@ impl GpuTable {
             .map(|gpu| gpu.card.reg_address)
             .filter(|&addr| addr != 0)
     }
+    /// PCI BAR1 size of a GPU, if present and non-zero.
+    pub fn bar1_size(&self, gpu_id: u32) -> Option<u64> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .map(|gpu| gpu.card.fb_size)
+            .filter(|&size| size != 0)
+    }
     /// PCI BAR1 physical base address of a GPU, if present and non-zero.
     pub fn bar1_phys(&self, gpu_id: u32) -> Option<u64> {
         self.gpus
@@ -461,6 +470,21 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn pcie_p2p_unsupported(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        if self.force_p2p & crate::rmapi::client::FORCE_P2P_GM10X_BIT != 0 {
+            return false;
+        }
+        // PMC_BOOT_0 architecture [28:24]: 0x11 = GM10x (GM107 0x117, GM108 0x118); GM20x is 0x12.
+        let gm10x = |id: u32| {
+            self.gpus
+                .iter()
+                .flatten()
+                .find(|g| g.card.gpu_id == id)
+                .and_then(|g| g.facts.as_ref())
+                .is_some_and(|f| (f.boot0 >> 24) & 0x1f == 0x11)
+        };
+        gm10x(gpu_a) || gm10x(gpu_b)
     }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
@@ -613,6 +637,29 @@ mod tests {
         assert_eq!(bytes[0], 1);
         assert_eq!(bytes[8], 0xb3);
         assert_eq!(bytes[72 + 8], 0x3d);
+    }
+    #[test]
+    fn gm10x_p2p_off_unless_opted_in() {
+        let mut table = GpuTable::new();
+        for (index, bus) in [0x03u8, 0x04].into_iter().enumerate() {
+            let gpu = Gpu {
+                card: card(bus, index as u32),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(crate::rmapi::gpu::GpuFacts::new(
+                    0x1170_00a2,
+                    0x13bd_10de,
+                    0x1160_10de,
+                    0xa2,
+                )),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(index));
+        }
+        assert!(table.pcie_p2p_unsupported(0x0300, 0x0400));
+        table.force_p2p |= crate::rmapi::client::FORCE_P2P_GM10X_BIT;
+        assert!(!table.pcie_p2p_unsupported(0x0300, 0x0400));
     }
     #[test]
     fn memory_block_size_is_latched() {

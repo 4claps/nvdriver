@@ -1302,6 +1302,17 @@ pub(crate) fn channel_alloc(
         c.err_mem = if err_pa != 0 { err_mem } else { 0 };
         c.privileged = admin;
     }
+    // hwtest 27: the C-side GSP channelAlloc (nv-gsp binary, reached via g.rm_alloc
+    // above) writes RAMFC +0x84 = 0x60400000 (extra bit 30); stock GM107 and nouveau
+    // gk104 chan_ramfc_write both use 0x20400000. Gate bit 30 off for Maxwell at the
+    // writer's call site so the value sticks past schedule time.
+    if matches!(
+        g.boot_id().arch_family(),
+        Some(nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell1)
+            | Some(nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2),
+    ) && (g.mem.rd32(inst + 0x84) & 0x4000_0000) != 0 {
+        g.mem.wr32(inst + 0x84, g.mem.rd32(inst + 0x84) & 0xbfff_ffff);
+    }
     g.objs.chid_set(chid as usize, true);
     if user.len() >= l.cid + 4 {
         fw::wr32(user, l.cid, chid).map_err(e)?;

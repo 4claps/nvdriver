@@ -64,6 +64,7 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
+    fn nv_rs_gm107_clocks() -> u32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
@@ -1768,6 +1769,490 @@ const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
+/// GM107 FECS/GPCCS boot: microseconds until init-complete, or a negative errno.
+const NOTE_LEGACY_CTXSW: u32 = 0x4c47_0007;
+/// PMC_ENABLE (`0x200`) at the two pre-activate stages, to locate where GM107 drops the
+/// copy-engine bits (hwtest 7: CE0 bit 6 and GRCE bit 21 in reset vs stock; the other two
+/// stages are noted in rmapi_engine as 47470074 / 47470075).
+const NOTE_LEGACY_PMC_WARM: u32 = 0x4c47_0008; // first BAR0 read of this bring-up
+const NOTE_LEGACY_PMC_CTXSW: u32 = 0x4c47_0009; // after boot_gm10x_ctxsw
+// hwtest 10: nouveau's GM107 bring-up order (`nvkm_mc_reset` of PFIFO bit 8 + GR bit 12, then
+// `gk104_fifo_init`) run before the FECS ctxsw, since `0x2640` still said "TSG 2" before our
+// first submit in tests 6-10.
+const NOTE_LEGACY_PMC_RESET: u32 = 0x4c47_000a; // 0x200 after the PFIFO/GR mc reset
+const NOTE_LEGACY_PBDMA_ENABLE: u32 = 0x4c47_000b; // 0x204 read back after writing all ones
+const NOTE_LEGACY_PBDMA_MAP: u32 = 0x4c47_000c; // 0x2390 PBDMA0 -> runlist map
+
+/// GM107 GR netlist descriptor (580.178.04 `nv-kernel.o_binary`), carried in `gm20x.fw`.
+/// Stock GM107 runs this one: its FECS code is byte-identical to FECS IMEM dumped under the
+/// stock driver. The earlier pick, 0x114_82b8, has FECS ucode that hangs on a 0x122230/34
+/// handshake GM107 never answers.
+const GM10X_NETLIST: u32 = 0x114_7e08;
+/// Decoded netlist storage: the record declares 74,120 bytes.
+const GM10X_NETLIST_BYTES: usize = 0x1_4000;
+
+struct Gm10xCtxswScratch {
+    ws: nv_rs_core::gpu::firmware_unpack::Workspace,
+    netlist: [u8; GM10X_NETLIST_BYTES],
+}
+
+/// Writes `data` to a Falcon's DMEM and `code` to its IMEM from offset 0 through the
+/// auto-incrementing PIO ports (`+0x1c0/0x1c4` DMEM, `+0x180/0x184` IMEM with one tag per
+/// 256-byte block at `+0x188`), as nouveau `gf100_gr_init_fw` and nvgpu
+/// `gr_gk20a_load_ctxsw_ucode_segments` do for non-secure ctxsw ucode.
+fn falcon_load_nonsecure(
+    guard: &mut LockedGpuRegisters,
+    base: u32,
+    code: &[u8],
+    data: &[u8],
+) -> Result<(), i32> {
+    let word = |bytes: &[u8], off: usize| -> u32 {
+        let mut w = [0u8; 4];
+        for (k, slot) in w.iter_mut().enumerate() {
+            if let Some(&b) = bytes.get(off + k) {
+                *slot = b;
+            }
+        }
+        u32::from_le_bytes(w)
+    };
+    guard.write(base + 0x1c0, 0x0100_0000)?;
+    let mut off = 0;
+    while off < data.len() {
+        guard.write(base + 0x1c4, word(data, off))?;
+        off += 4;
+    }
+    guard.write(base + 0x180, 0x0100_0000)?;
+    for block in 0..code.len().div_ceil(256) {
+        guard.write(base + 0x188, block as u32)?;
+        for j in 0..64 {
+            guard.write(base + 0x184, word(code, block * 256 + j * 4))?;
+        }
+    }
+    Ok(())
+}
+
+/// Sends one FECS ctxsw method the way nouveau `gf100_gr_fecs_ctrl_ctxsw` / nvgpu
+/// `gr_gk20a_submit_fecs_method_op` do: clear `CTXSW_MAILBOX(0)` through its clear register
+/// (`0x409840`), write the data (`0x409500`) and the method (`0x409504`), then poll
+/// `CTXSW_MAILBOX(0)` (`0x409800`) for a non-zero reply (up to 2 ms).
+fn gm10x_fecs_method(guard: &mut LockedGpuRegisters, method: u32, data: u32) -> Result<u32, i32> {
+    guard.write(0x0040_9840, u32::MAX)?;
+    guard.write(0x0040_9500, data)?;
+    guard.write(0x0040_9504, method)?;
+    for _ in 0..100 {
+        let reply = guard.read(0x0040_9800)?;
+        if reply != 0 {
+            return Ok(reply);
+        }
+        unsafe { nv_rs_os_busy_us(20) };
+    }
+    Err(-110)
+}
+
+/// hwtest 10: nouveau's GM107 bring-up order, run before the FECS ctxsw.
+///
+/// 1. PMC reset of PFIFO (bit 8) and GR (bit 12): mask off, mask on, read back. Nouveau's
+///    `gk104_mc_reset[]` lists only FIFO (bit 8) plus PMU (bit 13); bit 12 is the GR bit from
+///    the pre-GK104 tables (`subdev/mc/gf100.c:30`), included here as requested.
+/// 2. `gk104_fifo_init` (`engine/fifo/gk104.c:665-691`): PBDMA enable, per-PBDMA `0x4013c`
+///    mask / `0x40108` INTR ack / `0x4010c` INTREN plus the HCE pair `0x40148`/`0x4014c`,
+///    `0x2254` BAR1 base, `0x2100` PFIFO intr ack, `0x2140` control enable.
+///
+/// Tests 6-10 all saw `0x2640` = `0x10021002` ("TSG 2") before our first submit with the
+/// runlists unschedulable-looking; this is what nouveau leaves behind before any runlist work.
+#[inline(never)]
+/// 29bw: retrain the GPU's PCIe link to 8 GT/s. The die comes to us at 2.5 GT/s: stock
+/// raises the link during its init and drops it back to 2.5 GT/s when it unloads (warm-stock),
+/// and every host and die-to-die copy then ran at the Gen1 x8 ceiling (~1.6 GB/s, 29bv).
+/// Sequence copied from the stock GM107 trace (mmio-mmio2.txt l.309542-309551; nouveau
+/// gk104_pcie_set_link_speed uses the same 0x8c040 field): 0x8b8c0 bit 2 set, 0x8c040 speed
+/// field bits 19:18 = 0 (8 GT/s), trigger bit 0, wait for it to clear, 0x8b8c0 bit 2 restored.
+/// Link status before/after: 0x88088 (PCIe Link Status mirror, speed in bits 19:16).
+fn gm107_pcie_link_gen3(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_void) {
+    const NOTE_PCIE_LNKSTA_BEFORE: u32 = 0x4c47_0020;
+    const NOTE_PCIE_LNKSTA_AFTER: u32 = 0x4c47_0021;
+    const NOTE_PCIE_TRIGGER_POLLS: u32 = 0x4c47_0022;
+    let before = guard.read(0x8_8088).unwrap_or(0);
+    unsafe { nv_rs_bringup_note(pci, NOTE_PCIE_LNKSTA_BEFORE, before) };
+    let b8c0 = guard.read(0x8_b8c0).unwrap_or(0);
+    let _ = guard.write(0x8_b8c0, b8c0 | 0x4);
+    let cfg = guard.read(0x8_c040).unwrap_or(0) & !0x000c_0000;
+    let _ = guard.write(0x8_c040, cfg);
+    let _ = guard.write(0x8_c040, cfg | 0x1);
+    // Stock saw bit 0 clear after ~7.4 ms; bound the wait well past that.
+    let mut polls = 0u32;
+    while polls < 200_000 {
+        if guard.read(0x8_c040).unwrap_or(0) & 0x1 == 0 {
+            break;
+        }
+        polls += 1;
+    }
+    let _ = guard.write(0x8_b8c0, b8c0);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_PCIE_TRIGGER_POLLS, polls);
+        nv_rs_bringup_note(pci, NOTE_PCIE_LNKSTA_AFTER, guard.read(0x8_8088).unwrap_or(0));
+    }
+}
+
+/// GM107: the CPU side of stock's switch to P0 clocks, replayed verbatim from the stock trace
+/// (mmio-mmio2.txt l.309443-309485 voltage, 309605-309712 GPCPLL and the 0x137040 PLL,
+/// 310932-310972 the 0x1370e0 PLL). Stock tears these back down to boot clocks when it
+/// unloads, so after the warm step the dies ran at ~365 MHz effective SM clock; with this
+/// they run at stock's 936 MHz (hwtest 29cy). The memory clock (a PMU script on stock) is
+/// not changed here. Skipped unless the PLLs are in the state stock started from.
+/// Polls: PLL lock = bit 17 of the PLL config; NDIV slide done = 0x1328a0 bit 24 (nvgpu
+/// `trim_gpc_bcast_gpcpll_ndiv_slowdown_debug` `pll_dynramp_done_synced`).
+fn gm107_clocks_up(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_void) {
+    const NOTE_CLK_RESULT: u32 = 0x4c47_0030;
+    const NOTE_CLK_SRC: u32 = 0x4c47_0031;
+    const LOCK: u32 = 0x2_0000;
+    let rd = |g: &mut LockedGpuRegisters, r: u32| g.read(r).unwrap_or(0);
+    let wr = |g: &mut LockedGpuRegisters, r: u32, v: u32| {
+        let _ = g.write(r, v);
+    };
+    let wait = |g: &mut LockedGpuRegisters, r: u32, bit: u32| -> bool {
+        (0..100_000).any(|_| g.read(r).unwrap_or(0) & bit != 0)
+    };
+    let note = |code: u32| unsafe { nv_rs_bringup_note(pci, NOTE_CLK_RESULT, code) };
+    if unsafe { nv_rs_gm107_clocks() } == 0 {
+        return note(0xd15a);
+    }
+    if rd(guard, 0x13_7100) != 0
+        || rd(guard, 0x13_7000) != 0x1_0000
+        || rd(guard, 0x13_7040) != 0x1_0000
+        || rd(guard, 0x13_70e0) != 0x1_0000
+    {
+        return note(0xbad0);
+    }
+    // 1. Voltage: PWM period 0x60, duty -> 0x2e -> 0x46 (bit 31 = latch).
+    wr(guard, 0x2_0340, 0x60);
+    wr(guard, 0x2_0344, 0x8000_002e);
+    unsafe { nv_rs_os_busy_us(300) };
+    wr(guard, 0x2_0340, 0x60);
+    wr(guard, 0x2_0344, 0x8000_0046);
+    unsafe { nv_rs_os_busy_us(1300) };
+    // 2. GPCPLL.
+    for (r, v) in [
+        (0x13_7140, 0x8710_0606),
+        (0x13_7120, 0x3),
+        (0x13_7004, 0x2_1408),
+        (0x13_701c, 0x4100_1d14),
+        (0x13_7014, 0xe600_1e80),
+        (0x13_7010, 0xe24),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_7014, 0xe600_1e80),
+        (0x13_7010, 0xe1a),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_7000, 0x1_0001),
+        (0x13_7000, 0x1_0021),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_7000, LOCK) {
+        return note(0xbad1);
+    }
+    for (r, v) in [
+        (0x13_7000, 0x1_0025),
+        (0x13_7100, 0x1),
+        (0x13_7160, 0x1000_0003),
+        (0x13_7004, 0x1_1408),
+        (0x13_7014, 0xe600_1e80),
+        (0x13_7010, 0xe1a),
+        (0x13_7014, 0xe600_1e00),
+        (0x13_701c, 0x4140_1d14),
+        (0x13_700c, 0x0200_f4f0),
+        (0x13_7004, 0x1_2508),
+        (0x13_701c, 0xc140_1d14),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_28a0, 0x100_0000) {
+        return note(0xbad2);
+    }
+    for (r, v) in [(0x13_700c, 0x0200_f4f4), (0x13_701c, 0x4140_1d14), (0x13_701c, 0x4100_1d14)] {
+        wr(guard, r, v);
+    }
+    // 3. PLL 0x137040.
+    for (r, v) in [
+        (0x13_7148, 0x8120_0202),
+        (0x13_7128, 0x3),
+        (0x13_7044, 0x1_441d),
+        (0x13_7040, 0x1_0001),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_7040, LOCK) {
+        return note(0xbad3);
+    }
+    for (r, v) in [(0x13_7040, 0x1_0005), (0x13_7100, 0x5), (0x13_7168, 0x3000_0003)] {
+        wr(guard, r, v);
+    }
+    // 4. PLL 0x1370e0.
+    for (r, v) in [
+        (0x13_715c, 0x8120_0202),
+        (0x13_713c, 0x3),
+        (0x13_70e4, 0x1_2711),
+        (0x13_70e0, 0x1_0001),
+    ] {
+        wr(guard, r, v);
+    }
+    if !wait(guard, 0x13_70e0, LOCK) {
+        return note(0xbad4);
+    }
+    for (r, v) in [
+        (0x13_70e0, 0x1_0005),
+        (0x13_726c, 0x8120_0002),
+        (0x13_717c, 0x6000_0003),
+        (0x13_717c, 0x6000_0103),
+        (0x13_7270, 0x8120_0301),
+    ] {
+        wr(guard, r, v);
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_CLK_SRC, rd(guard, 0x13_7100)) };
+    note(0x600d);
+}
+
+fn gm107_mc_reset_and_fifo_init(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut core::ffi::c_void,
+) {
+    const PMC_RESET_PFIFO_GR: u32 = 0x0000_1100; // bit 8 = PFIFO, bit 12 = GR
+    let pmc = guard.read(0x200).unwrap_or(0);
+    let _ = guard.write(0x200, pmc & !PMC_RESET_PFIFO_GR);
+    let cleared = guard.read(0x200).unwrap_or(0);
+    let _ = guard.write(0x200, cleared | PMC_RESET_PFIFO_GR);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PMC_RESET, guard.read(0x200).unwrap_or(0));
+    }
+    // hwtest 29o: stock runs with PMC_ENABLE 0xbc35f16d by the golden save (mmio-mmio2.txt
+    // l.304153); ours was 0xf011312c, missing bits 0, 6, 14, 15, 18, 21, 26, 27
+    // (0x0c24c041). FECS's context-load handshake (0x2771 -> 0xdbf: 0x122230 = 0x1e,
+    // poll 0x122234) reads 0xbadf5000 and never completes (29l/29n). Enable the units
+    // stock has on (bit 30, on here and off in stock, is left alone).
+    const STOCK_PMC_EXTRA: u32 = 0x0c24_c041;
+    let pmc_before = guard.read(0x200).unwrap_or(0);
+    let _ = guard.write(0x200, pmc_before | STOCK_PMC_EXTRA);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4747_0e30, pmc_before);
+        nv_rs_bringup_note(pci, 0x4747_0e31, guard.read(0x200).unwrap_or(0));
+    }
+    // Nouveau counts PBDMAs by writing all-ones to the enable register and popping the read
+    // back (`engine/fifo/gk104.c:597-598`), then enables `(1 << n) - 1` (`:672`).
+    let _ = guard.write(0x204, 0xffff_ffff);
+    let enable = guard.read(0x204).unwrap_or(0);
+    let pbdma_nr = usize::min(enable.count_ones() as usize, 8usize);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PBDMA_ENABLE, enable);
+    }
+    let _ = guard.write(0x204, (1u32 << pbdma_nr) - 1u32);
+    for i in 0..pbdma_nr {
+        let base = 0x40100u32 + (i as u32) * 0x2000u32;
+        let ctl = guard.read(base + 0x3c).unwrap_or(0);
+        let _ = guard.write(base + 0x3c, ctl & !0x1000_0100u32);
+        let _ = guard.write(base + 0x08, 0xffff_ffff);
+        let _ = guard.write(base + 0x0c, 0xffff_feff);
+        let _ = guard.write(base + 0x48, 0xffff_ffff);
+        let _ = guard.write(base + 0x4c, 0xffff_ffff);
+    }
+    // Nouveau ORs the BAR1 offset of the user context into `0x2254` (`fifo->user.bar.offset
+    // >> 12`); we keep 0, which is what activate_legacy already writes there.
+    let _ = guard.write(0x2254, 0x1000_0000);
+    let _ = guard.write(0x2100, 0xffff_ffff);
+    let _ = guard.write(0x2140, 0x7fff_ffff);
+    // 29t: the rest of stock's GM107 FIFO init (mmio-mmio2.txt l.304167-304190), copied
+    // verbatim: 0x2528, the PBDMA interrupt enables / timeouts, 0x26a4/0x26ac/0x2a04, 0xe208.
+    for &(reg, val) in GM107_STOCK_FIFO_INIT.iter() {
+        let _ = guard.write(reg, val);
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PBDMA_MAP, guard.read(0x2390).unwrap_or(0));
+    }
+}
+
+/// Stock GM107 FIFO init writes our bring-up did not make (mmio-mmio2.txt l.304167-304190).
+static GM107_STOCK_FIFO_INIT: [(u32, u32); 17] = [
+    (0x2528, 0x8000_0000),
+    (0x4_013c, 0xefef_f6ff), (0x4_0108, 0xffff_ffff), (0x4_010c, 0xffff_f7ff),
+    (0x4_0148, 0xffff_ffff), (0x4_014c, 0xffff_ffff),
+    (0x4_213c, 0xefef_f6ff), (0x4_2108, 0xffff_ffff), (0x4_210c, 0xffff_f7ff),
+    (0x4_2148, 0xffff_ffff), (0x4_214c, 0xffff_ffff),
+    (0x26a4, 0xc242), (0x26ac, 0x100), (0x2a04, 0xbfff_ffff),
+    (0x4_012c, 0xffff), (0x4_212c, 0xffff), (0xe208, 0x600),
+];
+
+/// hwtest 29: decode + stash the GM107 PMU image (bundle 0x11437b8 tag 0x23,
+/// descriptor 0x114f638, 0x1d700 B — the "GM20x PMU LS" image stock boots non-secure
+/// on GM107; every descriptor field matches handoff/stock-pmu-boot.txt). `run_gm107_golden`
+/// picks it up via `gm107_pmu_image_ref` and boots the PMU before the golden replay.
+/// Returns 0 on success, negative on failure (noted by the caller).
+fn unpack_gm107_pmu_image(
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+) -> i32 {
+    use nv_rs_core::gpu::firmware_unpack;
+
+    const PMU_IMAGE_DESCRIPTOR: u32 = 0x114_f638;
+    const PMU_IMAGE_BYTES: usize = 0x1_d700;
+
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+    }
+    struct ScratchGuard(*mut core::ffi::c_void);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0) };
+        }
+    }
+
+    struct Scratch {
+        ws: firmware_unpack::Workspace,
+        image: [u8; PMU_IMAGE_BYTES],
+    }
+
+    let record = match pack.descriptor(PMU_IMAGE_DESCRIPTOR) {
+        Some(r) => r,
+        None => return -2,
+    };
+    let ptr = unsafe {
+        nv_rs_clock_store_alloc(core::mem::size_of::<Scratch>())
+    };
+    if ptr.is_null() {
+        return -12;
+    }
+    let _free = ScratchGuard(ptr);
+    let scratch = unsafe { &mut *ptr.cast::<Scratch>() };
+    let bytes = match firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        &mut scratch.image,
+        &mut scratch.ws,
+        firmware_unpack::Limits {
+            max_output: PMU_IMAGE_BYTES,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    ) {
+        Ok(unpacked) => unpacked.bytes(),
+        Err(_) => return -22,
+    };
+    let src = match scratch.image.get(..bytes) {
+        Some(s) => s,
+        None => return -22,
+    };
+    crate::rmapi_engine::stash_gm107_pmu_image(src);
+    0
+}
+
+/// GM107 has no ACR, so its FECS and GPCCS run the ctxsw ucode of the GM10x GR netlist
+/// loaded non-secure: regions 0/1 are FECS data/code, 2/3 GPCCS data/code. Once FECS reports
+/// init-complete (`CTXSW_MAILBOX(0)` bit 0), sets the ctxsw watchdog (method `0x21`) and asks
+/// for the GR context image size (method `0x10`). Returns (microseconds to init-complete,
+/// image size).
+#[inline(never)]
+fn boot_gm10x_ctxsw(
+    guard: &mut LockedGpuRegisters,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+) -> Result<(u32, u32), i32> {
+    use nv_rs_core::gpu::{
+        firmware_unpack::{self, Limits},
+        gr_netlist,
+    };
+
+    unsafe extern "C" {
+        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+    }
+    struct ScratchGuard(*mut core::ffi::c_void);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.0) };
+        }
+    }
+
+    let record = pack.descriptor(GM10X_NETLIST).ok_or(-2)?;
+    let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<Gm10xCtxswScratch>()) };
+    if ptr.is_null() {
+        return Err(-12);
+    }
+    let _free = ScratchGuard(ptr);
+    let scratch = unsafe { &mut *ptr.cast::<Gm10xCtxswScratch>() };
+    let bytes = firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        &mut scratch.netlist,
+        &mut scratch.ws,
+        Limits {
+            max_output: GM10X_NETLIST_BYTES,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .map_err(|_| -22)?
+    .bytes();
+    let decoded = scratch.netlist.get(..bytes).ok_or(-22)?;
+    let netlist = gr_netlist::Netlist::parse(
+        decoded,
+        gr_netlist::Limits {
+            max_bytes: bytes,
+            max_regions: 4096,
+        },
+    )
+    .map_err(|_| -22)?;
+    let region = |id: u32| netlist.get(id).map(|r| r.bytes).ok_or(-22);
+    // Hand the decoded netlist to `activate_legacy` (which owns the VRAM allocator)
+    // so it can replay regions 4/5/6/7 and save the golden context (FECS `0x09`).
+    crate::rmapi_engine::stash_gm107_netlist(decoded);
+    let (fecs_data, fecs_code) = (region(0)?, region(1)?);
+    let (gpccs_data, gpccs_code) = (region(2)?, region(3)?);
+
+    const GM107_STOCK_GR_HW_INIT_ON: bool = true; // 29ac: full stock block
+    if GM107_STOCK_GR_HW_INIT_ON {
+        // 29ad bisect: skip the GR debug/config words 0x400080..0x400090.
+        const SKIP: [u32; 4] = [0x40_0080, 0x40_0088, 0x40_008c, 0x40_0090];
+        for &(reg, val) in GM107_STOCK_GR_HW_INIT.iter() {
+            if SKIP.contains(&reg) {
+                continue;
+            }
+            guard.write(reg, val)?;
+        }
+    }
+    for &(reg, val) in GM107_STOCK_GR_GATING.iter() {
+        guard.write(reg, val)?;
+    }
+    guard.write(0x0000_0260, 0)?;
+    falcon_load_nonsecure(guard, 0x0040_9000, fecs_code, fecs_data)?;
+    falcon_load_nonsecure(guard, 0x0041_a000, gpccs_code, gpccs_data)?;
+    guard.write(0x0000_0260, 1)?;
+    // Clear CTXSW_MAILBOX(0) and both DMACTLs, then start GPCCS and FECS.
+    guard.write(0x0040_9840, u32::MAX)?;
+    guard.write(0x0041_a10c, 0)?;
+    guard.write(0x0040_910c, 0)?;
+    guard.write(0x0041_a100, 2)?;
+    guard.write(0x0040_9100, 2)?;
+    let mut waited = 0u32;
+    while guard.read(0x0040_9800)? & 1 == 0 {
+        if waited >= 2_000_000 {
+            return Err(-110);
+        }
+        unsafe { nv_rs_os_busy_us(20) };
+        waited += 20;
+    }
+    // The watchdog method has no reply; send it and clear the mailbox again.
+    guard.write(0x0040_9840, u32::MAX)?;
+    guard.write(0x0040_9500, 0x3fff_ffff)?; // 29aa: stock value (was nouveau 0x7fffffff)
+    guard.write(0x0040_9504, 0x21)?;
+    let image_size = gm10x_fecs_method(guard, 0x10, 0)?;
+    // 29aa: stock also asks for the zcull (0x16) and PM (0x25) image sizes before any bind
+    // (mmio-mmio2.txt l.318922/318929); the FECS method history in DMEM showed we skipped them.
+    let _ = gm10x_fecs_method(guard, 0x16, 0);
+    let _ = gm10x_fecs_method(guard, 0x25, 0);
+    Ok((waited, image_size))
+}
 
 struct LegacyAcrScratch {
     ws: nv_rs_core::gpu::firmware_unpack::Workspace,
@@ -3162,6 +3647,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // Warm-stock PMC_ENABLE: the first BAR0 read of this bring-up, before any of our writes.
+    // hwtest 7 ended with CE0 (bit 6) and GRCE (bit 21) in reset; this says whether they
+    // were already down when we took the die over from the harness's warm stock.
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PMC_WARM, guard.read(0x200).unwrap_or(0)) };
+
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
@@ -3278,6 +3768,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
+        let mut gm10x_image_size: Option<u32> = None;
         match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
             Ok(plan) => {
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
@@ -3299,6 +3790,37 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             Err(_) => {
                 // GM107/GM108: ACR not supported (`0x56`), proceed cleanly without ACR.
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, 0) };
+                // GM107: boot FECS/GPCCS non-secure from the GM10x netlist, so the image-size
+                // discovery below gets an answer.
+                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+                    if let Ok(loaded) = &legacy_fw {
+                        if let Ok(pack) = loaded.pack() {
+                            // hwtest 10: nouveau's order - `nvkm_mc_reset` of PFIFO (bit 8) and
+                            // GR (bit 12), then `gk104_fifo_init` - before the FECS ctxsw.
+                            gm107_mc_reset_and_fifo_init(&mut guard, pci);
+                            gm107_pcie_link_gen3(&mut guard, pci);
+                            let result = match boot_gm10x_ctxsw(&mut guard, &pack) {
+                                Ok((us, size)) => {
+                                    gm10x_image_size = Some(size);
+                                    us
+                                }
+                                Err(error) => error as u32,
+                            };
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_CTXSW, result) };
+                            // Decode + stash the PMU image (descriptor 0x114f638) for the
+                            // memory-clock switch at the end of run_gm107_golden.
+                            unsafe {
+                                nv_rs_bringup_note(
+                                    pci,
+                                    0x4747_0d18,
+                                    unpack_gm107_pmu_image(&pack) as u32,
+                                );
+                            }
+                            let pmc_after_ctxsw = guard.read(0x200).unwrap_or(0);
+                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PMC_CTXSW, pmc_after_ctxsw) };
+                        }
+                    }
+                }
             }
         }
 
@@ -3320,10 +3842,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let fecs_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-        let main_ctx_size = if fecs_size >= 0x1000
+        //    GM107 already asked its non-secure FECS (`boot_gm10x_ctxsw`); its golden context
+        //    is generated later (`run_gm107_golden`), so it sends no further method here.
+        let fecs_size = match gm10x_image_size {
+            Some(size) => size,
+            None => {
+                let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
+                    pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+                    0,
+                );
+                exec_legacy_mmio_ops(&mut guard, &fecs_ops)?
+            }
+        };
+        let main_ctx_size = if gm10x_image_size.is_some() && fecs_size >= 0x1000 {
+            u64::from(fecs_size)
+        } else if fecs_size >= 0x1000
             && fecs_size != u32::MAX
             && (fecs_size & 0xffff_0000) != 0xbadf_0000
         {
@@ -3357,6 +3890,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             return Err(err);
         }
     };
+    // Stock raises the clocks after its golden context too.
+    if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107 {
+        gm107_clocks_up(&mut guard, pci);
+    }
 
     drop(guard);
 
@@ -4033,3 +4570,423 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
     }
 }
+
+/// 29y: stock GM107 GR clock-gating block (BLCG/SLCG), mmio-mmio2.txt l.304010-304128, verbatim.
+/// Stock writes it before the ctxsw falcons load; it includes GPCCS 0x41a890/0x41a8b0/0x41a894.
+static GM107_STOCK_GR_GATING: [(u32, u32); 119] = [
+    (0x4041f0, 0x00004046),
+    (0x409890, 0x00000045),
+    (0x4098b0, 0x0000007f),
+    (0x407000, 0x00004041),
+    (0x405bf0, 0x00004044),
+    (0x4078c0, 0x00000042),
+    (0x406000, 0x00004044),
+    (0x405860, 0x00004042),
+    (0x40590c, 0x00004044),
+    (0x408040, 0x00004044),
+    (0x408810, 0x00004042),
+    (0x408818, 0x00004042),
+    (0x408a80, 0x00004042),
+    (0x408a88, 0x00004042),
+    (0x408a90, 0x00004042),
+    (0x408a98, 0x00004042),
+    (0x408aa0, 0x00004042),
+    (0x408aa8, 0x00004042),
+    (0x4089a8, 0x00004042),
+    (0x4089b0, 0x00000042),
+    (0x4089b8, 0x00004042),
+    (0x41a890, 0x00000042),
+    (0x41a8b0, 0x0000007f),
+    (0x418c70, 0x00004044),
+    (0x418cf0, 0x00004044),
+    (0x419020, 0x00004042),
+    (0x419038, 0x00000042),
+    (0x418898, 0x00000042),
+    (0x419a40, 0x00004042),
+    (0x419a48, 0x00004042),
+    (0x419a50, 0x00004042),
+    (0x419a58, 0x00004042),
+    (0x419a60, 0x00004042),
+    (0x419a68, 0x00004042),
+    (0x419a70, 0x00004042),
+    (0x419a78, 0x00004042),
+    (0x419a80, 0x00004042),
+    (0x419cd4, 0x00000002),
+    (0x419cdc, 0x00000002),
+    (0x419c70, 0x00004045),
+    (0x419fd0, 0x00000044),
+    (0x419fd8, 0x00000045),
+    (0x419fe0, 0x00000044),
+    (0x419fe8, 0x00000042),
+    (0x419ff0, 0x00000045),
+    (0x419ff8, 0x00000002),
+    (0x419f90, 0x00000002),
+    (0x418500, 0x00004044),
+    (0x418608, 0x00004042),
+    (0x418688, 0x00004042),
+    (0x418718, 0x00000042),
+    (0x418828, 0x00000044),
+    (0x418bbc, 0x00004042),
+    (0x418970, 0x00004042),
+    (0x418d70, 0x00004044),
+    (0x418f0c, 0x00004044),
+    (0x418e0c, 0x00004044),
+    (0x419868, 0x00000042),
+    (0x41be28, 0x00000042),
+    (0x41bfe8, 0x00004044),
+    (0x41bed0, 0x00004044),
+    (0x13c820, 0x0001007f),
+    (0x13cbe0, 0x00000042),
+    (0x4041f4, 0x00000002),
+    (0x409894, 0x00000000),
+    (0x407004, 0x00000000),
+    (0x4078c4, 0x00000000),
+    (0x406004, 0x00000000),
+    (0x405864, 0x00000000),
+    (0x405910, 0xfffffff0),
+    (0x408044, 0x00000000),
+    (0x408814, 0x00000000),
+    (0x40881c, 0x00000000),
+    (0x408a84, 0x00000000),
+    (0x408a8c, 0x00000000),
+    (0x408a94, 0x00000000),
+    (0x408a9c, 0x00000000),
+    (0x408aa4, 0x00000000),
+    (0x408aac, 0x00000000),
+    (0x4089ac, 0x00000000),
+    (0x408a24, 0x00000000),
+    (0x41a894, 0x00000000),
+    (0x418c74, 0xffffffc0),
+    (0x418cf4, 0xfffffffe),
+    (0x419024, 0x000001fe),
+    (0x41889c, 0x00000000),
+    (0x419d64, 0x00000000),
+    (0x419a44, 0x00000000),
+    (0x419a4c, 0x00000000),
+    (0x419a54, 0x00000000),
+    (0x419a5c, 0x00000000),
+    (0x419a64, 0x00000000),
+    (0x419a6c, 0x00000000),
+    (0x419a74, 0x00000000),
+    (0x419a7c, 0x00000000),
+    (0x419a84, 0x00000000),
+    (0x419cd8, 0x00000000),
+    (0x419ce0, 0x00000000),
+    (0x419c74, 0x0000001e),
+    (0x419fd4, 0x00000000),
+    (0x419fdc, 0x00000000),
+    (0x419fe4, 0x00000000),
+    (0x419ff4, 0x00000000),
+    (0x419ffc, 0x00000000),
+    (0x418504, 0x0001fffe),
+    (0x41860c, 0x00000000),
+    (0x41868c, 0x00000000),
+    (0x41871c, 0x00000000),
+    (0x418388, 0x00000000),
+    (0x41882c, 0x00000000),
+    (0x418bc0, 0x00000004),
+    (0x418974, 0x00000028),
+    (0x418d74, 0xffffffe0),
+    (0x418f10, 0xffffffe0),
+    (0x418e10, 0xfffffffe),
+    (0x41986c, 0x00001fc4),
+    (0x41be2c, 0x04135fc0),
+    (0x41bfec, 0xfffffff0),
+    (0x41bed4, 0xfffffffe),
+];
+
+/// 29ac: stock GM107 GR hardware init before the ctxsw falcons load, mmio-mmio2.txt
+/// l.303291-303603, verbatim (PMU 0x10a004 write dropped). Includes the GPC MMU setup
+/// (0x418880.. and the 0x4188b4/0x4188b8 write/read scratch pages near the top of VRAM,
+/// above the range our allocator uses), GR config words, interrupt and exception enables.
+static GM107_STOCK_GR_HW_INIT: [(u32, u32); 289] = [
+    (0x400500, 0x00000000),
+    (0x418880, 0x00000000),
+    (0x418890, 0x00000000),
+    (0x418894, 0x00000000),
+    (0x4188b4, 0x01ff6600),
+    (0x4188b8, 0x01ff6800),
+    (0x40880c, 0x00000000),
+    (0x408910, 0x00000000),
+    (0x408984, 0x00000000),
+    (0x41a8a0, 0x00000000),
+    (0x400080, 0x003003c2),
+    (0x400088, 0x0001bfe7),
+    (0x40008c, 0x00060000),
+    (0x400090, 0x00000030),
+    (0x40013c, 0x003901f3),
+    (0x400140, 0x00000100),
+    (0x400144, 0x00000000),
+    (0x400148, 0x00000110),
+    (0x400138, 0x00000000),
+    (0x400130, 0x00000000),
+    (0x400134, 0x00000000),
+    (0x400124, 0x00000002),
+    (0x40415c, 0x00000000),
+    (0x404170, 0x00000000),
+    (0x4041b4, 0x00000000),
+    (0x404488, 0x00000000),
+    (0x40448c, 0x00000000),
+    (0x407808, 0x00000000),
+    (0x406024, 0x00000000),
+    (0x405844, 0x00ffffff),
+    (0x405850, 0x00000000),
+    (0x405900, 0x00000000),
+    (0x405908, 0x00000000),
+    (0x40803c, 0x00000010),
+    (0x407010, 0x00000000),
+    (0x407040, 0x40440424),
+    (0x407048, 0x0000000a),
+    (0x405b44, 0x00000000),
+    (0x405b50, 0x00000000),
+    (0x418408, 0x00000000),
+    (0x4184a0, 0x00000000),
+    (0x418604, 0x00000000),
+    (0x418680, 0x00000000),
+    (0x418714, 0x00000000),
+    (0x418384, 0x00000000),
+    (0x418388, 0x00000000),
+    (0x418814, 0x00000000),
+    (0x418818, 0x00000000),
+    (0x41881c, 0x00000000),
+    (0x418b04, 0x00000000),
+    (0x4188c8, 0x00000000),
+    (0x4188cc, 0x00000000),
+    (0x4188d0, 0x00010000),
+    (0x4188d4, 0x00010201),
+    (0x418910, 0x00010001),
+    (0x418914, 0x00000301),
+    (0x418918, 0x00800000),
+    (0x418930, 0x00000000),
+    (0x418934, 0x00000000),
+    (0x418980, 0x77777770),
+    (0x418984, 0x77777777),
+    (0x418988, 0x77777777),
+    (0x41898c, 0x77777777),
+    (0x418c04, 0x00000000),
+    (0x418c88, 0x00000000),
+    (0x418d00, 0x00000000),
+    (0x418f00, 0x00000400),
+    (0x418f08, 0x00000000),
+    (0x418e08, 0x00000000),
+    (0x41900c, 0x00000000),
+    (0x419018, 0x00000000),
+    (0x418884, 0x00000000),
+    (0x419dc4, 0x00000000),
+    (0x419dc8, 0x00000501),
+    (0x419dd0, 0x00000000),
+    (0x419dd4, 0x00000100),
+    (0x419dd8, 0x00000001),
+    (0x419ddc, 0x00000002),
+    (0x419de0, 0x00000001),
+    (0x419d0c, 0x00000000),
+    (0x419d10, 0x00000014),
+    (0x419ab0, 0x00000000),
+    (0x419ab8, 0x000000e7),
+    (0x419abc, 0x00000000),
+    (0x419acc, 0x000000ff),
+    (0x419ac0, 0x00000000),
+    (0x419aa8, 0x00000000),
+    (0x419aac, 0x00000000),
+    (0x419ad0, 0x00000000),
+    (0x419ad4, 0x00000000),
+    (0x419ae0, 0x00000000),
+    (0x419ae4, 0x00000000),
+    (0x419af0, 0x00000000),
+    (0x419af4, 0x00000000),
+    (0x419af8, 0x00000000),
+    (0x419afc, 0x00000000),
+    (0x419900, 0x000000ff),
+    (0x41980c, 0x00000010),
+    (0x419844, 0x00000000),
+    (0x419838, 0x000000ff),
+    (0x419850, 0x00000004),
+    (0x419854, 0x00000000),
+    (0x419858, 0x00000000),
+    (0x419894, 0x00100401),
+    (0x419898, 0x00100401),
+    (0x41989c, 0x00100401),
+    (0x419c98, 0x00000000),
+    (0x419cc0, 0x00000000),
+    (0x419cc4, 0x00000000),
+    (0x419c0c, 0x00000000),
+    (0x419e30, 0x000000ff),
+    (0x419e00, 0x00000000),
+    (0x419ea0, 0x00000000),
+    (0x419ee4, 0x00000000),
+    (0x419ea4, 0x00000100),
+    (0x419ea8, 0x01000000),
+    (0x419ee8, 0x00000091),
+    (0x419eb4, 0x00000000),
+    (0x419ebc, 0x00000000),
+    (0x419ec0, 0x00000000),
+    (0x419edc, 0x000c1810),
+    (0x419ed8, 0x00000000),
+    (0x419ee0, 0x00000000),
+    (0x419f74, 0x00005155),
+    (0x419f80, 0x00000000),
+    (0x419f84, 0x00000000),
+    (0x419f88, 0x00000000),
+    (0x419f8c, 0x00000000),
+    (0x419ccc, 0x00000000),
+    (0x419cd0, 0x00000000),
+    (0x419c80, 0x3f006022),
+    (0x419c88, 0x00000000),
+    (0x41be50, 0x000000ff),
+    (0x41be04, 0x00000000),
+    (0x41be08, 0x00000004),
+    (0x41be0c, 0x00000008),
+    (0x41be10, 0x0e3b8bc7),
+    (0x41be14, 0x00000000),
+    (0x41be18, 0x00000000),
+    (0x41be3c, 0x00100401),
+    (0x41be40, 0x00100401),
+    (0x41be44, 0x00100401),
+    (0x41be48, 0x00100401),
+    (0x41be4c, 0x00100401),
+    (0x41bfd4, 0x00800000),
+    (0x41bfdc, 0x00000000),
+    (0x41becc, 0x00000000),
+    (0x408890, 0x000000ff),
+    (0x408850, 0x00000004),
+    (0x408878, 0x00c81603),
+    (0x40887c, 0x80543432),
+    (0x408880, 0x0010581e),
+    (0x408884, 0x00001205),
+    (0x408974, 0x000000ff),
+    (0x408914, 0x00000000),
+    (0x408918, 0x00000000),
+    (0x40891c, 0x00000000),
+    (0x408920, 0x00000000),
+    (0x408924, 0x00000000),
+    (0x408928, 0x00000000),
+    (0x40892c, 0x00000000),
+    (0x408930, 0x00000000),
+    (0x408950, 0x00000000),
+    (0x408954, 0x0000ffff),
+    (0x408958, 0x00000034),
+    (0x40895c, 0x8531a003),
+    (0x408960, 0x0561985a),
+    (0x408964, 0x04e15c4f),
+    (0x408968, 0x02808833),
+    (0x40896c, 0x01f02438),
+    (0x408970, 0x00012c00),
+    (0x408988, 0x08040201),
+    (0x40898c, 0x80402010),
+    (0x419e5c, 0x00000000),
+    (0x419e58, 0x00000000),
+    (0x419ed8, 0x80000f90),
+    (0x419ee0, 0x0feef37a),
+    (0x419ee0, 0x11111111),
+    (0x419ee0, 0x24924911),
+    (0x419ee0, 0x00000049),
+    (0x419ee0, 0x00000000),
+    (0x419ad0, 0x00000000),
+    (0x419ad4, 0x0feef37a),
+    (0x419ad4, 0x11111111),
+    (0x419ad4, 0x24924911),
+    (0x419ad4, 0x00000049),
+    (0x419ad4, 0x00000000),
+    (0x419ae0, 0x00000000),
+    (0x419ae4, 0x0feef37a),
+    (0x419ae4, 0x11111111),
+    (0x419ae4, 0x24924911),
+    (0x419ae4, 0x00000049),
+    (0x419ae4, 0x00000000),
+    (0x419af0, 0xfc000f90),
+    (0x419af4, 0x0feef37a),
+    (0x419af4, 0x11111111),
+    (0x419af4, 0x24924911),
+    (0x419af4, 0x00000049),
+    (0x419af4, 0x00000000),
+    (0x419af8, 0x00000000),
+    (0x419afc, 0x0feef37a),
+    (0x419afc, 0x11111111),
+    (0x419afc, 0x24924911),
+    (0x419afc, 0x00000049),
+    (0x419afc, 0x00000000),
+    (0x503018, 0x00000001),
+    (0x418980, 0x00043210),
+    (0x418984, 0x00000000),
+    (0x418988, 0x00000000),
+    (0x41898c, 0x00000000),
+    (0x500914, 0x00000105),
+    (0x500910, 0x00040005),
+    (0x500918, 0x0019999a),
+    (0x41bfd4, 0x0019999a),
+    (0x4188ac, 0x00000002),
+    (0x408850, 0x00000002),
+    (0x408958, 0x00000032),
+    (0x400500, 0x00010001),
+    (0x400100, 0xffffffff),
+    (0x40013c, 0xffffffff),
+    (0x400124, 0x00000002),
+    (0x409c24, 0x000e0000),
+    (0x404000, 0xc0000000),
+    (0x404600, 0xc0000000),
+    (0x408030, 0xc0000000),
+    (0x406018, 0xc0000000),
+    (0x404490, 0xc0000000),
+    (0x407020, 0x40000000),
+    (0x405840, 0xc0000000),
+    (0x405844, 0x00ffffff),
+    (0x419cc0, 0x00000008),
+    (0x50448c, 0xc0000000),
+    (0x504c8c, 0xc0000000),
+    (0x50548c, 0xc0000000),
+    (0x505c8c, 0xc0000000),
+    (0x50648c, 0xc0000000),
+    (0x503038, 0xc0000000),
+    (0x503238, 0xc0000000),
+    (0x500420, 0xc0000000),
+    (0x500900, 0xc0000000),
+    (0x500824, 0xc0000000),
+    (0x501028, 0xc0000000),
+    (0x504508, 0xffffffff),
+    (0x50450c, 0xffffffff),
+    (0x504224, 0xc0000000),
+    (0x500084, 0xc0000000),
+    (0x504430, 0xc0000000),
+    (0x50464c, 0x00000005),
+    (0x504d08, 0xffffffff),
+    (0x504d0c, 0xffffffff),
+    (0x504a24, 0xc0000000),
+    (0x500084, 0xc0000000),
+    (0x504c30, 0xc0000000),
+    (0x504e4c, 0x00000005),
+    (0x505508, 0xffffffff),
+    (0x50550c, 0xffffffff),
+    (0x505224, 0xc0000000),
+    (0x500084, 0xc0000000),
+    (0x505430, 0xc0000000),
+    (0x50564c, 0x00000005),
+    (0x505d08, 0xffffffff),
+    (0x505d0c, 0xffffffff),
+    (0x505a24, 0xc0000000),
+    (0x500084, 0xc0000000),
+    (0x505c30, 0xc0000000),
+    (0x505e4c, 0x00000005),
+    (0x506508, 0xffffffff),
+    (0x50650c, 0xffffffff),
+    (0x506224, 0xc0000000),
+    (0x500084, 0xc0000000),
+    (0x506430, 0xc0000000),
+    (0x50664c, 0x00000005),
+    (0x502c90, 0xffffffff),
+    (0x502c94, 0xffffffff),
+    (0x410144, 0x40000000),
+    (0x410070, 0x40000000),
+    (0x410204, 0xffffffff),
+    (0x410208, 0xffffffff),
+    (0x410544, 0x40000000),
+    (0x410470, 0x40000000),
+    (0x410604, 0xffffffff),
+    (0x410608, 0xffffffff),
+    (0x400108, 0xffffffff),
+    (0x400138, 0xffffffff),
+    (0x400118, 0xffffffff),
+    (0x400130, 0xffffffff),
+    (0x40011c, 0xffffffff),
+    (0x400134, 0xffffffff),
+    (0x400054, 0x2c350f63),
+];

@@ -1367,6 +1367,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             if bind_st != NvStatus::OK {
                 return bind_st.0;
             }
+            unsafe {
+                crate::rmapi_node::uvm_hw_note(
+                    gpu_id,
+                    crate::uvm_node::NOTE_BIND_FFI_RAN,
+                    user_channel & 0xffff,
+                );
+            }
             if n > 0 {
                 if let Some((_, _, pde3, _)) = iface.vas_hw_info(va_space) {
                     if gpu_id != 0 && pde3 != 0 {
@@ -1378,6 +1385,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                         }
                     }
                 }
+            }
+            // hwtest 19: on Maxwell the channel's VA space is a v1 tree (pde3 == 0 above),
+            // so the GV100 mmu_v2 global-CB map is skipped and FECS stalls on the switch-in
+            // fetching the golden image's CB VAs through this channel's space. Map them
+            // into the tree instead (idempotent via `globals_mapped`).
+            if gpu_id != 0 {
+                crate::uvm_node::ensure_globals_mapped(user_client, gpu_id);
             }
         }
         NvStatus::OK.0
