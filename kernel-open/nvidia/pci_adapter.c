@@ -153,6 +153,8 @@ struct nv_rs_pci {
     unsigned int dma_bits;
     unsigned int dma_users;
     bool dma_widen_warned;
+    void *flush_cpu;
+    u64 flush_dma;
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct task_struct *pm_resuming_task;
     struct task_struct *pm_resuming_rt_task;
@@ -271,8 +273,36 @@ out:
     mutex_unlock(&peer_map_lock);
     return error;
 }
+int nv_rs_pci_flush_page(struct nv_rs_pci *p, u64 *dma_out)
+{
+    int error = 0;
+    if (!p || !dma_out)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (!p->flush_cpu) {
+        dma_addr_t dma = 0;
+        void *cpu = dma_alloc_coherent(&p->pdev->dev, PAGE_SIZE, &dma, GFP_KERNEL);
+        if (!cpu)
+            error = -ENOMEM;
+        else {
+            p->flush_cpu = cpu;
+            p->flush_dma = dma;
+        }
+    }
+    if (!error)
+        *dma_out = p->flush_dma;
+    mutex_unlock(&p->access);
+    return error;
+}
 #else
 static void nv_rs_pci_peer_unmap(struct nv_rs_pci *p) { (void)p; }
+int nv_rs_pci_flush_page(struct nv_rs_pci *p, u64 *dma_out)
+{
+    (void)p; (void)dma_out;
+    return -EOPNOTSUPP;
+}
 int nv_rs_pci_peer_bar_dma(struct nv_rs_pci *local, struct nv_rs_pci *owner, unsigned int bar,
                            unsigned int limit_bits, u64 *dma_out)
 {
@@ -292,6 +322,10 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1_wc) iounmap(p->bar1_wc);
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+    if (p->flush_cpu)
+        dma_free_coherent(&p->pdev->dev, PAGE_SIZE, p->flush_cpu, (dma_addr_t)p->flush_dma);
+#endif
     pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {

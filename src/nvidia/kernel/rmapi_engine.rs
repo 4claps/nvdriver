@@ -656,6 +656,7 @@ const NOTE_GM107_IDLE_POST: u32 = 0x4747_002a; // wait_gr_idle after unload
 // when the golden bailed early.
 const NOTE_GM107_TAIL_GR_FIFO: u32 = 0x4747_002b; // 0x400500 (expect 0x00010001)
 const NOTE_GM107_TAIL_DISABLE: u32 = 0x4747_002c; // 0x400100
+const NOTE_GM10X_FLUSH_PAGE: u32 = 0x4747_00fa; // sysmem flush page not programmed: error
 const NOTE_GM107_TAIL_INTR: u32 = 0x4747_002d; // 0x40013c (stock 0x003901f3)
 const NOTE_GM107_TAIL_FECS_CTRL: u32 = 0x4747_002e; // 0x409c24 (stock 0x000e0000)
 const NOTE_GM107_TAIL_PFIFO: u32 = 0x4747_002f; // 0x2140 (left 0: we poll)
@@ -1274,6 +1275,26 @@ impl LiveEngine {
         for rl in self.uvm_rl_entries.iter_mut() {
             rl.clear_and_free();
         }
+    }
+
+    /// Points `NV_PFB_NISO_FLUSH_SYSMEM_ADDR` (`0x100c10`, address >> 8) at a coherent page this
+    /// binding owns, as `kmemsysProgramSysmemFlushBuffer_GM107` does (one register, the address
+    /// below 40 bits; see `ga10x_gsp::setup_sysmem_flush`). Without it a GM10x die keeps the page
+    /// the stock warm-up programmed and freed: each sysmem flush then reads freed memory, and in a
+    /// translated IOMMU domain faults (`DMAR ... PTE Read access is not set`, 2026-12-19).
+    /// Best effort: a failed allocation leaves the register as it was and says so.
+    #[inline(never)]
+    fn program_gm10x_sysmem_flush(&mut self) {
+        unsafe extern "C" {
+            fn nv_rs_pci_flush_page(pci: *mut c_void, dma_out: *mut u64) -> i32;
+        }
+        let mut dma = 0u64;
+        let error = unsafe { nv_rs_pci_flush_page(self.pci, &mut dma) };
+        if error != 0 || dma >> 40 != 0 {
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_GM10X_FLUSH_PAGE, error as u32) };
+            return;
+        }
+        self.wr32(0x10_0c10, (dma >> 8) as u32);
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -5629,6 +5650,7 @@ impl LiveEngine {
         // leaves 0x10000000 here.
         if self.arch_mode.is_maxwell() {
             self.wr32(0x2254, 0x1000_0000);
+            self.program_gm10x_sysmem_flush();
         }
         // GM107 golden GR context: replay the GM10x netlist register lists (regions
         // 4/5/6/7) onto the bound scratch context and save it with FECS method 0x09

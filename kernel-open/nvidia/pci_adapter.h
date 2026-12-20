@@ -36,6 +36,9 @@ void nv_rs_pci_pm_runtime_err_stop(struct nv_rs_pci *pci);
 int nv_rs_pci_negotiate_dma(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_dma_acquire(struct nv_rs_pci *pci, unsigned int bits);
 int nv_rs_pci_widen_dma(struct nv_rs_pci *pci, unsigned int bits);
+/* A 4 KiB coherent page the GPU's sysmem flush (NV_PFB_NISO_FLUSH_SYSMEM_ADDR) may read, allocated
+ * on first use and kept until the binding is released (after bus mastering is off). */
+int nv_rs_pci_flush_page(struct nv_rs_pci *pci, u64 *dma_out);
 /* P2P without a usable BAR address: the address at which `local` reaches BAR `bar` of `owner`, from
  * dma_map_resource on `local` (behind a translating IOMMU an IOVA below `local`'s DMA mask; in an
  * identity domain the bus address itself). -ERANGE when it does not fit in `limit_bits` (logged once
