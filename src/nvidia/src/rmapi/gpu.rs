@@ -7930,7 +7930,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             _ => (None, false),
         };
         let _huge = memory::HugePageScope::enter(
-            self.gpus.facts(device.gpu_id).is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
+            self.gpus
+                .facts(device.gpu_id)
+                .is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
         );
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -8072,7 +8074,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
         let _huge = memory::HugePageScope::enter(
-            self.gpus.facts(device.gpu_id).is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
+            self.gpus
+                .facts(device.gpu_id)
+                .is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
         );
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
@@ -8269,7 +8273,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
         let _huge = memory::HugePageScope::enter(
-            self.gpus.facts(device.gpu_id).is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
+            self.gpus
+                .facts(device.gpu_id)
+                .is_none_or(|f| memory::arch_has_huge_pages(f.arch()[0])),
         );
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
