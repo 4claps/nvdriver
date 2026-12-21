@@ -7,8 +7,12 @@
 void nv_rs_log_gm10x_peer_map(u32 gpu, u64 va, u64 vram, u64 len, u64 mapped);
 void nv_rs_log_gm10x_peer_map(u32 gpu, u64 va, u64 vram, u64 len, u64 mapped)
 {
-    pr_info_ratelimited("nvidia_rs: gm10x peer map gpu %#x va %#llx vram %#llx len %#llx: %#llx mapped\n",
-                        gpu, va, vram, len, mapped);
+    if (!mapped)
+        pr_warn_ratelimited("nvidia_rs: gm10x peer map gpu %#x va %#llx vram %#llx len %#llx: refused, past the peer BAR1 window\n",
+                            gpu, va, vram, len);
+    else
+        pr_info_ratelimited("nvidia_rs: gm10x peer map gpu %#x va %#llx vram %#llx len %#llx: %#llx mapped\n",
+                            gpu, va, vram, len, mapped);
 }
 #include <linux/device.h>
 #include <linux/dma-mapping.h>

@@ -1192,9 +1192,10 @@ unsafe extern "C" {
 }
 
 /// GM10x peer VRAM through the owner's BAR1 physical window (see `gm10x_peer_bar1`): 4 KiB v1
-/// PTEs, system-memory aperture, uncached, pitch, at `bar1 + vram`. Pages past the window are
-/// left unmapped (an access there faults): CUDA maps every peer allocation once peer access is
-/// on, and only the first `bar1_size` bytes of the owner's VRAM can be reached.
+/// PTEs, system-memory aperture, uncached, pitch, at `bar1 + vram`. Only the first `bar1_size`
+/// bytes of the owner's VRAM can be reached, and the caller refuses any range that leaves the
+/// window before calling this: a page left unmapped there is an MMU fault on Maxwell, which
+/// this driver does not recover from (the copy engine hangs).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn map_peer_bar1_v1(
@@ -1213,20 +1214,18 @@ fn map_peer_bar1_v1(
     } else {
         p
     };
+    if vram.checked_add(length).is_none_or(|end| end > bar1_size) {
+        return status::NOT_SUPPORTED;
+    }
     let mut cur = 0u64;
-    let mut mapped = 0u64;
     while cur < length {
-        let v = vram + cur;
-        if v + PAGE_4K <= bar1_size {
-            if !tree.map_page_4k_kind(base + cur, bar1 + v, false, p, false, mmu_v2::PTE_KIND_PITCH) {
-                return status::NO_MEMORY;
-            }
-            mapped += PAGE_4K;
+        if !tree.map_page_4k_kind(base + cur, bar1 + vram + cur, false, p, false, mmu_v2::PTE_KIND_PITCH) {
+            return status::NO_MEMORY;
         }
         cur += PAGE_4K;
     }
     let st = tree.flush_status();
-    unsafe { nv_rs_log_gm10x_peer_map(tree.gpu_id, base, vram, length, mapped) };
+    unsafe { nv_rs_log_gm10x_peer_map(tree.gpu_id, base, vram, length, length) };
     st
 }
 
@@ -1710,6 +1709,27 @@ impl Backend for KernelUvmBackend {
                 else {
                     return Ok(status::NOT_SUPPORTED);
                 };
+                // All or nothing: a range that leaves the window is refused before any PTE is
+                // written, so CUDA gets an error instead of a mapping that hangs the copy engine.
+                let gpu = tree.gpu_id;
+                let pre = unsafe {
+                    rmapi_node::visit_video_range(
+                        memory.client,
+                        memory.object,
+                        offset,
+                        length,
+                        |cur, seg_phys, seg_len| {
+                            if seg_phys.checked_add(seg_len).is_none_or(|end| end > bar1_size) {
+                                nv_rs_log_gm10x_peer_map(gpu, base + cur, seg_phys, seg_len, 0);
+                                return Err(status::NOT_SUPPORTED);
+                            }
+                            Ok(())
+                        },
+                    )
+                };
+                if let Err(st) = pre {
+                    return Ok(st);
+                }
                 let res = unsafe {
                     rmapi_node::visit_video_range(
                         memory.client,
@@ -1726,7 +1746,11 @@ impl Backend for KernelUvmBackend {
                 };
                 return Ok(match res {
                     Ok(_) => status::OK,
-                    Err(st) => st,
+                    Err(st) => {
+                        tree.unmap_range(base, length);
+                        let _ = tree.flush();
+                        st
+                    }
                 });
             }
             let mut peer_id: Option<u8> = None;
