@@ -659,7 +659,12 @@ mod tests {
                 extra: 0,
                 excluded: false,
                 attached: None,
-                facts: Some(crate::rmapi::gpu::GpuFacts::new(boot0, dev, 0x1160_10de, 0xa2)),
+                facts: Some(crate::rmapi::gpu::GpuFacts::new(
+                    boot0,
+                    dev,
+                    0x1160_10de,
+                    0xa2,
+                )),
                 opens: 0,
             };
             assert_eq!(table.add(gpu), Ok(index));
