@@ -65,6 +65,7 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_gm107_clocks() -> u32;
+    fn nv_rs_gm107_start_n() -> u32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
@@ -1898,8 +1899,9 @@ fn gm107_pcie_link_gen3(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_v
 /// (mmio-mmio2.txt l.309443-309485 voltage, 309605-309712 GPCPLL and the 0x137040 PLL,
 /// 310932-310972 the 0x1370e0 PLL). Stock tears these back down to boot clocks when it
 /// unloads, so after the warm step the dies ran at ~365 MHz effective SM clock; with this
-/// they run at stock's 936 MHz (hwtest 29cy). The memory clock (a PMU script on stock) is
-/// not changed here. Skipped unless the PLLs are in the state stock started from.
+/// they run at stock's 936 MHz (hwtest 29cy). `gm107_start_n` picks another NDIV for the final
+/// slide (stock: 37), the same field the `gm107_gpc_n` sysfs file moves. The memory clock (a PMU
+/// script on stock) is not changed here. Skipped unless the PLLs are in the state stock started from.
 /// Polls: PLL lock = bit 17 of the PLL config; NDIV slide done = 0x1328a0 bit 24 (nvgpu
 /// `trim_gpc_bcast_gpcpll_ndiv_slowdown_debug` `pll_dynramp_done_synced`).
 fn gm107_clocks_up(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_void) {
@@ -1962,7 +1964,7 @@ fn gm107_clocks_up(guard: &mut LockedGpuRegisters, pci: *mut core::ffi::c_void) 
         (0x13_7014, 0xe600_1e00),
         (0x13_701c, 0x4140_1d14),
         (0x13_700c, 0x0200_f4f0),
-        (0x13_7004, 0x1_2508),
+        (0x13_7004, 0x1_0008 | (unsafe { nv_rs_gm107_start_n() } << 8)),
         (0x13_701c, 0xc140_1d14),
     ] {
         wr(guard, r, v);

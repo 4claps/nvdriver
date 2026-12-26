@@ -6508,7 +6508,7 @@ impl LiveEngine {
         gr_golden::mc_reset_engine(self, gr_golden::PMC_RESET_CE0);
         gr_golden::mc_reset_engine(self, gr_golden::PMC_RESET_GRCE);
         note(NOTE_GM107_PMC_GOLDEN, self.rd32(0x200));
-        // Memory clock to P0 (opt-in `gm107_mclk=1`): boot the PMU, replay stock commands
+        // Memory clock to P0 (default; `gm107_mclk=0` skips it): boot the PMU, replay stock commands
         // #1-11, then stock's memory-clock script. A failure leaves the boot memory clock.
         unsafe extern "C" {
             fn nv_rs_gm107_mclk() -> u32;

@@ -829,10 +829,14 @@ static unsigned int gm107_clocks = 1;
 module_param(gm107_clocks, uint, 0644);
 MODULE_PARM_DESC(gm107_clocks, "GM107 (Tesla M10): raise voltage and core/PLL clocks to the stock P0 values at bring-up (1=default, 0=leave boot clocks)");
 u32 nv_rs_gm107_clocks(void) { return READ_ONCE(gm107_clocks); }
-static unsigned int gm107_mclk = 0;
+static unsigned int gm107_mclk = 1;
 module_param(gm107_mclk, uint, 0644);
-MODULE_PARM_DESC(gm107_mclk, "GM107 (Tesla M10): boot the PMU and switch the memory clock to stock P0 (0=default, off; 1=on)");
+MODULE_PARM_DESC(gm107_mclk, "GM107 (Tesla M10): boot the PMU and switch the memory clock to stock P0 at bring-up (1=default, 0=leave the boot clock, about 1/6 of the bandwidth)");
 u32 nv_rs_gm107_mclk(void) { return READ_ONCE(gm107_mclk); }
+static unsigned int gm107_start_n = 37;
+module_param(gm107_start_n, uint, 0644);
+MODULE_PARM_DESC(gm107_start_n, "GM107 (Tesla M10): core clock multiplier at bring-up, MHz = N * 1032 / 37 (37=default, stock P0; range 20-47, clamped). There is no power cap on GM107: above 37, watch gm107_temp");
+u32 nv_rs_gm107_start_n(void) { return clamp(READ_ONCE(gm107_start_n), 20U, 47U); }
 static bool idle_pstate = false;
 module_param(idle_pstate, bool, 0644);
 MODULE_PARM_DESC(idle_pstate, "Opt-in built-in headless idle P-state power governor (default 0; 1 steps GPC to low-power idle after idle_pstate_delay_s, #169)");
